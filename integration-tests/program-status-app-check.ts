@@ -1,26 +1,33 @@
 import assert from 'node:assert/strict';
+import {Buffer} from 'node:buffer';
 import {execFileSync} from 'node:child_process';
 import {homedir} from 'node:os';
-import {mkdirSync, rmSync, writeFileSync} from 'node:fs';
+import {rmSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import React from 'react';
 import {render} from '../test/helpers/opentui-render.ts';
 import App from '../source/app.tsx';
+import {createBackend, processBackendDeps} from '../source/backends.ts';
+import {
+	TerminalStatusParser,
+	type ProgramReport,
+} from '../source/program-status.ts';
+import {StatusReporter} from '../source/status-report.ts';
 import {
 	getRepoName,
 	getResolvedWatchlists,
 	loadConfig,
 } from '../source/config.ts';
-import {getRegistryPathForRepo} from '../source/space-registry.ts';
+import {statusSocket} from '../source/program-status-monitor.ts';
 import {createStateDaos} from '../source/state-daos.ts';
 import {
 	createIssueTracker,
 	createVcsHost,
 	resetProviders,
 } from '../source/providers/index.ts';
-import {sessionNamesFor} from '../source/space-identity.ts';
+import {newSpaceIdentity, sessionNamesFor} from '../source/space-identity.ts';
 import {initTmuxState} from '../source/tmux.ts';
-import {StatusHarness, until} from './program-status-harness.ts';
+import {StatusHarness, untilSeen} from './program-status-harness.ts';
 import type {TrackerIssue} from '../source/providers/types.ts';
 
 const harness = new StatusHarness();
@@ -34,25 +41,28 @@ try {
 	repo = getRepoName();
 	writeFileSync(
 		path.join(harness.root, '.pappardelle.yml'),
-		'version: 1\ndefault_profile: fixture\nprofiles:\n  fixture:\n    display_name: Fixture\n    keywords: []\n',
+		'version: 1\ndefault_profile: fixture\nstatus_notifications: all\nprofiles:\n  fixture:\n    display_name: Fixture\n    keywords: []\n',
 	);
 	assert.equal(
 		getResolvedWatchlists(loadConfig()).length,
 		0,
 		'Full app verification requires no automatic watchlists',
 	);
-	// The registry as a process without the database left it, read in
-	// whichever mode this run is in.
-	const stateDir = path.join(harness.root, 'state');
-	const registry = getRegistryPathForRepo(repo, stateDir);
-	mkdirSync(path.dirname(registry), {recursive: true});
-	writeFileSync(registry, JSON.stringify([key]));
 	const daos = createStateDaos({
 		repo,
-		stateDir,
-		sqlite: process.env['PAPPARDELLE_SQLITE_STATE'] === '1',
+		stateDir: path.join(harness.root, 'state'),
 	});
 	initTmuxState(daos);
+	// As idow records a space before it opens it.
+	await daos.spaceIdentities.record(
+		newSpaceIdentity({
+			repo,
+			key,
+			worktreePath: harness.root,
+			socket: statusSocket(),
+		}),
+	);
+	await daos.registry.add(key);
 	const issue: TrackerIssue = {
 		identifier: key,
 		title: 'Terminal status fixture',
@@ -83,17 +93,32 @@ try {
 	]);
 	await daos.programStatus.attach(key, session);
 	await harness.fixture(session);
+	// What the App reports to its terminal, read back the way a terminal would.
+	const reported: ProgramReport[] = [];
+	const reportParser = new TerminalStatusParser(event => {
+		if (event.type === 'report') reported.push(event.report);
+	});
+	const reportedFor = (id: string) =>
+		reported
+			.filter(report => report.id.endsWith(`.${id}`))
+			.map(report => report.state);
 	view = await render(
 		React.createElement(App, {
 			daos,
-			paneLayout: null,
+			backend: createBackend('tmux', processBackendDeps(daos)),
+			layout: null,
+			isStandalone: false,
 			commitSha: 'fixture',
 			installedVersion: null,
+			statusReporter: new StatusReporter(sequence => {
+				reportParser.feed(Buffer.from(sequence));
+				return true;
+			}),
 		}),
 	);
 	const frames: Array<{scenario: string; frame: string}> = [];
 	async function expect(icon: string, scenario: string) {
-		const frame = await until(
+		const frame = await untilSeen(
 			() => view?.lastFrame() ?? '',
 			current => current.includes(`${icon} ${key}`),
 			scenario,
@@ -111,6 +136,34 @@ try {
 	await harness.emit(session, 'state=done:app=fixture');
 	await expect('●', 'done displays completion while tracker remains open');
 	assert.ok(view.lastFrame()?.includes(key));
+
+	assert.deepEqual(
+		reported[0],
+		{state: 'clear', id: ''},
+		'the first report clears what an earlier TUI left',
+	);
+	console.log('PASS the App clears earlier records before its first report');
+	// Nothing is looked at without a pane layout, so finishing a turn leaves
+	// the space unread: done to the terminal, never idle first.
+	await harness.emit(session, 'state=working:app=fixture');
+	await untilSeen(
+		() => reportedFor(key).at(-1),
+		state => state === 'working',
+		'working reaches the terminal',
+	);
+	const finishedFrom = reportedFor(key).length;
+	await harness.emit(session, 'state=idle:app=fixture');
+	await untilSeen(
+		() => reportedFor(key).at(-1),
+		state => state === 'done',
+		'a finished turn is reported as done',
+	);
+	assert.deepEqual(reportedFor(key).slice(finishedFrom), ['done']);
+	assert.equal(reported.at(-1)?.id, '', 'the root record follows the child');
+	assert.equal(reported.at(-1)?.state, 'done');
+	console.log(
+		'PASS a finished turn goes to the terminal as done, with no idle before it',
+	);
 	writeFileSync(
 		path.join(harness.root, 'app-verification.json'),
 		JSON.stringify({frames}, null, 2),

@@ -1,44 +1,43 @@
 #!/usr/bin/env bun
-import {routeDrops} from './drop-routing.ts';
-import {
-	startStartupTrace,
-	startupTrace,
-	startupSessionEnvArgs,
-} from './startup-trace.ts';
-import {spawnSync} from 'node:child_process';
+// First, so nothing this process starts inherits the terminal's OSC 7577 token.
+import {inheritedResumeToken} from './resume-token.ts';
+import {startStartupTrace, startupTrace} from './startup-trace.ts';
 import {existsSync, readFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {installationRoot, scriptsDir, cliFilePath} from './runtime.ts';
 import path from 'node:path';
+import {getWorktreePath, getMainWorktreeInfo} from './tmux.ts';
 import {
-	cleanupOrphanedInnerSessions,
-	liveInnerSessions,
-	sharedSessionListingRunner,
-	cleanupOrphanedOuterSessions,
-	migrateLegacyAgentSessions,
-	exactSessionTarget,
-	killSession,
-	isInTmux,
-	sendKeysToSpaceAgent,
-	newOuterSessionArgs,
-	sendToSpaceAgent,
-	type SendToSpaceAgentResult,
-	sessionExists,
-	setupPappardellLayout,
-	enableTmuxControlClients,
-	getWorktreePath,
-	spaceSessionNames,
-	getMainWorktreeInfo,
-	INNER_SOCKET,
-} from './tmux.ts';
-import type {PaneLayout} from './types.ts';
+	backendNameOrExit,
+	invalidBackendMessage,
+	type TerminalBackendName,
+} from './backend.ts';
+import {
+	pressAgentKeys,
+	submitPrompt,
+	type AgentSendResult,
+	type KeyPressResult,
+} from './agent-send.ts';
+import {keyName, parseAgentKeys} from './agent-keys.ts';
+import type {
+	LayoutSession,
+	SetupOutcome,
+	TerminalBackend,
+	TerminalRuntime,
+} from './backend-port.ts';
+import {createBackend, processBackendDeps, railToolsFor} from './backends.ts';
+import {layoutInputs} from './layout-plan.ts';
+import {listOpenSpaces} from './space-registry.ts';
+import {rendererOutput, type RendererOutput} from './renderer-output.ts';
+import {StatusReporter, statusReportWriter} from './status-report.ts';
 import {
 	configExists,
+	getDefaultHomeConfigDir,
 	getRepoRoot,
 	getMainRepoRoot,
 	getRepoName,
 	readConfig,
-	formatConfigErrors,
+	resolveBackend,
 	DEFAULT_TEAM_PREFIX,
 	checkAgentProfile,
 	unknownAgentProfileMessage,
@@ -47,10 +46,12 @@ import {
 	readBeadsIssuePrefix,
 	getTeamPrefix,
 	getProfileTeamPrefix,
-	validateHomeOnlySqliteState,
+} from './config.ts';
+import {
+	formatConfigErrors,
 	ConfigNotFoundError,
 	ConfigValidationError,
-} from './config.ts';
+} from './config-errors.ts';
 import {
 	captureStderr,
 	setStderrTerminalPassthrough,
@@ -62,6 +63,7 @@ captureStderr();
 import {bootstrapRepo} from './repo-bootstrap.ts';
 import {createIssueTracker} from './providers/index.ts';
 import {normalizeIssueIdentifier} from './issue-checker.ts';
+import {isLinearIssueUrl} from './issue-utils.ts';
 import {cliSpaceKey} from './cli-space-key.ts';
 import {buildSpawnEnv} from './spawn-env.ts';
 import {
@@ -76,25 +78,30 @@ import {
 	runCloseCommand,
 	runCloseTeardown,
 } from './close-command.ts';
-import {parseCli, parseSendArgs, subcommandGate} from './cli-args.ts';
+import {
+	parseCli,
+	parseSendArgs,
+	subcommandGate,
+	unexpectedSubcommandArgs,
+} from './cli-args.ts';
 import {callerFromEnv, recordSupervision} from './supervise-log.ts';
 import {isSuperviseVerb} from './supervise-args.ts';
-import {runOpenSpaceCommand} from './open-space-command.ts';
+import {
+	confirmNewIssue,
+	defaultConfirmNewIssueDeps,
+	runOpenSpaceCommand,
+} from './open-space-command.ts';
 import {waitForAgentStart} from './agent-start.ts';
 import {hookStatusKey} from './claude-status.ts';
-import {reviveTui, tuiLaunchCommand, tuiSessionNames} from './tui-sessions.ts';
-import {
-	readTmuxVersion,
-	tmuxTooOldMessage,
-	tmuxVersionTooOld,
-} from './tmux-version.ts';
-import {isTuiDead} from './tui-marker.ts';
+import {tuiLaunchArgv, tuiLaunchCommand} from './tui-sessions.ts';
+import {buildResumeReport} from './program-resume.ts';
 import {SEND_LOCK_TIMEOUT_MS} from './send-lock.ts';
 import {defaultUpdateCommandDeps, runUpdateCommand} from './update-command.ts';
 import {
 	defaultRestartCommandDeps,
 	hardRestart,
-	restartRepo,
+	railNotSupported,
+	restartRail,
 } from './restart-command.ts';
 import {
 	protectedSessionNames,
@@ -162,7 +169,10 @@ if (process.argv[2] === 'space') {
 	await exitAfterFlush(
 		await runSpaceCommand(
 			process.argv.slice(3),
-			defaultSpaceCommandDeps({resolveKey: resolveCliSpaceKey}),
+			defaultSpaceCommandDeps({
+				resolveKey: resolveCliSpaceKey,
+				backendName: () => backendNameOrExit(resolveBackend(process.env)),
+			}),
 		),
 	);
 }
@@ -201,9 +211,34 @@ if (process.argv[2] === 'companion') {
 					resolve: resolveCliSpaceKey,
 				});
 			},
+			runtime() {
+				const name = backendNameOrExit(resolveBackend(process.env));
+				const backend = createBackend(name, processBackendDeps(bootstrap()));
+				return {
+					repo: getRepoName(),
+					backend: name,
+					panes: backend.runtime.companionPanes,
+					companionWidth: backend.layout.companionWidth,
+				};
+			},
 			daos: bootstrap,
 		}),
 	);
+}
+
+const backendChoice = resolveBackend(process.env);
+
+/** The backend this process drives; a verb that needs one exits on an invalid name. */
+function chosenBackendName(): TerminalBackendName {
+	return backendNameOrExit(backendChoice);
+}
+
+/** The backend this process drives, reaching the spaces `daos` stores. */
+function terminalBackend(
+	daos: StateDaos,
+	options: Parameters<typeof processBackendDeps>[1] = {},
+): TerminalBackend {
+	return createBackend(chosenBackendName(), processBackendDeps(daos, options));
 }
 
 // Dispatched before meow for the same reason as `companion`: their flags
@@ -218,12 +253,29 @@ if (isSuperviseVerb(process.argv[2])) {
 	await exitAfterFlush(
 		await runSuperviseCommand(
 			process.argv.slice(2),
-			defaultSuperviseDeps(resolveCliSpaceKey, daos),
+			defaultSuperviseDeps(resolveCliSpaceKey, chosenBackendName(), daos),
 		),
 	);
 }
 
 const cli = parseCli();
+
+// meow only auto-prints help when --help is the sole argument, so
+// `pappardelle list --help`, `pappardelle --help list`, and `pappardelle STE-20 -h`
+// reach here. Handle them before config checks or TUI/idow dispatch.
+const rawFlags = cli.flags as Record<string, unknown>;
+if ((rawFlags['help'] || rawFlags['h']) && cli.input[0] !== 'send') {
+	cli.showHelp(0);
+}
+
+// Neither restart nor update takes positional arguments; reject extra words
+// here (after meow parses flags in any order) so `--yes restart extra` cannot
+// fall through to the new-issue prompt branch.
+const unexpectedArgs = unexpectedSubcommandArgs(cli.input);
+if (unexpectedArgs !== null) {
+	console.error(unexpectedArgs);
+	process.exit(2);
+}
 
 if (
 	cli.flags.profile !== undefined &&
@@ -260,10 +312,23 @@ if (cli.input.length === 1 && cli.input[0] === 'update') {
 	process.exit(
 		await runUpdateCommand(
 			{restartTuis: cli.flags.restartTuis},
-			defaultUpdateCommandDeps(pappardelleDir),
+			defaultUpdateCommandDeps(
+				pappardelleDir,
+				backendChoice.kind === 'chosen'
+					? {
+							kind: 'chosen',
+							backend: {
+								name: backendChoice.name,
+								railTools: railToolsFor(backendChoice.name),
+							},
+						}
+					: {kind: 'invalid', message: invalidBackendMessage(backendChoice)},
+			),
 		),
 	);
 }
+
+const backendName = chosenBackendName();
 
 // The detached half of a self-close. Its cwd is the main repo root and its key
 // is already resolved, and the worktree it was asked from may be gone.
@@ -271,7 +336,10 @@ if (cli.input[0] === 'close' && cli.flags.teardownOnly) {
 	if (cli.input.length !== 2) process.exit(1);
 	const {daos} = bootstrapRepo();
 	process.exit(
-		await runCloseTeardown(cli.input[1]!, defaultCloseCommandDeps(daos)),
+		await runCloseTeardown(
+			cli.input[1]!,
+			defaultCloseCommandDeps(daos, terminalBackend(daos).runtime),
+		),
 	);
 }
 
@@ -282,6 +350,11 @@ if (process.argv[2] === 'plugin') {
 }
 
 if (isRestart && cli.flags.hard) {
+	if (!railToolsFor(backendName)) {
+		console.log(railNotSupported('pappardelle restart --hard', backendName));
+		process.exit(1);
+	}
+
 	process.exit(
 		await hardRestart(cli.flags.yes ?? false, defaultRestartCommandDeps()),
 	);
@@ -305,14 +378,16 @@ function checkConfig(): void {
 	try {
 		if (!configExists()) {
 			console.error(
-				'\x1b[31mError: No .pappardelle.yml found at repository root.\x1b[0m',
+				'\x1b[31mError: No .pappardelle.yml found for this repo.\x1b[0m',
 			);
 			console.error('');
 			console.error(
 				'\x1b[33mPappardelle requires a configuration file to operate.\x1b[0m',
 			);
+			console.error('');
+			console.error(`Create .pappardelle.yml at: ${repoRoot}/.pappardelle.yml`);
 			console.error(
-				`Please create .pappardelle.yml at: ${repoRoot}/.pappardelle.yml`,
+				`Or set machine-wide defaults in: ${getDefaultHomeConfigDir()}/.pappardelle.yml`,
 			);
 			console.error('');
 			console.error(
@@ -320,16 +395,17 @@ function checkConfig(): void {
 			);
 			process.exit(1);
 		}
-
-		validateHomeOnlySqliteState();
 	} catch (error) {
 		if (error instanceof ConfigNotFoundError) {
 			console.error(
-				'\x1b[31mError: No .pappardelle.yml found at repository root.\x1b[0m',
+				'\x1b[31mError: No .pappardelle.yml found for this repo.\x1b[0m',
 			);
 			console.error('');
 			console.error(
-				`Please create .pappardelle.yml at: ${error.repoRoot}/.pappardelle.yml`,
+				`Create .pappardelle.yml at: ${error.repoRoot}/.pappardelle.yml`,
+			);
+			console.error(
+				`Or set machine-wide defaults in: ${getDefaultHomeConfigDir()}/.pappardelle.yml`,
 			);
 			process.exit(1);
 		} else if (error instanceof ConfigValidationError) {
@@ -352,8 +428,8 @@ if (cli.input[0] === 'link-pr') {
 			);
 		const providers = loadProviderConfigs();
 		// A GitLab host from a layer that failed to parse would link the wrong MR.
-		if (providers.unparsable.length > 0)
-			throw new Error(formatConfigErrors(providers.unparsable));
+		if (providers.layerErrors.length > 0)
+			throw new Error(formatConfigErrors(providers.layerErrors));
 		const result = await linkPr(
 			cli.input[1]!,
 			process.cwd(),
@@ -364,7 +440,7 @@ if (cli.input[0] === 'link-pr') {
 			},
 		);
 		console.log(
-			`Linked ${result.link.url} (${result.link.remoteBranch}) in ${result.file}`,
+			`Linked ${result.link.url} (${result.link.remoteBranch}) to ${result.issueKey}`,
 		);
 	} catch (error) {
 		console.error(error instanceof Error ? error.message : String(error));
@@ -385,8 +461,17 @@ const bootstrapDone = startupTrace.current?.begin('repo-bootstrap');
 const {repoName, daos} = bootstrapRepo();
 bootstrapDone?.();
 
+// Logged once, so a bug report says which pane backend was in play.
+if (backendName !== 'tmux') {
+	createLogger('cli').info(`Terminal backend: ${backendName}`);
+}
+
 if (isRestart) {
-	process.exit(await restartRepo(repoName, defaultRestartCommandDeps()));
+	process.exit(
+		await restartRail(terminalBackend(daos), line => {
+			console.log(line);
+		}),
+	);
 }
 
 // Handle `pappardelle highlight STA-XXX`: record the request and exit
@@ -429,12 +514,21 @@ if (cli.input[0] === 'send') {
 		process.exit(1);
 	}
 
+	const parsed = parseAgentKeys(keys);
+	if (parsed.kind === 'invalid') {
+		console.error(`Unknown key ${JSON.stringify(parsed.name)}; ${parsed.hint}`);
+		process.exit(2);
+	}
+
 	const issueKey = resolveCliSpaceKey(rawKey);
-	migrateLegacyAgentSessions();
-	const result =
+	const backend = terminalBackend(daos);
+	const space = {repo: repoName, key: issueKey};
+	const pressed =
 		keys.length > 0
-			? sendKeysToSpaceAgent(issueKey, keys)
-			: await sendToSpaceAgent(issueKey, text, {force});
+			? await pressAgentKeys(backend.runtime, space, parsed.keys)
+			: null;
+	const result =
+		pressed ?? (await submitPrompt(backend.runtime, space, text, {force}));
 	recordSupervision(
 		getRepoName(),
 		callerFromEnv(process.env),
@@ -442,11 +536,14 @@ if (cli.input[0] === 'send') {
 			action: 'send',
 			key: issueKey,
 			sent: keys.join(' ') || text,
-			detail: result,
+			detail: typeof result === 'string' ? result : result.kind,
 		},
 		new Date(),
 	);
-	const refusal = sendRefusal(result, issueKey, {typedText: keys.length === 0});
+	const refusal =
+		typeof result === 'string'
+			? sendRefusal(result, issueKey)
+			: keyRefusal(result, issueKey, backend.name);
 	if (refusal) {
 		console.error(refusal);
 		process.exit(1);
@@ -466,21 +563,35 @@ if (cli.input[0] === 'close') {
 	process.exit(
 		await runCloseCommand(
 			{key: issueKey, yes: cli.flags.yes ?? false},
-			defaultCloseCommandDeps(daos),
+			defaultCloseCommandDeps(daos, terminalBackend(daos).runtime),
 		),
 	);
 }
 
+function readOptionalConfig() {
+	const load = readConfig();
+	if (load.kind === 'invalid') {
+		console.error(formatConfigErrors(load.errors));
+	}
+
+	return load.kind === 'valid' ? load.config : null;
+}
+
 if (cli.input[0] === 'spaces') {
 	const {runSpacesCommand} = await import('./spaces-command.ts');
+	const {runtime, tmuxDetails} = terminalBackend(daos);
 	await exitAfterFlush(
 		await runSpacesCommand({
 			repoName,
 			registry: daos.registry,
 			spaceIdentities: daos.spaceIdentities,
 			claudeStatus: daos.claudeStatus,
+			runtime,
+			tmuxDetails,
 			spaceState: daos.spaceState,
 			issueMeta: daos.issueMeta,
+			agentSessions: daos.agentSessions,
+			config: readOptionalConfig(),
 			home: homedir(),
 			json: cli.flags.json ?? false,
 			out: text => console.log(text),
@@ -501,6 +612,10 @@ if (cli.input[0] === 'read') {
 		await runReadCommand({
 			issueKey,
 			worktree: getWorktreePath(issueKey),
+			spaceState: daos.spaceState,
+			agentSessions: daos.agentSessions,
+			config: readOptionalConfig(),
+			home: homedir(),
 			turns: cli.flags.turns,
 			json: cli.flags.json ?? false,
 			out: text => console.log(text),
@@ -550,6 +665,16 @@ if (cli.input.length > 0) {
 	);
 	const finalPrompt = normalizedIssueKey ?? prompt;
 
+	if (normalizedIssueKey === null && !isLinearIssueUrl(prompt)) {
+		const outcome = await confirmNewIssue(
+			prompt,
+			cli.flags.yes === true,
+			defaultConfirmNewIssueDeps(),
+		);
+		if (outcome === 'rejected') process.exit(1);
+		if (outcome === 'cancelled') process.exit(0);
+	}
+
 	console.log(`Starting new session with: "${finalPrompt}"`);
 
 	// A space reopened by key resumes its conversation. Its worktree may have
@@ -573,14 +698,12 @@ if (cli.input.length > 0) {
 		agentProfileName: agentProfile,
 		resume: cli.flags.resume ?? worktreeOnDisk(normalizedIssueKey),
 		cwd: getRepoRoot(),
-		env: buildSpawnEnv(getRepoRoot(), {
-			mainRepoRoot: getMainRepoRoot(),
-			registerSpace: daos.registry.keepsLifecycle,
-		}),
+		env: buildSpawnEnv(getRepoRoot(), getMainRepoRoot(), backendName),
 		registry: daos.registry,
 		waitForAgent: cli.flags.wait
 			? async (issueKey, since) => {
 					const worktree = getWorktreePath(issueKey);
+					const {runtime} = terminalBackend(daos);
 					return (
 						worktree !== null &&
 						waitForAgentStart({
@@ -589,6 +712,11 @@ if (cli.input.length > 0) {
 							worktree,
 							since,
 							timeoutMs: 60_000,
+							agentFacts: async () =>
+								runtime.agentFacts({
+									repo: repoName,
+									key: issueKey,
+								}),
 						})
 					);
 				}
@@ -598,115 +726,66 @@ if (cli.input.length > 0) {
 	process.exit(status);
 }
 
-function exitWithTmux(result: ReturnType<typeof spawnSync>): never {
-	if (result.error) {
-		console.error(`Could not run tmux: ${result.error.message}`);
-		process.exit(1);
-	}
+// The rail starts the status monitors of the agents it lists.
+const backend = terminalBackend(daos, {monitors: 'start'});
 
-	process.exit(result.status ?? 0);
+/**
+ * Asks the terminal Pappardelle runs in (Rex, say) to start it again in this
+ * directory after the terminal restarts. Without the arguments: they may
+ * describe a new space, which would make another one on every restore. The
+ * process that writes it stays until the client it hands the terminal to
+ * exits, and Rex drops the record when it does, so it never sends `clear`.
+ */
+function resumeReport(): string | null {
+	const token = inheritedResumeToken();
+	if (!token || !process.stdout.isTTY) return null;
+	return buildResumeReport(
+		{
+			pid: process.pid,
+			time: Math.floor(Date.now() / 1000),
+			argv: tuiLaunchArgv({
+				execPath: process.execPath,
+				cliPath: cliFilePath(),
+				home: homedir(),
+			}),
+			cwd: process.cwd(),
+		},
+		token,
+	);
 }
 
-// Checked before the re-exec, where the message stays on screen; inside the
-// new session it would vanish with the pane.
-const tmuxVersionDone = startupTrace.current?.begin('tmux-version');
-const tmuxVersion = await readTmuxVersion();
-tmuxVersionDone?.();
-if (tmuxVersion && tmuxVersionTooOld(tmuxVersion.version)) {
-	const [headline, ...details] = tmuxTooOldMessage(tmuxVersion);
+// Outside the program that owns the panes, the rail is started or found there
+// and this process only waits on it.
+const entered = await backend.layout.enter({
+	command: tuiLaunchCommand({
+		execPath: process.execPath,
+		cliPath: cliFilePath(),
+		args: process.argv.slice(2),
+		home: homedir(),
+	}),
+	cwd: process.cwd(),
+	repo: repoName,
+	laidOut: cli.flags.layout,
+	resumeReport: resumeReport(),
+});
+if (entered.kind === 'delegated') process.exit(entered.exitCode);
+if (entered.kind === 'refused') {
+	const [headline, ...details] = entered.message.split('\n');
 	console.error(`\x1b[31m${headline}\x1b[0m`);
 	for (const line of details) console.error(line);
 	process.exit(1);
 }
 
-// If not in tmux, re-exec inside tmux
-if (!isInTmux() && cli.flags.layout) {
-	const outerDone = startupTrace.current?.begin('outer-bootstrap');
-	const repoName = getRepoName();
-	let existing = tuiSessionNames(repoName).find(name => sessionExists(name));
-	const cmd = tuiLaunchCommand({
-		execPath: process.execPath,
-		cliPath: cliFilePath(),
-		args: process.argv.slice(2),
-		home: homedir(),
-	});
+let layout: LayoutSession | null = null;
 
-	if (existing !== undefined && isTuiDead(daos.tuiMarker)) {
-		const revived = reviveTui({
-			session: existing,
-			command: cmd,
-			cwd: process.cwd(),
-			envArgs: startupSessionEnvArgs(),
-			markerPaneId: daos.tuiMarker.read()?.paneId ?? null,
-		});
-		// The session is created again instead, which can race the server's
-		// exit when it was the server's last session.
-		if (!revived.ok) {
-			createLogger('cli').warn(
-				`Could not restart the TUI in ${existing}: ${revived.reason}`,
-			);
-			killSession(existing);
-			existing = undefined;
-		}
-	}
-
-	if (existing !== undefined) {
-		outerDone?.();
-		startupTrace.current?.finish('delegated');
-		const tmuxArgs = ['attach-session', '-t', exactSessionTarget(existing)];
-		const result = spawnSync('tmux', tmuxArgs, {
-			stdio: 'inherit',
-			env: process.env,
-		});
-		exitWithTmux(result);
-	}
-
-	const tmuxArgs = newOuterSessionArgs(repoName, startupSessionEnvArgs(), cmd);
-	outerDone?.();
-	startupTrace.current?.finish('delegated');
-	exitWithTmux(
-		spawnSync('tmux', tmuxArgs, {
-			stdio: 'inherit',
-			env: process.env,
-		}),
-	);
-}
-
-// Set up tmux layout if in tmux and not disabled
-let paneLayout: PaneLayout | null = null;
-
-async function maintainSessions() {
-	// On startup, kill any leftover claude-{repo}-* / companion-{repo}-* sessions
-	// on the default socket from a pre-STA-860 run. tmux can't migrate sessions
-	// between servers, so we drop them; idow / Pappardelle recreates them on
-	// the inner socket on demand. Runs every startup (fast no-op once drained);
-	// the phrasing used to say "one-time migration" but the call is unconditional.
-	const cleanupDone = startupTrace.current?.begin('outer-cleanup');
-	const killed = cleanupOrphanedOuterSessions();
-	cleanupDone?.();
-	if (killed > 0) {
-		console.error(
-			`\x1b[33mPappardelle: cleared ${killed} stale outer-socket session(s) — they'll be recreated on the inner socket.\x1b[0m`,
-		);
-	}
-
-	// Migrate live legacy `claude-{repo}-*` sessions to their
-	// `agent-{repo}-*` names before the reap below decides what's an orphan —
-	// a rename preserves the running conversation, a reap would kill it.
-	// Each rename is logged at info; stderr would list them as TUI errors.
-	const migrationDone = startupTrace.current?.begin('legacy-migration');
-	const innerTmux = sharedSessionListingRunner();
-	migrateLegacyAgentSessions(undefined, innerTmux);
-	migrationDone?.();
-
-	// STA-1420: also reap inner-socket orphans whose key isn't in the registry
-	// and isn't the main worktree. These accumulate when Pappardelle is
-	// hard-quit between unregistering and the tmux kill (or when a slow
-	// pre_workspace_deinit is Ctrl-C'd mid-flow). Symmetric to the outer reap
-	// above; without it, dead `agent-pappa-STA-*` sessions linger forever now
-	// that STA-1416 removed seedFromTmux.
-	const reapingDone = startupTrace.current?.begin('inner-reaping');
-	// The reap below keeps only the sessions of spaces with an identity.
+/**
+ * Settle what a process that died left behind before the rail shows the
+ * spaces: half-opened or half-closed spaces, and programs no space owns.
+ */
+async function maintainSpaces(runtime: TerminalRuntime) {
+	const log = createLogger('cli');
+	// The reap below keeps only the programs of spaces with an identity.
+	const identitiesDone = startupTrace.current?.begin('outer-cleanup');
 	await daos.spaceIdentities
 		.moveMain(
 			mainIdentity({
@@ -716,26 +795,42 @@ async function maintainSessions() {
 			}),
 		)
 		.catch((error: unknown) => {
-			createLogger('cli').warn(
+			log.warn(
 				"Could not record the main space's identity",
 				error instanceof Error ? error : undefined,
 			);
 		});
 	await daos.spaceIdentities.respellFormatSessions().catch((error: unknown) => {
-		createLogger('cli').warn(
+		log.warn(
 			'Could not respell stored session names',
 			error instanceof Error ? error : undefined,
 		);
 	});
+	identitiesDone?.();
+
+	// A rename preserves a running conversation that the reap would kill, so
+	// it runs first. Each rename is logged at info; stderr would list them as
+	// TUI errors.
+	const migrationDone = startupTrace.current?.begin('legacy-migration');
+	const migrated = await runtime.migrate(repoName);
+	migrationDone?.();
+	if (migrated.kind === 'unavailable') {
+		log.warn(`Could not migrate legacy sessions: ${migrated.reason}`);
+	}
+
+	// STA-1420: programs of spaces that are no longer registered accumulate
+	// when Pappardelle is hard-quit between unregistering and the kill (or
+	// when a slow pre_workspace_deinit is Ctrl-C'd mid-flow).
+	const reapingDone = startupTrace.current?.begin('inner-reaping');
 	// A space left half-opened or half-closed by a process that died is
-	// settled by whether its sessions exist, before deciding what to reap.
+	// settled by whether its programs run, before deciding what to reap.
 	await daos.registry
 		.settle({
 			closing: new Set(),
-			liveSessions: () => liveInnerSessions(innerTmux),
+			liveSpaces: async () => runtime.liveSpaces(repoName),
 		})
 		.catch((error: unknown) => {
-			createLogger('cli').warn(
+			log.warn(
 				'Could not settle unfinished spaces at startup',
 				error instanceof Error ? error : undefined,
 			);
@@ -743,10 +838,10 @@ async function maintainSessions() {
 	const owned = protectedSessionNames(daos.registry, daos.spaceIdentities);
 	if (owned.kind === 'unreadable') {
 		// An unreadable registry is not an empty one: reaping against it
-		// would kill every session of every open space.
+		// would kill every program of every open space.
 		reapingDone?.();
-		createLogger('cli').warn(
-			'Skipped the inner-socket reap: the spaces or their names could not be read',
+		log.warn(
+			'Skipped the reap: the spaces or their names could not be read',
 			owned.error instanceof Error ? owned.error : undefined,
 		);
 		return;
@@ -754,17 +849,19 @@ async function maintainSessions() {
 
 	if (owned.kind === 'missing') {
 		reapingDone?.();
-		createLogger('cli').warn(
-			`Skipped the inner-socket reap: no stored session names for ${owned.keys.join(', ')}`,
+		log.warn(
+			`Skipped the reap: no stored session names for ${owned.keys.join(', ')}`,
 		);
 		return;
 	}
 
-	const innerReaped = cleanupOrphanedInnerSessions(owned, undefined, innerTmux);
+	const reaped = await runtime.reap(repoName, owned.keys);
 	reapingDone?.();
-	if (innerReaped > 0) {
+	if (reaped.kind === 'unavailable') {
+		log.warn(`Skipped the reap: ${reaped.reason}`);
+	} else if (reaped.changed > 0) {
 		console.error(
-			`\x1b[33mPappardelle: reaped ${innerReaped} orphaned inner-socket session(s).\x1b[0m`,
+			`\x1b[33mPappardelle: reaped ${reaped.changed} orphaned session(s).\x1b[0m`,
 		);
 	}
 }
@@ -776,7 +873,7 @@ const firstRailPaint = new Promise<void>(resolve => {
 // Read while tmux and the renderer are set up, for the first list the rail
 // draws.
 function startWorkspaceReads() {
-	const registry = daos.registry.openSpacesAsync();
+	const registry = Promise.resolve().then(() => daos.registry.openSpaces());
 	// App reports a failed read when it takes this over.
 	registry.catch(() => null);
 	return {registry, mainWorktree: getMainWorktreeInfo()};
@@ -787,12 +884,17 @@ daos.deferCheckpoints();
 daos.allowStatusDaemonStart();
 const initialWorkspaces = startWorkspaceReads();
 
-// tmux splits the panes while the renderer's modules load below.
-let layoutSetup: ReturnType<typeof setupPappardellLayout> | undefined;
-if (isInTmux() && cli.flags.layout) {
-	await maintainSessions();
-	enableTmuxControlClients();
-	layoutSetup = setupPappardellLayout();
+// The host splits the panes while the renderer's modules load below.
+let layoutSetup: Promise<SetupOutcome> | undefined;
+if (cli.flags.layout) {
+	await maintainSpaces(backend.runtime);
+	const load = readConfig();
+	layoutSetup = backend.layout.setup(
+		layoutInputs(
+			load.kind === 'valid' ? load.config : null,
+			listOpenSpaces(daos.registry).length,
+		),
+	);
 }
 
 function readDisplayMetadata() {
@@ -827,19 +929,22 @@ const updateCheckPromise = new Promise<
 });
 
 const importsDone = startupTrace.current?.begin('renderer-imports');
-const [{renderTui, rendererExitSignals}, {default: App, quitTui}] =
-	await Promise.all([import('./render-tui.ts'), import('./app.tsx')]).catch(
-		(error: unknown) => {
-			importsDone?.('failed');
-			throw error;
-		},
-	);
+const [{renderTui, rendererExitSignals}, {default: App}, {quitTui, tuiClosed}] =
+	await Promise.all([
+		import('./render-tui.ts'),
+		import('./app.tsx'),
+		import('./tui-quit.ts'),
+	]).catch((error: unknown) => {
+		importsDone?.('failed');
+		throw error;
+	});
 importsDone?.();
 if (layoutSetup) {
-	paneLayout = await layoutSetup;
-	if (!paneLayout) {
+	const setup = await layoutSetup;
+	if (setup.kind === 'ready') layout = setup.layout;
+	else {
 		console.error(
-			'\x1b[33mWarning: Failed to set up tmux pane layout. Running in standalone mode.\x1b[0m',
+			`\x1b[33mWarning: ${setup.reason}. Running in standalone mode.\x1b[0m`,
 		);
 	}
 }
@@ -871,48 +976,53 @@ function finishStartup() {
 	// workspace attaches would hold that up.
 	setTimeout(() => {
 		void import('./supervise-runtime.ts').then(async ({rearmSchedules}) => {
-			await rearmSchedules(daos.schedules);
+			await rearmSchedules(daos.schedules, backend);
 		});
 	}, REARM_SCHEDULES_DELAY_MS);
 }
+// The renderer exists only once the app is rendered; reports refused before
+// then go out at the first update after it.
+const statusOutput: {current?: RendererOutput} = {};
+const statusReporter = new StatusReporter(
+	statusReportWriter(
+		() => statusOutput.current,
+		backend.layout.statusReportDepth(),
+	),
+);
 const app = () => (
 	<App
 		daos={daos}
-		paneLayout={paneLayout}
+		backend={backend}
+		layout={layout}
+		isStandalone={layoutSetup !== undefined && layout === null}
 		{...metadata}
 		updateCheckPromise={updateCheckPromise}
 		initialWorkspaces={initialWorkspaces}
 		firstRailPaint={firstRailPaint}
 		onFirstRailPaint={finishStartup}
+		statusReporter={statusReporter}
 	/>
 );
 const {renderer, rerender} = await renderTui(
 	app(),
 	{exitOnCtrlC: false, exitSignals: rendererExitSignals},
 	renderer => {
-		quitTui(renderer, repoName, paneLayout);
+		void quitTui(renderer, layout, statusReporter);
 	},
 	railReady.promise,
 );
+statusOutput.current = rendererOutput(renderer);
 rendererDone?.();
 
-const [tmuxSocket] = (process.env['TMUX'] ?? '').split(',');
-const railPaneId = process.env['TMUX_PANE'];
-if (tmuxSocket && railPaneId)
-	routeDrops(renderer, {
-		socket: tmuxSocket,
-		paneId: railPaneId,
-		isFocused: true,
-	});
+layout?.routeDrops(renderer);
 
-await renderer.closed;
+await tuiClosed(renderer);
 process.exit(0);
 
 /** What `pappardelle send` prints when the send did not go through. */
 function sendRefusal(
-	result: SendToSpaceAgentResult,
+	result: AgentSendResult,
 	issueKey: string,
-	{typedText}: {typedText: boolean},
 ): string | undefined {
 	switch (result) {
 		case 'sent': {
@@ -920,7 +1030,7 @@ function sendRefusal(
 		}
 
 		case 'prompt': {
-			return `Not sent: ${issueKey} is showing a permission prompt, a question or a Codex dialog. Answer it with \`pappardelle answer ${issueKey}\`; Escape can still be pressed on a prompt or question`;
+			return `Not sent: ${issueKey} is showing a permission prompt, a question or a dialog. Answer it with \`pappardelle answer ${issueKey}\`; Escape can still be pressed on a prompt or question`;
 		}
 
 		case 'draft': {
@@ -932,10 +1042,7 @@ function sendRefusal(
 		}
 
 		case 'no-session': {
-			const session = spaceSessionNames(issueKey)?.agent;
-			return session
-				? `No active session for ${issueKey} (${session} on ${INNER_SOCKET})`
-				: `No active session for ${issueKey}: it has no stored session names`;
+			return `No agent is running in ${issueKey}`;
 		}
 
 		case 'busy': {
@@ -943,9 +1050,40 @@ function sendRefusal(
 		}
 
 		case 'failed': {
-			return typedText
-				? `Failed to send to ${issueKey}. The text may still have reached its input box: check it with \`pappardelle screen ${issueKey}\``
-				: `Failed to press keys in ${issueKey}`;
+			return `Failed to send to ${issueKey}. The text may still have reached its input box: check it with \`pappardelle screen ${issueKey}\``;
+		}
+	}
+}
+
+/** What `pappardelle send --keys` prints when the keys were not pressed, and any send to an unreachable runtime. */
+function keyRefusal(
+	result: KeyPressResult,
+	issueKey: string,
+	backend: string,
+): string | undefined {
+	switch (result.kind) {
+		case 'sent': {
+			return undefined;
+		}
+
+		case 'prompt': {
+			return sendRefusal('prompt', issueKey);
+		}
+
+		case 'no-session': {
+			return sendRefusal('no-session', issueKey);
+		}
+
+		case 'unsupported': {
+			return `Nothing pressed: ${keyName(result.key)} cannot be typed under backend: ${backend}`;
+		}
+
+		case 'failed': {
+			return `Failed to press keys in ${issueKey}`;
+		}
+
+		case 'unavailable': {
+			return `Could not reach ${issueKey}'s agent: ${result.reason}`;
 		}
 	}
 }

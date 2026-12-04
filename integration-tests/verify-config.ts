@@ -3,7 +3,7 @@
  * Local verification of config loading against real .pappardelle.yml files.
  * Tests: config exists → loads → validates → local overrides merge → profile matching
  *
- * NOT an ava test — run manually with `bun integration-tests/verify-config.ts`
+ * NOT a unit test — run manually with `bun integration-tests/verify-config.ts`
  *
  * Must be run from inside a repo that has a .pappardelle.yml.
  */
@@ -83,13 +83,13 @@ function main() {
 	info('vcs_host', providerConfigs.vcs_host);
 
 	if (providerConfigs.issue_tracker) {
-		pass(`Issue tracker configured: ${providerConfigs.issue_tracker.type}`);
+		pass(`Issue tracker configured: ${providerConfigs.issue_tracker.provider}`);
 	} else {
 		pass('No issue tracker configured (optional)');
 	}
 
 	if (providerConfigs.vcs_host) {
-		pass(`VCS host configured: ${providerConfigs.vcs_host.type}`);
+		pass(`VCS host configured: ${providerConfigs.vcs_host.provider}`);
 	} else {
 		pass('No VCS host configured (optional)');
 	}
@@ -180,7 +180,7 @@ function main() {
 	if (keybindings.length > 0) {
 		pass(`${keybindings.length} keybindings configured`);
 		for (const kb of keybindings.slice(0, 5)) {
-			console.log(`    ${kb.key} → ${kb.command ?? kb.action ?? '(custom)'}`);
+			console.log(`    ${kb.key} → ${kb.name}`);
 		}
 
 		if (keybindings.length > 5) {

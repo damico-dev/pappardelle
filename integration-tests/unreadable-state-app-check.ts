@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {mkdirSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, renameSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import React from 'react';
 import {render} from '../test/helpers/opentui-render.ts';
 import App from '../source/app.tsx';
+import {createBackend, processBackendDeps} from '../source/backends.ts';
+import {StatusReporter} from '../source/status-report.ts';
 import {getRepoName} from '../source/config.ts';
 import {getRecentErrors} from '../source/logger.ts';
-import {getRegistryPathForRepo} from '../source/space-registry.ts';
 import {createStateDaos} from '../source/state-daos.ts';
+import {closeStateDb, stateDbPath} from '../source/state-db.ts';
 import {
 	createIssueTracker,
 	createVcsHost,
@@ -16,7 +18,7 @@ import {
 } from '../source/providers/index.ts';
 import {initTmuxState} from '../source/tmux.ts';
 import type {TrackerIssue} from '../source/providers/types.ts';
-import {StatusHarness, until} from './program-status-harness.ts';
+import {StatusHarness, untilSeen} from './program-status-harness.ts';
 
 // The rail over a state.db that SQLite refuses to open: it has to draw, list
 // no space it cannot read, report the problem, and list the space once the
@@ -39,13 +41,17 @@ try {
 		path.join(harness.root, '.pappardelle.yml'),
 		'version: 1\ndefault_profile: fixture\nprofiles:\n  fixture:\n    display_name: Fixture\n    keywords: []\n',
 	);
+	// The database that replaces the unreadable one, with the space open.
+	const readableDir = path.join(harness.root, 'readable');
+	const replacement = createStateDaos({repo, stateDir: readableDir});
+	await replacement.registry.add(key);
+	replacement.disconnectStatusDaemon();
+	closeStateDb(stateDbPath(readableDir));
 	const stateDir = path.join(harness.root, 'state');
-	const registry = getRegistryPathForRepo(repo, stateDir);
-	mkdirSync(path.dirname(registry), {recursive: true});
-	writeFileSync(registry, JSON.stringify([key]));
+	mkdirSync(stateDir, {recursive: true});
 	const dbPath = path.join(stateDir, 'state.db');
 	writeFileSync(dbPath, 'not a database '.repeat(600));
-	const daos = createStateDaos({repo, stateDir, sqlite: true});
+	const daos = createStateDaos({repo, stateDir});
 	initTmuxState(daos);
 	const issue: TrackerIssue = {
 		identifier: key,
@@ -67,9 +73,12 @@ try {
 	view = await render(
 		React.createElement(App, {
 			daos,
-			paneLayout: null,
+			backend: createBackend('tmux', processBackendDeps(daos)),
+			layout: null,
+			isStandalone: false,
 			commitSha: 'fixture',
 			installedVersion: null,
+			statusReporter: new StatusReporter(() => true),
 		}),
 	);
 
@@ -79,7 +88,7 @@ try {
 				entry.component === 'app' &&
 				entry.message === 'Failed to refresh workspaces',
 		);
-	const unreadable = await until(
+	const unreadable = await untilSeen(
 		frame,
 		current => current.includes(repo) && refreshFailed(),
 		'the rail draws and reports the registry it could not read',
@@ -88,8 +97,8 @@ try {
 	assert.ok(!unreadable.includes(key), unreadable);
 	console.log('PASS actual App: draws the rail over an unreadable database');
 
-	rmSync(dbPath);
-	const readable = await until(
+	renameSync(stateDbPath(readableDir), dbPath);
+	const readable = await untilSeen(
 		frame,
 		current => current.includes(key),
 		'the space is listed once the database can be read',

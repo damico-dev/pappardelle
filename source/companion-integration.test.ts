@@ -1,10 +1,13 @@
 // `pappardelle companion` against a real tmux server. The server runs on its
 // own socket in a short temp directory, never the user's servers, and is
 // killed through that socket only.
+import {tmpdir} from 'node:os';
 import {spawnSync} from 'node:child_process';
 import {mkdtempSync, realpathSync, rmSync} from 'node:fs';
-import {setTimeout as delay} from 'node:timers/promises';
-import test from 'ava';
+import {expect, beforeAll, afterAll} from 'bun:test';
+import {hasTmux, tmuxTest} from '../test/helpers/tmux-test.ts';
+import {rejectionOf} from '../test/helpers/thrown.ts';
+import type {CompanionPanes} from './backend-port.ts';
 import {
 	closeCompanionPane,
 	CompanionError,
@@ -15,12 +18,12 @@ import {
 	sendCompanionKeys,
 } from './companion.ts';
 import type {OuterTmuxRunner} from './tmux.ts';
+import {tmuxCompanionPanes} from './tmux-companion-panes.ts';
 import {testTmuxState} from '../test/helpers/state.ts';
+import {killProcessesNaming} from '../test/helpers/processes.ts';
+import {REAL_TMUX_TIMEOUT_MS, until} from '../test/helpers/wait.ts';
 
-const tmuxTest =
-	spawnSync('tmux', ['-V']).status === 0 ? test.serial : test.serial.skip;
-
-const dir = realpathSync(mkdtempSync('/tmp/pc-'));
+const dir = realpathSync(mkdtempSync(`${tmpdir()}/pc-`));
 const socket = `${dir}/s`;
 const env = {...process.env, SHELL: '/bin/sh'};
 
@@ -42,7 +45,7 @@ function tmux(...args: string[]): string {
 	return r.stdout.trim();
 }
 
-const deps = {runner};
+const SPACE = {repo: 'itest', key: 'KEY-1'};
 const COMPANION = 'companion-itest-KEY-1';
 const AGENT = 'agent-itest-KEY-1';
 
@@ -51,17 +54,8 @@ const panesOf = (session: string) =>
 		'\n',
 	);
 
-async function waitFor(check: () => boolean): Promise<boolean> {
-	for (let attempt = 0; attempt < 60; attempt++) {
-		if (check()) return true;
-		await delay(50);
-	}
-
-	return false;
-}
-
-test.before(() => {
-	if (spawnSync('tmux', ['-V']).status !== 0) return;
+beforeAll(() => {
+	if (!hasTmux) return;
 	tmux(
 		'new-session',
 		'-d',
@@ -78,21 +72,29 @@ test.before(() => {
 	tmux('new-session', '-d', '-s', AGENT, '-c', dir, 'sleep 600');
 });
 
-// tmux.ts names a space's sessions from the stores. Without the database they
-// are the names idow gives a space, which is all this file needs.
-const stateTeardowns: Array<() => void> = [];
-test.before(() => {
-	testTmuxState(
-		{teardown: fn => stateTeardowns.push(fn)},
-		{repo: 'itest', sqlite: false},
-	);
+// tmux.ts names a space's sessions from the stores, as idow names them when
+// it opens a space.
+const stateTeardowns: Array<() => unknown> = [];
+let panes: CompanionPanes;
+beforeAll(() => {
+	const state = testTmuxState({
+		cleanup: fn => stateTeardowns.push(fn),
+		repo: 'itest',
+		spaces: ['KEY-1'],
+	});
+	panes = tmuxCompanionPanes({
+		identities: state.daos.spaceIdentities,
+		run: runner,
+		inner: runner,
+	});
 });
-test.after.always(() => {
-	for (const teardown of stateTeardowns) teardown();
+afterAll(async () => {
+	for (const step of stateTeardowns.reverse()) await step();
 });
 
-test.after.always(() => {
+afterAll(() => {
 	spawnSync('tmux', ['-S', socket, 'kill-server'], {env});
+	killProcessesNaming(socket);
 	rmSync(dir, {recursive: true, force: true});
 });
 
@@ -100,67 +102,78 @@ const sessions = () =>
 	tmux('list-sessions', '-F', '#{session_name}').split('\n');
 const SIDE = `${COMPANION}~side`;
 
-tmuxTest('companion verbs on a real tmux server', async t => {
+tmuxTest('companion verbs on a real tmux server', async () => {
 	const agentPanes = panesOf(AGENT);
 	const agentPid = () =>
 		tmux('display-message', '-p', '-t', `=${AGENT}:`, '#{pane_pid}');
 	const agentPidBefore = agentPid();
 
-	t.true(
-		runInCompanion(
-			'KEY-1',
-			{pane: 'side', split: 'down', size: '30%', command: 'sleep 600'},
-			deps,
-		).created,
-	);
-	t.true(sessions().includes(SIDE));
-	t.is(panesOf(COMPANION).length, 1);
+	expect(
+		await runInCompanion(panes, SPACE, {
+			pane: 'side',
+			split: 'down',
+			size: '30%',
+			command: 'sleep 600',
+		}),
+	).toStrictEqual({kind: 'created'});
+	expect(sessions().includes(SIDE)).toBe(true);
+	expect(panesOf(COMPANION).length).toBe(1);
 
 	// Running the same pane again replaces it instead of adding a split.
-	const again = runInCompanion(
-		'KEY-1',
-		{pane: 'side', split: 'right', command: 'sleep 601'},
-		deps,
-	);
-	t.false(again.created);
-	t.is(sessions().filter(name => name.startsWith(COMPANION)).length, 2);
-	const side = listCompanion('KEY-1', deps).find(p => p.name === 'side')!;
-	t.like(side, {split: 'down', size: '30%'});
-	t.true(
-		await waitFor(() =>
-			listCompanion('KEY-1', deps)
-				.find(p => p.name === 'side')!
-				.startCommand.includes('sleep 601'),
-		),
-	);
-	t.is(
-		tmux('display-message', '-p', '-t', `=${SIDE}:`, '#{pane_current_path}'),
-		dir,
-	);
-
-	sendCompanionKeys(
-		'KEY-1',
-		{pane: 'main', text: 'hello-companion', keys: [], enter: true},
-		deps,
-	);
-	t.true(
-		await waitFor(() =>
-			readCompanionPane('KEY-1', {pane: 'main', lines: 20}, deps).includes(
-				'hello-companion',
-			),
-		),
-	);
-
-	resizeCompanionPane('KEY-1', {pane: 'side', size: 5}, deps);
-	t.is(listCompanion('KEY-1', deps).find(p => p.name === 'side')?.size, 5);
-
-	t.throws(() => closeCompanionPane('KEY-1', 'main', deps), {
-		instanceOf: CompanionError,
+	const again = await runInCompanion(panes, SPACE, {
+		pane: 'side',
+		split: 'right',
+		command: 'sleep 601',
 	});
-	closeCompanionPane('KEY-1', 'side', deps);
-	t.false(sessions().includes(SIDE));
-	t.is(panesOf(COMPANION).length, 1);
+	expect(again).toStrictEqual({kind: 'restarted', replaced: false});
+	expect(sessions().filter(name => name.startsWith(COMPANION)).length).toBe(2);
+	const side = async () => {
+		const listed = await listCompanion(panes, SPACE);
+		return listed.find(p => p.name === 'side')!;
+	};
+	expect(await side()).toMatchObject({split: 'down', size: '30%'});
+	let sideCommand = '';
+	await until(
+		async () => {
+			const pane = await side();
+			sideCommand = pane.startCommand;
+			return sideCommand.includes('sleep 601');
+		},
+		{frame: () => sideCommand, timeoutMs: REAL_TMUX_TIMEOUT_MS},
+	);
+	expect(
+		tmux('display-message', '-p', '-t', `=${SIDE}:`, '#{pane_current_path}'),
+	).toBe(dir);
 
-	t.deepEqual(panesOf(AGENT), agentPanes);
-	t.is(agentPid(), agentPidBefore, "the agent's process was left running");
+	await sendCompanionKeys(panes, SPACE, {
+		pane: 'main',
+		text: 'hello-companion',
+		keys: [],
+		enter: true,
+	});
+	let mainText = '';
+	await until(
+		async () => {
+			mainText = await readCompanionPane(panes, SPACE, {
+				pane: 'main',
+				lines: 20,
+			});
+			return mainText.includes('hello-companion');
+		},
+		{frame: () => mainText, timeoutMs: REAL_TMUX_TIMEOUT_MS},
+	);
+
+	await resizeCompanionPane(panes, SPACE, {pane: 'side', size: 5});
+	const resized = await side();
+	expect(resized.size).toBe(5);
+
+	await rejectionOf(closeCompanionPane(panes, SPACE, 'main'), CompanionError);
+	await closeCompanionPane(panes, SPACE, 'side');
+	expect(sessions().includes(SIDE)).toBe(false);
+	expect(panesOf(COMPANION).length).toBe(1);
+
+	expect(panesOf(AGENT)).toStrictEqual(agentPanes);
+	expect(agentPid(), "the agent's process was left running").toBe(
+		agentPidBefore,
+	);
 });

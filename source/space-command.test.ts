@@ -3,24 +3,38 @@ import {once} from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test, {type ExecutionContext} from 'ava';
-import {contractTest} from '../test/helpers/dao-contract.ts';
+import {test, expect} from 'bun:test';
+import {teardown} from '../test/helpers/teardown.ts';
+import {terminalCore} from '../test/helpers/fake-terminal-core.ts';
+import {readStatus, tmuxBackendOver} from '../test/helpers/tmux-status.ts';
+import {unreachable} from '../test/helpers/unreachable.ts';
+import {unreachableHerdrRuntime} from '../test/helpers/unreachable-runtime.ts';
+import {storeTest} from '../test/helpers/store-test.ts';
 import {
 	testState,
 	writeClaudeStatus,
 	type TestState,
+	recordAgentSessions,
 } from '../test/helpers/state.ts';
 import type {ClaudeStatusInfo} from './claude-status.ts';
-import type {
-	ProgramStatusSnapshot,
-	StatusPane,
+import {createBackend, readBackendEnv} from './backends.ts';
+import {terminalLabels, terminalName} from './herdr/terminals.ts';
+import {
+	AGENT_PANE_FORMAT,
+	type ProgramStatusDao,
+	type ProgramStatusSnapshot,
 } from './program-status-monitor.ts';
 import {
 	runSpaceCommand,
 	type SpaceCommandDeps,
 	type SpaceDaos,
 } from './space-command.ts';
-import {newSpaceIdentity, worktreePathFor} from './space-identity.ts';
+import {
+	newSpaceIdentity,
+	sessionNamesFor,
+	worktreePathFor,
+} from './space-identity.ts';
+import {stateDbPath} from './state-db.ts';
 import type {OuterTmuxRunner} from './tmux.ts';
 
 const HOME = '/home/u';
@@ -42,33 +56,40 @@ function fakeTmux(panes: Pane[] = []) {
 	const verbs: string[] = [];
 	const runner: OuterTmuxRunner = args => {
 		verbs.push(args[0]!);
-		if (args[0] === 'list-panes') {
+		if (args[0] === 'list-sessions') {
 			return {
 				status: 0,
-				stdout: panes
-					.map(pane =>
-						[
-							pane.session,
-							pane.id,
-							pane.name ?? '',
-							pane.current ? '11' : '10',
-							pane.pinned ?? '',
-							pane.id,
-							'4242',
-							'0',
-							'1',
-							'',
-						].join('\t'),
-					)
-					.join('\n'),
+				stdout: [...new Set(panes.map(pane => pane.session))].join('\n'),
 			};
 		}
 
-		if (args[0] === 'has-session') {
-			const session = args[2]!.slice(1, -1);
+		if (args[0] === 'list-panes') {
+			const session = args.includes('-t')
+				? args[args.indexOf('-t') + 1]!.slice(1, -1)
+				: null;
+			const format = args.at(-1)!;
 			return {
-				status: panes.some(pane => pane.session === session) ? 0 : 1,
-				stdout: '',
+				status: 0,
+				stdout: panes
+					.filter(pane => session === null || pane.session === session)
+					.map(pane => {
+						const status = [pane.pinned ?? '', pane.id, '4242', '0', '1', ''];
+						const agentLine = [pane.current ? '11' : '10', ...status];
+						if (format === AGENT_PANE_FORMAT) return agentLine.join('\t');
+						if (format.startsWith('#{session_name}\t#{pane_id}')) {
+							return [
+								pane.session,
+								pane.id,
+								pane.name ?? '',
+								...agentLine,
+							].join('\t');
+						}
+
+						return format.startsWith('#{session_name}')
+							? [pane.session, pane.current ? '1' : '0', ...status].join('\t')
+							: [pane.id, pane.name ?? ''].join('\t');
+					})
+					.join('\n'),
 			};
 		}
 
@@ -79,11 +100,8 @@ function fakeTmux(panes: Pane[] = []) {
 }
 
 /** Stores whose spaces live where idow puts them under HOME. */
-function stateOf(
-	t: ExecutionContext,
-	options: Parameters<typeof testState>[1] = {},
-): TestState {
-	return testState(t, {home: HOME, mainRoot: () => MAIN_ROOT, ...options});
+function stateOf(options: Parameters<typeof testState>[0] = {}): TestState {
+	return testState({home: HOME, mainRoot: () => MAIN_ROOT, ...options});
 }
 
 /**
@@ -112,10 +130,14 @@ async function openSpace(
 
 function deps(
 	state: TestState,
-	overrides: Partial<SpaceCommandDeps> = {},
+	overrides: Partial<SpaceCommandDeps> & {
+		runner?: OuterTmuxRunner;
+		readSnapshot?: ProgramStatusDao['read'];
+	} = {},
 ): SpaceCommandDeps & {output: () => string; errors: () => string} {
 	const out: string[] = [];
 	const err: string[] = [];
+	const {runner = fakeTmux().runner, readSnapshot, ...rest} = overrides;
 	return {
 		checkout: () => ({
 			kind: 'checkout',
@@ -124,13 +146,14 @@ function deps(
 		daos: () => state.daos,
 		env: {},
 		cwd: '/',
-		runner: fakeTmux().runner,
+		backend: () =>
+			tmuxBackendOver(state.daos.spaceIdentities, runner, readSnapshot),
 		gitBranch: async directory =>
 			directory === MAIN_ROOT ? 'master' : path.basename(directory),
 		resolveKey: raw => raw,
 		out: text => out.push(text),
 		err: text => err.push(text),
-		...overrides,
+		...rest,
 		output: () => out.join('\n'),
 		errors: () => err.join('\n'),
 	};
@@ -144,24 +167,43 @@ async function run(
 	return {code, stdout: d.output(), stderr: d.errors()};
 }
 
+/** A space's sessions as the agent's hook records them, which no store method does. */
 function recordSessions(
 	state: TestState,
 	key: string,
 	sessions: Record<string, string>,
 ): void {
-	const file = state.daos.agentSessions.file(key);
-	fs.mkdirSync(path.dirname(file), {recursive: true});
-	fs.writeFileSync(
-		file,
-		JSON.stringify(
-			Object.fromEntries(
-				Object.entries(sessions).map(([profile, id]) => [
-					profile,
-					{session_id: id, pid: 1, started: null},
-				]),
-			),
-		),
-	);
+	recordAgentSessions(stateDbPath(state.stateDir), state.repo, key, sessions);
+}
+
+/** The stores, with the lookups of `keys` in one store failing as an unreadable store's do. */
+function unreadableFor(
+	state: TestState,
+	store: 'spaceState' | 'agentSessions',
+	keys: readonly string[],
+): SpaceDaos {
+	const unreadable = {
+		kind: 'unreadable' as const,
+		error: new Error('disk I/O error'),
+	};
+	const {spaceState, agentSessions} = state.daos;
+	return {
+		...state.daos,
+		spaceState:
+			store === 'spaceState'
+				? Object.assign(Object.create(spaceState) as typeof spaceState, {
+						lookup: (key: string) =>
+							keys.includes(key) ? unreadable : spaceState.lookup(key),
+					})
+				: spaceState,
+		agentSessions:
+			store === 'agentSessions'
+				? Object.assign(Object.create(agentSessions) as typeof agentSessions, {
+						sessions: (key: string) =>
+							keys.includes(key) ? unreadable : agentSessions.sessions(key),
+					})
+				: agentSessions,
+	};
 }
 
 /** One space history, written through the stores in a fixed order. */
@@ -195,26 +237,19 @@ async function history(state: TestState): Promise<void> {
 	recordSessions(state, 'STA-2', {claude: 'c-1', codex: 'x-1'});
 }
 
-test('both stores answer get and list the same for one history', async t => {
-	const outputs = [];
-	for (const sqlite of [false, true]) {
-		const state = stateOf(t, {sqlite, clock: CLOCK});
-		await history(state);
-		const tmux = fakeTmux([
-			{session: 'agent-repo-STA-2', id: '%3', current: true},
-		]).runner;
-		const get = await run(
-			['get', 'STA-2', '--json'],
-			deps(state, {runner: tmux}),
-		);
-		const list = await run(['list', '--json'], deps(state, {runner: tmux}));
-		outputs.push({get, list});
-	}
-
-	const [json, sqlite] = outputs;
-	t.deepEqual(sqlite, json);
-	const record = JSON.parse(json!.get.stdout) as Record<string, unknown>;
-	t.like(record, {
+test('get and list report one history as the stores hold it', async () => {
+	const state = stateOf({clock: CLOCK});
+	await history(state);
+	const tmux = fakeTmux([
+		{session: 'agent-repo-STA-2', id: '%3', current: true},
+	]).runner;
+	const get = await run(
+		['get', 'STA-2', '--json'],
+		deps(state, {runner: tmux}),
+	);
+	const list = await run(['list', '--json'], deps(state, {runner: tmux}));
+	const record = JSON.parse(get.stdout) as Record<string, unknown>;
+	expect(record).toMatchObject({
 		repo: 'repo',
 		key: 'STA-2',
 		phase: 'open',
@@ -235,22 +270,55 @@ test('both stores answer get and list the same for one history', async t => {
 		pipeline: 'passing',
 		unresolvedCommentCount: 2,
 	});
-	t.deepEqual(
-		(JSON.parse(json!.list.stdout) as Array<{key: string}>).map(
-			record => record.key,
-		),
-		['main', 'STA-10', 'STA-2', 'STA-1'],
-	);
+	expect(
+		(JSON.parse(list.stdout) as Array<{key: string}>).map(record => record.key),
+	).toStrictEqual(['main', 'STA-10', 'STA-2', 'STA-1']);
 });
 
-test('session names and targets encode dots and underscores, and name main', async t => {
-	const state = stateOf(t);
+test('list reads the panes of every space in the same tmux calls as one space', async () => {
+	const listPanes = async (keys: string[]) => {
+		const state = stateOf();
+		for (const key of ['main', ...keys]) await openSpace(state, key);
+		const tmux = fakeTmux(
+			keys.flatMap((key, index) => [
+				{session: `agent-repo-${key}`, id: `%${10 + index}`, current: true},
+				{session: `companion-repo-${key}`, id: `%${20 + index}`, name: 'main'},
+			]),
+		);
+		const list = await run(
+			['list', '--json'],
+			deps(state, {runner: tmux.runner}),
+		);
+		const panes = Object.fromEntries(
+			(JSON.parse(list.stdout) as Array<{key: string; panes: unknown}>).map(
+				record => [record.key, record.panes],
+			),
+		);
+		return {
+			calls: tmux.verbs.filter(verb => verb === 'list-panes').length,
+			panes,
+		};
+	};
+
+	const one = await listPanes([]);
+	const three = await listPanes(['STA-1', 'STA-2', 'STA-3']);
+	expect(three.calls).toBe(one.calls);
+	expect(three.panes).toStrictEqual({
+		main: {agent: null, companion: null},
+		'STA-1': {agent: '%10', companion: '%20'},
+		'STA-2': {agent: '%11', companion: '%21'},
+		'STA-3': {agent: '%12', companion: '%22'},
+	});
+});
+
+test('session names and targets encode dots and underscores, and name main', async () => {
+	const state = stateOf();
 	for (const key of ['a.b_c', 'bd-a3f8e9.1']) await openSpace(state, key);
 	const tmuxOf = async (key: string) => {
 		const {stdout} = await run(['get', key, '--field', 'tmux'], deps(state));
 		return JSON.parse(stdout) as unknown;
 	};
-	t.deepEqual(await tmuxOf('a.b_c'), {
+	expect(await tmuxOf('a.b_c')).toStrictEqual({
 		socket: 'pappardelle_inner',
 		socketFlag: '-L',
 		agentSession: 'agent-repo-a_b__c',
@@ -259,29 +327,31 @@ test('session names and targets encode dots and underscores, and name main', asy
 		agentTarget: '=agent-repo-a_b__c:',
 		companionTarget: '=companion-repo-a_b__c:',
 	});
-	t.like(await tmuxOf('bd-a3f8e9.1'), {
+	expect(await tmuxOf('bd-a3f8e9.1')).toMatchObject({
 		agentTarget: '=agent-repo-bd-a3f8e9_1:',
 	});
 	await openSpace(state, 'main');
-	t.like(await tmuxOf('main'), {agentTarget: '=agent-repo-main:'});
+	expect(await tmuxOf('main')).toMatchObject({
+		agentTarget: '=agent-repo-main:',
+	});
 });
 
-test('a socket path is passed with -S', async t => {
-	const state = stateOf(t, {env: {PAPPARDELLE_TMUX_SOCKET: '/tmp/inner.sock'}});
+test('a socket path is passed with -S', async () => {
+	const state = stateOf({env: {PAPPARDELLE_TMUX_SOCKET: '/tmp/inner.sock'}});
 	await openSpace(state, 'STA-1', {socket: '/tmp/inner.sock'});
 	const result = await run(
 		['get', 'STA-1', '--field', 'tmux.socketFlag', '--field', 'tmux.socket'],
 		deps(state),
 	);
-	t.deepEqual(JSON.parse(result.stdout), {
+	expect(JSON.parse(result.stdout)).toStrictEqual({
 		'tmux.socketFlag': '-S',
 		'tmux.socket': '/tmp/inner.sock',
 	});
 });
 
-contractTest(
+storeTest(
 	'an unregistered key with a live agent session is starting',
-	async (t, state) => {
+	async state => {
 		// idow records the space's names before it starts its sessions.
 		await openSpace(state, 'STA-5', {register: false});
 		const tmux = fakeTmux([{session: 'agent-repo-STA-5', id: '%1'}]).runner;
@@ -289,108 +359,200 @@ contractTest(
 			['get', 'STA-5', '--field', 'phase'],
 			deps(state, {runner: tmux}),
 		);
-		t.deepEqual(result, {code: 0, stdout: 'starting', stderr: ''});
+		expect(result).toStrictEqual({code: 0, stdout: 'starting', stderr: ''});
 	},
 );
 
-test('a key that is not open but has stored state is closed, and one with neither is unknown', async t => {
-	const state = stateOf(t);
+test('an unregistered key with a live agent under herdr-core is starting, with no tmux fields', async () => {
+	const state = stateOf();
+	const session = sessionNamesFor('STA-5', state.repo).agent;
+	const {core} = await terminalCore([
+		{
+			name: terminalName(session),
+			cwd: '/wt',
+			state: 'live',
+			labels: terminalLabels(session, 'agent', state.repo, 'STA-5'),
+		},
+	]);
+	const backend = createBackend('herdr', {
+		env: readBackendEnv({}),
+		identities: state.daos.spaceIdentities,
+		tuiMarker: {read: () => unreachable('no rail is entered')},
+		tmux: {
+			inner: () => unreachable('herdr runs no tmux'),
+			outer: () => unreachable('herdr runs no tmux'),
+			status: readStatus(),
+		},
+		connectCore: () => core,
+		herdr: async () => unreachable('no herdr pane is laid out'),
+		herdrApp: async () => unreachable('no Herdr window is laid out'),
+	});
+	const result = await run(
+		['get', 'STA-5', '--field', 'phase', '--field', 'tmux', '--field', 'panes'],
+		deps(state, {backend: () => backend}),
+	);
+	expect(JSON.parse(result.stdout)).toStrictEqual({
+		phase: 'starting',
+		tmux: null,
+		panes: {agent: null, companion: null},
+	});
+});
+
+test('a runtime that cannot be asked is said, and exits 4: the status is the hook record alone, and a key the registry lacks may be starting', async () => {
+	const state = stateOf();
+	await openSpace(state, 'STA-1');
+	const unreachableBackend = deps(state, {
+		backend: () => ({runtime: unreachableHerdrRuntime(), tmuxDetails: null}),
+	});
+
+	const got = await run(['get', 'STA-1', '--json'], unreachableBackend);
+	expect(got.code).toBe(4);
+	expect(JSON.parse(got.stdout)).toMatchObject({
+		key: 'STA-1',
+		phase: 'open',
+		runtimeUnavailable: expect.stringContaining('hc is not installed'),
+	});
+	expect(got.stderr).toStartWith(
+		"Could not ask the terminal runtime about STA-1's agent; its status is the hook's last record:",
+	);
+
+	const unregistered = await run(
+		['get', 'STA-9'],
+		deps(state, {
+			backend: () => ({runtime: unreachableHerdrRuntime(), tmuxDetails: null}),
+		}),
+	);
+	expect(unregistered.code).toBe(4);
+	expect(unregistered.stdout).toBe('');
+	expect(unregistered.stderr).toStartWith(
+		'Could not ask the terminal runtime whether STA-9 is starting:',
+	);
+
+	const listed = await run(
+		['list'],
+		deps(state, {
+			backend: () => ({runtime: unreachableHerdrRuntime(), tmuxDetails: null}),
+		}),
+	);
+	expect(listed.code).toBe(4);
+	expect(listed.stdout).toContain('STA-1');
+	expect(listed.stderr).toStartWith(
+		"Could not ask the terminal runtime about the agents; each status is the hook's last record:",
+	);
+});
+
+test('a key that is not open but has stored state is closed, and one with neither is unknown', async () => {
+	const state = stateOf();
 	await state.daos.spaceState.write('STA-7', {profile: 'dev'});
-	t.like(await run(['get', 'STA-7', '--field', 'phase'], deps(state)), {
+	expect(
+		await run(['get', 'STA-7', '--field', 'phase'], deps(state)),
+	).toMatchObject({
 		code: 0,
 		stdout: 'closed',
 	});
-	t.deepEqual(await run(['get', 'STA-8'], deps(state)), {
+	expect(await run(['get', 'STA-8'], deps(state))).toStrictEqual({
 		code: 1,
 		stdout: '',
 		stderr: 'No space STA-8',
 	});
 });
 
-test('a typed key the stores lack is looked up again as Pappardelle resolves it', async t => {
-	const state = stateOf(t);
+test('a typed key the stores lack is looked up again as Pappardelle resolves it', async () => {
+	const state = stateOf();
 	await openSpace(state, 'STA-8');
 	const result = await run(
 		['get', '8', '--field', 'key'],
 		deps(state, {resolveKey: raw => `STA-${raw}`}),
 	);
-	t.deepEqual(result, {code: 0, stdout: 'STA-8', stderr: ''});
+	expect(result).toStrictEqual({code: 0, stdout: 'STA-8', stderr: ''});
 });
 
-test('a registry or state store that cannot be read exits 3, never 1', async t => {
-	const unreadableRegistry = stateOf(t, {sqlite: false});
-	fs.writeFileSync(unreadableRegistry.registryFile, 'not json{');
+test('a typed key is resolved also when the runtime cannot say whether it as typed is starting', async () => {
+	const state = stateOf();
+	await openSpace(state, 'STA-8');
+	const result = await run(
+		['get', '8', '--field', 'key'],
+		deps(state, {
+			resolveKey: raw => `STA-${raw}`,
+			backend: () => ({runtime: unreachableHerdrRuntime(), tmuxDetails: null}),
+		}),
+	);
+	expect(result).toStrictEqual({code: 0, stdout: 'STA-8', stderr: ''});
+});
+
+test('a registry or state store that cannot be read exits 3, never 1', async () => {
+	const unreadableRegistry = stateOf();
+	fs.writeFileSync(
+		stateDbPath(unreadableRegistry.stateDir),
+		'not a database '.repeat(600),
+	);
 	const get = await run(
 		['get', 'STA-1', '--field', 'profile'],
 		deps(unreadableRegistry),
 	);
-	t.is(get.code, 3);
+	expect(get.code).toBe(3);
 	const list = await run(['list'], deps(unreadableRegistry));
-	t.is(list.code, 3);
+	expect(list.code).toBe(3);
 
-	const unreadableState = stateOf(t, {sqlite: false});
+	const unreadableState = stateOf();
 	await openSpace(unreadableState, 'STA-1');
-	fs.mkdirSync(unreadableState.daos.spaceState.file('STA-1'), {
-		recursive: true,
-	});
 	const result = await run(
 		['get', 'STA-1', '--field', 'profile'],
-		deps(unreadableState),
+		deps(unreadableState, {
+			daos: () => unreadableFor(unreadableState, 'spaceState', ['STA-1']),
+		}),
 	);
-	t.is(result.code, 3);
-	t.regex(result.stderr, /Could not read the state of STA-1/);
+	expect(result.code).toBe(3);
+	expect(result.stderr).toMatch(/Could not read the state of STA-1/);
 });
 
-contractTest(
+storeTest(
 	'an agent-sessions store that cannot be read fails only the lookups that read it',
-	async (t, state) => {
+	async state => {
 		await openSpace(state, 'STA-1');
 		await state.daos.spaceState.write('STA-1', {profile: 'dev'});
-		fs.mkdirSync(state.daos.agentSessions.file('STA-1'), {recursive: true});
-		t.deepEqual(
-			await run(['get', 'STA-1', '--field', 'profile'], deps(state)),
-			{code: 0, stdout: 'dev', stderr: ''},
-		);
+		const daos = () => unreadableFor(state, 'agentSessions', ['STA-1']);
+		expect(
+			await run(['get', 'STA-1', '--field', 'profile'], deps(state, {daos})),
+		).toStrictEqual({code: 0, stdout: 'dev', stderr: ''});
 		const sessions = await run(
 			['get', 'STA-1', '--field', 'agentSessions.claude'],
-			deps(state),
+			deps(state, {daos}),
 		);
-		t.is(sessions.code, 3);
-		t.regex(sessions.stderr, /Could not read the state of STA-1/);
+		expect(sessions.code).toBe(3);
+		expect(sessions.stderr).toMatch(/Could not read the state of STA-1/);
 	},
 );
 
-contractTest(
+storeTest(
 	'space list prints the spaces it could read and names the one it could not',
-	async (t, state) => {
+	async state => {
 		await openSpace(state, 'STA-1');
 		await openSpace(state, 'STA-2');
 		await state.daos.spaceState.write('STA-1', {profile: 'dev'});
-		fs.mkdirSync(state.daos.spaceState.file('STA-2'), {recursive: true});
+		const daos = () => unreadableFor(state, 'spaceState', ['STA-2']);
 
-		const json = await run(['list', '--json'], deps(state));
-		t.is(json.code, 3);
-		t.deepEqual(
+		const json = await run(['list', '--json'], deps(state, {daos}));
+		expect(json.code).toBe(3);
+		expect(
 			(JSON.parse(json.stdout) as Array<{key: string}>).map(
 				record => record.key,
 			),
-			['main', 'STA-1'],
-		);
-		t.regex(json.stderr, /^Could not read the state of STA-2: [^\n]+$/);
+		).toStrictEqual(['main', 'STA-1']);
+		expect(json.stderr).toMatch(/^Could not read the state of STA-2: [^\n]+$/);
 
-		const plain = await run(['list'], deps(state));
-		t.is(plain.code, 3);
-		t.deepEqual(
+		const plain = await run(['list'], deps(state, {daos}));
+		expect(plain.code).toBe(3);
+		expect(
 			plain.stdout.split('\n').map(line => line.split(' ')[0]),
-			['KEY', 'main', 'STA-1'],
-		);
-		t.is(plain.stderr, json.stderr);
+		).toStrictEqual(['KEY', 'main', 'STA-1']);
+		expect(plain.stderr).toBe(json.stderr);
 	},
 );
 
-test('a space named by PAPPARDELLE_SPACE belongs to PAPPARDELLE_REPO, not the nested checkout', async t => {
-	const outer = stateOf(t, {repo: 'repo'});
-	const nested = stateOf(t, {repo: 'nested'});
+test('a space named by PAPPARDELLE_SPACE belongs to PAPPARDELLE_REPO, not the nested checkout', async () => {
+	const outer = stateOf({repo: 'repo'});
+	const nested = stateOf({repo: 'nested'});
 	await openSpace(outer, 'STA-1');
 	await outer.daos.spaceState.write('STA-1', {profile: 'dev'});
 	const result = await run(
@@ -404,35 +566,37 @@ test('a space named by PAPPARDELLE_SPACE belongs to PAPPARDELLE_REPO, not the ne
 			env: {PAPPARDELLE_SPACE: 'STA-1', PAPPARDELLE_REPO: 'repo'},
 		}),
 	);
-	t.deepEqual(JSON.parse(result.stdout), {
+	expect(JSON.parse(result.stdout)).toStrictEqual({
 		repo: 'repo',
 		profile: 'dev',
 		worktreePath: '/home/u/.worktrees/repo/STA-1',
 	});
 });
 
-test('with no key and no PAPPARDELLE_SPACE, the space is the worktree the caller is in', async t => {
+test('with no key and no PAPPARDELLE_SPACE, the space is the worktree the caller is in', async () => {
 	const home = fs.realpathSync(
 		fs.mkdtempSync(path.join(os.tmpdir(), 'space-home-')),
 	);
-	t.teardown(() => fs.rmSync(home, {recursive: true, force: true}));
-	const state = stateOf(t, {home});
+	teardown(() => fs.rmSync(home, {recursive: true, force: true}));
+	const state = stateOf({home});
 	const inside = path.join(home, '.worktrees', 'repo', 'STA-1', 'src');
 	fs.mkdirSync(inside, {recursive: true});
 	await openSpace(state, 'STA-1', {home});
-	t.like(await run(['get', '--field', 'key'], deps(state, {cwd: inside})), {
+	expect(
+		await run(['get', '--field', 'key'], deps(state, {cwd: inside})),
+	).toMatchObject({
 		code: 0,
 		stdout: 'STA-1',
 	});
-	t.deepEqual(await run(['get'], deps(state, {cwd: home})), {
+	expect(await run(['get'], deps(state, {cwd: home}))).toStrictEqual({
 		code: 1,
 		stdout: '',
 		stderr: 'Not in a Pappardelle space; pass a KEY',
 	});
 });
 
-test('a space is reported under the names stored for it', async t => {
-	const state = stateOf(t, {sqlite: true});
+test('a space is reported under the names stored for it', async () => {
+	const state = stateOf();
 	await state.daos.spaceIdentities.record({
 		repo: 'repo',
 		key: 'STA-1',
@@ -445,7 +609,7 @@ test('a space is reported under the names stored for it', async t => {
 	});
 	await state.daos.registry.add('STA-1');
 	const result = await run(['get', 'STA-1', '--json'], deps(state));
-	t.like(JSON.parse(result.stdout), {
+	expect(JSON.parse(result.stdout)).toMatchObject({
 		worktreePath: '/elsewhere/STA-1',
 		branch: 'STA-1',
 		tmux: {
@@ -459,14 +623,14 @@ test('a space is reported under the names stored for it', async t => {
 	});
 });
 
-test('with no key, a worktree outside ~/.worktrees is found by its stored path', async t => {
+test('with no key, a worktree outside ~/.worktrees is found by its stored path', async () => {
 	const root = fs.realpathSync(
 		fs.mkdtempSync(path.join(os.tmpdir(), 'space-custom-')),
 	);
-	t.teardown(() => fs.rmSync(root, {recursive: true, force: true}));
+	teardown(() => fs.rmSync(root, {recursive: true, force: true}));
 	const worktree = path.join(root, 'checkouts', 'login');
 	fs.mkdirSync(path.join(worktree, 'src'), {recursive: true});
-	const state = stateOf(t, {sqlite: true});
+	const state = stateOf();
 	await state.daos.spaceIdentities.record(
 		newSpaceIdentity({
 			repo: 'repo',
@@ -476,20 +640,19 @@ test('with no key, a worktree outside ~/.worktrees is found by its stored path',
 		}),
 	);
 	await state.daos.registry.add('STA-1');
-	t.like(
+	expect(
 		await run(
 			['get', '--field', 'key'],
 			deps(state, {cwd: path.join(worktree, 'src')}),
 		),
-		{code: 0, stdout: 'STA-1'},
-	);
+	).toMatchObject({code: 0, stdout: 'STA-1'});
 });
 
-test('a space closed before identities were stored has no names', async t => {
-	const state = stateOf(t, {sqlite: true});
+test('a space closed before identities were stored has no names', async () => {
+	const state = stateOf();
 	await state.daos.spaceState.write('STA-7', {profile: 'dev'});
 	const result = await run(['get', 'STA-7', '--json'], deps(state));
-	t.like(JSON.parse(result.stdout), {
+	expect(JSON.parse(result.stdout)).toMatchObject({
 		phase: 'closed',
 		worktreePath: null,
 		tmux: null,
@@ -497,8 +660,8 @@ test('a space closed before identities were stored has no names', async t => {
 	});
 });
 
-test('outside a git checkout, get with a key or PAPPARDELLE_SPACE and list exit 1 with one line', async t => {
-	const state = stateOf(t);
+test('outside a git checkout, get with a key or PAPPARDELLE_SPACE and list exit 1 with one line', async () => {
+	const state = stateOf();
 	await openSpace(state, 'STA-1');
 	const outside = {checkout: () => ({kind: 'not-in-a-repo'}) as const};
 	const expected = {
@@ -507,19 +670,20 @@ test('outside a git checkout, get with a key or PAPPARDELLE_SPACE and list exit 
 		stderr:
 			"Not in a git repository; run it from a checkout of the space's repo",
 	};
-	t.deepEqual(await run(['get', 'STA-1'], deps(state, outside)), expected);
-	t.deepEqual(
+	expect(await run(['get', 'STA-1'], deps(state, outside))).toStrictEqual(
+		expected,
+	);
+	expect(
 		await run(
 			['get'],
 			deps(state, {...outside, env: {PAPPARDELLE_SPACE: 'STA-1'}}),
 		),
-		expected,
-	);
-	t.deepEqual(await run(['list'], deps(state, outside)), expected);
+	).toStrictEqual(expected);
+	expect(await run(['list'], deps(state, outside))).toStrictEqual(expected);
 });
 
-test('--field prints strings bare, objects as JSON and null as an empty line', async t => {
-	const state = stateOf(t);
+test('--field prints strings bare, objects as JSON and null as an empty line', async () => {
+	const state = stateOf();
 	await openSpace(state, 'STA-1');
 	await state.daos.spaceState.write('STA-1', {profile: 'dev'});
 	recordSessions(state, 'STA-1', {claude: 'c-1'});
@@ -528,20 +692,27 @@ test('--field prints strings bare, objects as JSON and null as an empty line', a
 			['get', 'STA-1', ...fields.flatMap(each => ['--field', each])],
 			deps(state),
 		);
-	t.like(await field('agentSessions.claude'), {code: 0, stdout: 'c-1'});
-	t.like(await field('agentSessions'), {stdout: '{"claude":"c-1"}'});
-	t.deepEqual(await field('title'), {code: 0, stdout: '', stderr: ''});
-	t.like(await field('prLinks'), {code: 0, stdout: '[]'});
-	t.like(await field('profile', 'pipeline'), {
+	expect(await field('agentSessions.claude')).toMatchObject({
+		code: 0,
+		stdout: 'c-1',
+	});
+	expect(await field('agentSessions')).toMatchObject({
+		stdout: '{"claude":"c-1"}',
+	});
+	expect(await field('title')).toStrictEqual({code: 0, stdout: '', stderr: ''});
+	expect(await field('prLinks')).toMatchObject({code: 0, stdout: '[]'});
+	expect(await field('profile', 'pipeline')).toMatchObject({
 		stdout: '{"profile":"dev","pipeline":null}',
 	});
-	t.like(await run(['get', 'STA-1', '--field=profile'], deps(state)), {
+	expect(
+		await run(['get', 'STA-1', '--field=profile'], deps(state)),
+	).toMatchObject({
 		stdout: 'dev',
 	});
 });
 
-test('--field outside the record is a usage error', async t => {
-	const state = stateOf(t);
+test('--field outside the record is a usage error', async () => {
+	const state = stateOf();
 	await openSpace(state, 'STA-1');
 	for (const field of [
 		'bogus',
@@ -550,12 +721,12 @@ test('--field outside the record is a usage error', async t => {
 		'agentSessions.a.b',
 	]) {
 		const {code} = await run(['get', 'STA-1', '--field', field], deps(state));
-		t.is(code, 2, field);
+		expect(code, field).toBe(2);
 	}
 });
 
-test('a stored or tmux field starts no process', async t => {
-	const state = stateOf(t);
+test('a stored or tmux field starts no process', async () => {
+	const state = stateOf();
 	await openSpace(state, 'STA-1');
 	const tmux = fakeTmux([{session: 'agent-repo-STA-1', id: '%1'}]);
 	let gitCalls = 0;
@@ -569,47 +740,44 @@ test('a stored or tmux field starts no process', async t => {
 			},
 		}),
 	);
-	t.is(result.code, 0);
-	t.deepEqual(tmux.verbs, []);
-	t.is(gitCalls, 0);
+	expect(result.code).toBe(0);
+	expect(tmux.verbs).toStrictEqual([]);
+	expect(gitCalls).toBe(0);
 });
 
-/** A hook status and a program status snapshot for STA-1's agent. */
-function statusDaos(
-	state: TestState,
-	hook: ClaudeStatusInfo,
-	snapshotPanes: string[],
-): SpaceDaos {
+/** STA-1's hook status, as the hook store answers for it. */
+function statusDaos(state: TestState, hook: ClaudeStatusInfo): SpaceDaos {
 	return {
 		...state.daos,
 		claudeStatus: {
 			...state.daos.claudeStatus,
 			readableKey: async (repo, name) => `${repo}-${name}`,
-			read: async key => (key === 'repo-STA-1' ? hook : null),
-		},
-		programStatus: {
-			...state.daos.programStatus,
-			async read(key: string, pane: StatusPane) {
-				snapshotPanes.push(pane.id);
-				const snapshot: ProgramStatusSnapshot = {
-					version: 1,
-					repo: 'repo',
-					key,
-					pane,
-					authoritative: true,
-					exited: false,
-					updatedAt: 0,
-					records: [],
-					info: {status: 'working', app: 'claude-code'},
-				};
-				return snapshot;
-			},
+			read: async key => (key === 'repo-STA-1' ? hook : {status: 'unknown'}),
 		},
 	};
 }
 
-test("status merges the hook's record with the snapshot of the session's pinned pane", async t => {
-	const state = stateOf(t);
+/** Snapshots of a working Claude, recording the pane each was read for. */
+function workingSnapshots(snapshotPanes: string[]): ProgramStatusDao['read'] {
+	return async (key, pane) => {
+		snapshotPanes.push(pane.id);
+		const snapshot: ProgramStatusSnapshot = {
+			version: 1,
+			repo: 'repo',
+			key,
+			pane,
+			authoritative: true,
+			exited: false,
+			updatedAt: 0,
+			records: [],
+			info: {status: 'working', app: 'claude-code'},
+		};
+		return snapshot;
+	};
+}
+
+test("status merges the hook's record with the snapshot of the session's pinned pane", async () => {
+	const state = stateOf();
 	await openSpace(state, 'STA-1');
 	const snapshotPanes: string[] = [];
 	const tmux = fakeTmux([
@@ -623,15 +791,11 @@ test("status merges the hook's record with the snapshot of the session's pinned 
 		['get', 'STA-1', '--field', 'status', '--field', 'panes'],
 		deps(state, {
 			runner: tmux.runner,
-			daos: () =>
-				statusDaos(
-					state,
-					{status: 'running_tool', tool: 'Bash'},
-					snapshotPanes,
-				),
+			readSnapshot: workingSnapshots(snapshotPanes),
+			daos: () => statusDaos(state, {status: 'running_tool', tool: 'Bash'}),
 		}),
 	);
-	t.deepEqual(JSON.parse(result.stdout), {
+	expect(JSON.parse(result.stdout)).toStrictEqual({
 		status: {
 			status: 'working',
 			app: 'claude-code',
@@ -641,62 +805,55 @@ test("status merges the hook's record with the snapshot of the session's pinned 
 		},
 		panes: {agent: '%2', companion: '%7'},
 	});
-	t.deepEqual(snapshotPanes, ['%2']);
-	t.deepEqual(tmux.verbs, ['list-panes']);
+	expect(snapshotPanes).toStrictEqual(['%2']);
 });
 
-test('without a session there are no panes and only the hook status', async t => {
-	const state = stateOf(t);
+test('without a session there are no panes and only the hook status', async () => {
+	const state = stateOf();
 	await openSpace(state, 'STA-1');
 	const snapshotPanes: string[] = [];
 	const result = await run(
 		['get', 'STA-1', '--field', 'status', '--field', 'panes'],
 		deps(state, {
-			daos: () =>
-				statusDaos(state, {status: 'waiting_for_input'}, snapshotPanes),
+			readSnapshot: workingSnapshots(snapshotPanes),
+			daos: () => statusDaos(state, {status: 'waiting_for_input'}),
 		}),
 	);
-	t.deepEqual(JSON.parse(result.stdout), {
+	expect(JSON.parse(result.stdout)).toStrictEqual({
 		status: {status: 'idle', app: 'claude-code', source: 'hook'},
 		panes: {agent: null, companion: null},
 	});
-	t.deepEqual(snapshotPanes, []);
+	expect(snapshotPanes).toStrictEqual([]);
 });
 
-test("main's status is read under its branch without the database, and under its key with it", async t => {
-	for (const [sqlite, reportedAs] of [
-		[false, 'repo-master'],
-		[true, 'repo-main'],
-	] as const) {
-		const state = stateOf(t, {repo: 'repo', sqlite});
-		await openSpace(state, 'main');
-		await writeClaudeStatus(state, {
-			sessionId: 's',
-			workspaceName: reportedAs,
-			status: 'processing',
-			lastUpdate: Date.now(),
-		});
-		const branchesRead: string[] = [];
-		const result = await run(
-			['get', 'main', '--field', 'status.status'],
-			deps(state, {
-				async gitBranch(directory) {
-					branchesRead.push(directory);
-					return 'master';
-				},
-			}),
-		);
-		t.deepEqual(result, {code: 0, stdout: 'working', stderr: ''}, reportedAs);
-		// Only a status keyed by branch needs git.
-		t.is(branchesRead.length, sqlite ? 0 : 1, reportedAs);
-	}
+test("main's status is read under its key, without asking git for its branch", async () => {
+	const state = stateOf({repo: 'repo'});
+	await openSpace(state, 'main');
+	await writeClaudeStatus(state, {
+		sessionId: 's',
+		workspaceName: 'repo-main',
+		status: 'processing',
+		lastUpdate: Date.now(),
+	});
+	const branchesRead: string[] = [];
+	const result = await run(
+		['get', 'main', '--field', 'status.status'],
+		deps(state, {
+			async gitBranch(directory) {
+				branchesRead.push(directory);
+				return 'master';
+			},
+		}),
+	);
+	expect(result).toStrictEqual({code: 0, stdout: 'working', stderr: ''});
+	expect(branchesRead).toStrictEqual([]);
 });
 
-function cli(t: ExecutionContext) {
+function cli() {
 	const root = fs.realpathSync(
 		fs.mkdtempSync(path.join(os.tmpdir(), 'papp-cli-space-get-')),
 	);
-	t.teardown(() => fs.rmSync(root, {recursive: true, force: true}));
+	teardown(() => fs.rmSync(root, {recursive: true, force: true}));
 	const projectRoot = path.resolve(import.meta.dirname, '..');
 	const repo = path.join(root, 'project');
 	const home = path.join(root, 'home');
@@ -754,7 +911,7 @@ profiles:
 					stdio: ['ignore', 'pipe', 'pipe'],
 				},
 			);
-			t.teardown(() => child.kill());
+			teardown(() => child.kill());
 			let stderr = '';
 			child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
 				stderr += chunk;
@@ -765,20 +922,17 @@ profiles:
 	};
 }
 
-test.serial(
-	'pappardelle space with a bad verb, flag or field exits 2 without opening a space',
-	async t => {
-		const f = cli(t);
-		for (const args of [
-			['space', 'bogus'],
-			['space', 'get', '--bogus'],
-			['space', 'get', '--field='],
-		]) {
-			const result = await f.run(args);
-			t.is(result.code, 2, args.join(' '));
-			t.regex(result.stderr, /Usage: pappardelle space get/);
-		}
+test('pappardelle space with a bad verb, flag or field exits 2 without opening a space', async () => {
+	const f = cli();
+	for (const args of [
+		['space', 'bogus'],
+		['space', 'get', '--bogus'],
+		['space', 'get', '--field='],
+	]) {
+		const result = await f.run(args);
+		expect(result.code, args.join(' ')).toBe(2);
+		expect(result.stderr).toMatch(/Usage: pappardelle space get/);
+	}
 
-		t.false(f.idowRan());
-	},
-);
+	expect(f.idowRan()).toBe(false);
+});

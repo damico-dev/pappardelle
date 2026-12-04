@@ -14,6 +14,15 @@ export function processesNaming(...texts: string[]): number[] {
 		.filter(pid => pid !== process.pid);
 }
 
+export function isAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /** Kill what `processesNaming` finds. For a teardown. */
 export function killProcessesNaming(...texts: string[]): void {
 	for (const pid of processesNaming(...texts)) {
@@ -21,4 +30,21 @@ export function killProcessesNaming(...texts: string[]): void {
 			process.kill(pid, 'SIGKILL');
 		} catch {}
 	}
+}
+
+/**
+ * Let what `processesNaming` finds exit on its own for a while, then kill
+ * it, and resolve once none is left. For a teardown about to remove a
+ * directory those processes may still write to.
+ */
+export async function stopProcessesNaming(
+	text: string,
+	graceMs = 3000,
+): Promise<void> {
+	const deadline = Date.now() + graceMs;
+	while (processesNaming(text).length > 0 && Date.now() < deadline)
+		await Bun.sleep(50);
+	const left = processesNaming(text);
+	killProcessesNaming(text);
+	while (left.some(pid => isAlive(pid))) await Bun.sleep(20);
 }

@@ -6,11 +6,13 @@
 // other ends every session, so both should take a deliberate command.
 
 import {z} from 'zod';
+import {KEY_NAMES_HINT, parseAgentKeys} from './agent-keys.ts';
 import {PANE_NAME_PATTERN, PANE_NAME_RULE} from './companion-splits.ts';
 import {MAX_WAIT_SECONDS} from './supervise-args.ts';
 import {WATCH_TARGETS, type WatchTarget} from './space-watch.ts';
 
 export type CliCall = {args: string[]; stdin?: string; cwd?: string};
+export type ToolContext = {sender?: string};
 
 export type McpTool = {
 	name: string;
@@ -18,7 +20,7 @@ export type McpTool = {
 	readOnly: boolean;
 	destructive: boolean;
 	inputSchema: z.ZodRawShape;
-	toCli: (input: Record<string, unknown>) => CliCall;
+	toCli: (input: Record<string, unknown>, context?: ToolContext) => CliCall;
 };
 
 function defineTool<Shape extends z.ZodRawShape>(tool: {
@@ -27,7 +29,7 @@ function defineTool<Shape extends z.ZodRawShape>(tool: {
 	readOnly?: boolean;
 	destructive?: boolean;
 	inputSchema: Shape;
-	toCli: (input: z.infer<z.ZodObject<Shape>>) => CliCall;
+	toCli: (input: z.infer<z.ZodObject<Shape>>, context?: ToolContext) => CliCall;
 }): McpTool {
 	return {
 		readOnly: false,
@@ -63,10 +65,19 @@ const key = z
 	.describe(
 		'Space key, such as STA-696. main is the main checkout. A bare number takes the team prefix',
 	);
-const tmuxKeys = z
+const keyNames = z
 	.array(z.string())
 	.min(1)
-	.describe('tmux key names, such as Escape, S-Tab or C-c, pressed in order');
+	.superRefine((names, context) => {
+		const parsed = parseAgentKeys(names);
+		if (parsed.kind === 'invalid') {
+			context.addIssue({
+				code: 'custom',
+				message: `Unknown key ${JSON.stringify(parsed.name)}; ${parsed.hint}`,
+			});
+		}
+	});
+const agentKeys = keyNames.describe(`${KEY_NAMES_HINT}, pressed in order`);
 
 /**
  * Approved without a prompt on every agent: the companion tools because an
@@ -112,7 +123,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'companion_run',
 		description:
-			"Run a command in a pane of a space's companion, replacing what runs there. An existing pane restarts with the new command, so running again with the same name doesn't add a pane. A missing pane is split off main, and the TUI shows it in a framed pane of its own. Use a named split for an app, dev server or test watcher so the user can watch it start. The result says whether the TUI is showing it or when it will",
+			"Run a command in a pane of a space's companion, replacing what runs there. An existing pane restarts with the new command, so running again with the same name doesn't add a pane. A missing pane is split off main, and the TUI shows it in a framed pane of its own. Check companion_list and companion_read first and reuse a pane that already shows what you need; add a split only when none does. Use a named split for an app, dev server or test watcher so the user can watch it start. The result says whether the TUI is showing it or when it will",
 		inputSchema: {
 			command: z
 				.string()
@@ -121,7 +132,9 @@ export const MCP_TOOLS: readonly McpTool[] = [
 			split: z
 				.enum(['right', 'down'])
 				.optional()
-				.describe('Direction for a new pane. Defaults to down'),
+				.describe(
+					'Side of main a new pane with a size goes on. Defaults to down. Under tmux, panes with no size share the column with main as a grid of even cells, whichever side they name',
+				),
 			size: splitSize.optional(),
 			space,
 		},
@@ -144,7 +157,9 @@ export const MCP_TOOLS: readonly McpTool[] = [
 			enter: z
 				.boolean()
 				.optional()
-				.describe('Press Enter after the text. Defaults to true'),
+				.describe(
+					'Press Enter after the text. Defaults to true; false works only under the tmux backend',
+				),
 			pane,
 			space,
 		},
@@ -162,7 +177,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 		name: 'companion_press_keys',
 		description:
 			'Press keys in the program running in a companion pane, with no Enter after them',
-		inputSchema: {keys: tmuxKeys, pane, space},
+		inputSchema: {keys: agentKeys, pane, space},
 		toCli: ({keys, pane, space}) => ({
 			args: [
 				'companion',
@@ -174,7 +189,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	}),
 	defineTool({
 		name: 'companion_read',
-		description: 'Read the last lines a companion pane is showing',
+		description:
+			'Read the last lines a companion pane is showing: what the user sees, not evidence that your work runs',
 		readOnly: true,
 		inputSchema: {
 			lines: z
@@ -193,7 +209,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'companion_resize',
 		description:
-			"Resize a companion split along the way it was split: its width for right, its height for down. The size is kept for that split. main's width is the companion column; set it with companion_width",
+			"Resize a companion split along the way it was split: its width for right, its height for down. The size is kept for that split, which then sits beside main on its side instead of in the grid that splits with no size share under tmux. main's width is the companion column; set it with companion_width",
 		inputSchema: {
 			pane: paneName.describe('Pane name'),
 			size: splitSize,
@@ -216,7 +232,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'companion_list',
 		description:
-			"List a space's companion panes: name, pane id, command, size in cells, which way and how big each split was asked for, and whether the TUI is showing it",
+			"List a space's companion panes: name, command, size in cells, which way and how big each split was asked for, and whether the TUI is showing it (unknown where the backend cannot tell)",
 		readOnly: true,
 		inputSchema: {space},
 		toCli: ({space}) => ({
@@ -226,7 +242,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'companion_width',
 		description:
-			"Set a space's companion column width in the TUI. It applies while that space is selected and survives a TUI restart. The result says whether the TUI applied it (it may clamp it to fit) or when it will",
+			"Set a space's companion column width in the TUI. It applies while that space is selected and survives a TUI restart. The result says whether the TUI applied it (it may clamp it to fit) or when it will. tmux backend only: under herdr and herdr-app the window sets the width",
 		inputSchema: {
 			width: z
 				.string()
@@ -320,7 +336,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'space_send',
 		description:
-			"Type a prompt into a space's agent TUI as if the user did: clears the input line, types the text literally, presses Enter. Slash commands are prompts. Use it when the user asks for it; to talk to another agent, use SendMessage. Fails with No active session when the agent's session isn't running: reopen with space_open (resume and wait) first. Fails with Not submitted when the text reached the input box but didn't send: it is still there, so look at space_screen before sending again, since a resend would see it as a draft",
+			"Type a prompt into a space's agent TUI as if the user did: clears the input line, types the text literally, presses Enter. Slash commands are prompts. In Claude Code, use SendMessage for another Claude space; otherwise use space_send (prepends [from <caller>] to non-command prompts). Fails with No active session when the agent's session isn't running: reopen with space_open (resume and wait) first. Fails with Not submitted when the text reached the input box but didn't send: it is still there, so look at space_screen before sending again, since a resend would see it as a draft",
 		inputSchema: {
 			key,
 			text: z.string().min(1),
@@ -331,16 +347,23 @@ export const MCP_TOOLS: readonly McpTool[] = [
 					"Send even though the agent's input box has text in it, which sending clears. Without it, a draft fails the send so a person's typing isn't thrown away",
 				),
 		},
-		toCli: ({key, text, force}) => ({
-			args: ['send', key, ...(force ? ['--force'] : [])],
-			stdin: text,
-		}),
+		toCli({key, text, force}, context) {
+			const sender = context?.sender;
+			// Slash commands (/clear, /compact), Codex skills ($skill), shell
+			// escapes (!) and Claude notes (#) are dispatched directly, never tagged.
+			const body =
+				sender && !/^\s*[/$!#]/.test(text) ? `[from ${sender}] ${text}` : text;
+			return {
+				args: ['send', key, ...(force ? ['--force'] : [])],
+				stdin: body,
+			};
+		},
 	}),
 	defineTool({
 		name: 'space_press_keys',
 		description:
-			"Press keys in a space's agent TUI, without clearing or submitting anything. In Claude Code, Escape interrupts the turn, S-Tab cycles the permission mode (default, accept edits, plan), C-c clears the input and twice in a row exits",
-		inputSchema: {key, keys: tmuxKeys},
+			"Press keys in a space's agent TUI, without clearing or submitting anything. In Claude Code and agy, Escape interrupts the turn and S-Tab cycles the mode (agy vim insert mode and idle banners are handled automatically); in Claude Code, C-c clears the input and twice in a row exits",
+		inputSchema: {key, keys: agentKeys},
 		toCli: ({key, keys}) => ({
 			args: ['send', key, ...keys.flatMap(name => ['--keys', name])],
 		}),
@@ -379,7 +402,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'space_state',
 		description:
-			"What a space's agent is doing: working, permission (a tool prompt, with the command, the subagent that asked and the numbered options), question (an AskUserQuestion dialog), auth, dialog (a Codex dialog such as folder trust; a person answers it), usage_limit (Codex, with the reset time), draft (text sitting in the input box), idle or no_session",
+			"What a space's agent is doing: working, permission (a tool prompt, with the command, the subagent that asked and the numbered options), question (a question dialog), auth, dialog (a Codex or agy dialog such as folder trust, artifact review, settings or Models & Quota; a person answers it), usage_limit (with the reset time), draft (text sitting in the input box), idle, exited or no_session, plus any deferredSchedules waiting to retry",
 		readOnly: true,
 		inputSchema: {key},
 		toCli: ({key}) => ({args: ['state', key, '--json']}),
@@ -394,14 +417,14 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'space_wait',
 		description:
-			"Wait until a space's agent reaches a state, instead of checking it over and over. Returns its state and screen tail, or timedOut with the state as it is then: call it again to keep waiting. A space with no agent session returns at once with state no_session",
+			"Wait until a space's agent reaches a state, instead of checking it over and over. Returns its state and screen tail, or timedOut with the state as it is then: call it again to keep waiting. A space with no agent session or an exited agent returns at once with state no_session or exited",
 		readOnly: true,
 		inputSchema: {
 			key,
 			until: z
 				.enum(['working', 'idle', 'blocked', 'ready', 'changed'])
 				.describe(
-					'blocked: a prompt, question, login or usage limit. ready: anything but working. changed: any state other than the current one',
+					'blocked: a prompt, question, login, dialog or usage limit. ready: anything but working. changed: any state other than the current one',
 				),
 			timeout_seconds: z
 				.number()
@@ -420,7 +443,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'space_watch',
 		description:
-			"Wait for any of several spaces to change state, for a supervising loop: call it, handle what it returns with space_answer or space_send, then call it again with the cursor it returned. Returns result changed with each space's old and new state and, for one waiting on a person, its prompt, question or dialog; or result timed_out. Without since, spaces already in an until state return at once; with it, only what changed after that cursor, so nothing that happened while you were handling another space is missed",
+			"Wait for any of several spaces to change state, for a supervising loop: call it, handle what it returns with space_answer or space_send, then call it again with the cursor it returned. Returns result changed with each space's old and new state and, for one waiting on a person, its prompt, question or dialog (plus any deferredSchedules); or result timed_out. Without since, spaces already in an until state return at once; with it, only what changed after that cursor, so nothing that happened while you were handling another space is missed",
 		readOnly: true,
 		inputSchema: {
 			keys: z
@@ -433,7 +456,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 				.array(z.enum(WATCH_TARGETS as [WatchTarget, ...WatchTarget[]]))
 				.optional()
 				.describe(
-					'Return only for these states, and for a space that closes. blocked is any state waiting on a person: permission, question, auth, dialog or usage_limit. Without until, any change returns',
+					'Return only for these states, and for a space that closes or whose agent exits. blocked is any state waiting on a person: permission, question, auth, dialog or usage_limit. Without until, any change returns',
 				),
 			since: z
 				.string()
@@ -485,12 +508,10 @@ export const MCP_TOOLS: readonly McpTool[] = [
 				.describe(
 					"Typed into a single-select question's free-text row (Type something) and submitted",
 				),
-			keys: z
-				.array(z.string())
-				.min(1)
+			keys: keyNames
 				.optional()
 				.describe(
-					'tmux key names instead of an option. On a permission prompt only Escape, which declines',
+					`${KEY_NAMES_HINT}, instead of an option. On a permission prompt only Escape, which declines`,
 				),
 		},
 		toCli: ({key, option, options, text, keys}) => ({
@@ -545,7 +566,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'space_schedule',
 		description:
-			"Wake a space's agent later with an OS timer, which runs even when this session and the TUI don't: at (send message at a time), after_limit (send message, default continue, once its Codex usage limit resets), or keep_going (every interval: continue after a limit, and the nudge when the agent sits idle two checks in a row; never over a draft)",
+			"Wake a space's agent later with an OS timer, which runs even when this session and the TUI don't: at (send message at a time), after_limit (send message, default continue, once its usage limit resets), or keep_going (every interval: continue after a limit, and the nudge when the agent sits idle two checks in a row; never over a draft). Dismisses Codex's model-switch offer and agy's Models & Quota panel before sending; deferred one-shot jobs retry automatically",
 		inputSchema: {
 			key,
 			kind: z.enum(['at', 'after_limit', 'keep_going']),
@@ -578,7 +599,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	}),
 	defineTool({
 		name: 'space_schedules',
-		description: 'List scheduled wake-ups, for one space or all',
+		description:
+			'List scheduled wake-ups (including deferred retry count and reason), for one space or all',
 		readOnly: true,
 		inputSchema: {key: key.optional()},
 		toCli: ({key}) => ({args: ['schedules', ...(key ? [key] : [])]}),
@@ -615,13 +637,13 @@ export const MCP_TOOLS: readonly McpTool[] = [
 				.string()
 				.optional()
 				.describe(
-					"An agent profile name from agent_profiles_list, for this launch only: the space's next launch goes back to its profile's agent. Not applied when the space's agent is already running",
+					"An agent profile name from agent_profiles_list. The space keeps it for later launches; without it an existing space resumes on the agent profile it last ran. Not applied when the space's agent is already running",
 				),
 			wait: z
 				.boolean()
 				.optional()
 				.describe(
-					"Wait up to 60s for the space's agent to start, and fail if it isn't confirmed. Set it before space_send to a space you just reopened: a failed launch leaves a shell in the pane, which would run the text as a command. Spaces running Codex never confirm, since Codex doesn't report its status",
+					"Wait up to 60s for the space's agent to start, and fail if it isn't confirmed. Set it before space_send to a space you just reopened: a failed launch leaves a shell in the pane, which would run the text as a command. Confirmations come from Claude hooks or native OSC program status (Codex, OpenCode, agy, Pi); agents without either never confirm",
 				),
 		},
 		toCli: ({input, resume, profile, agent_profile, wait}) => ({
@@ -629,6 +651,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 				...flags({profile, 'agent-profile': agent_profile}),
 				...(resume === undefined ? [] : [resume ? '--resume' : '--no-resume']),
 				...(wait ? ['--wait'] : []),
+				'--yes',
 				'--',
 				input,
 			],
@@ -677,7 +700,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'tui_panes',
 		description:
-			"Diagnostics: what each running TUI's rail and viewer panes are running (pane_start_command), to check which build they're on",
+			"Diagnostics: what each running TUI's rail and viewer panes are running (pane_start_command), to check which build they're on. tmux backend only",
 		readOnly: true,
 		inputSchema: {},
 		toCli: () => ({args: ['tui', 'panes']}),
@@ -685,7 +708,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'tui_focus_log',
 		description:
-			'Diagnostics: log every change of the active pane in the TUIs and of client focus flags for a number of seconds, while the user reproduces a focus problem',
+			'Diagnostics: log every change of the active pane in the TUIs and of client focus flags for a number of seconds, while the user reproduces a focus problem. tmux backend only',
 		readOnly: true,
 		inputSchema: {
 			seconds: z
@@ -701,7 +724,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'tui_restart',
 		description:
-			"Restart this repo's TUI when it looks frozen or stale, and confirm it came back. Agent sessions keep running",
+			"Restart this repo's TUI when it looks frozen or stale, and confirm it came back. Agent sessions keep running. tmux backend only: under herdr and herdr-app the user quits the TUI with q and runs pappardelle again",
 		inputSchema: {},
 		toCli: () => ({args: ['restart']}),
 	}),

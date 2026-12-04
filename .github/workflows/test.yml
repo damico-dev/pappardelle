@@ -8,18 +8,12 @@ on:
 
 jobs:
   bun-tests:
-    name: Bun Tests (${{ matrix.os }}, sqliteState ${{ matrix.sqlite_state }})
+    name: Bun Tests (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        # experimental.sqliteState off and on: the files alone, then the
-        # database with the files kept beside it and status through the
-        # status daemon.
-        sqlite_state: ['0', '1']
     runs-on: ${{ matrix.os }}
-    env:
-      PAPPARDELLE_SQLITE_STATE: ${{ matrix.sqlite_state }}
 
     steps:
       - name: Checkout repository
@@ -48,7 +42,7 @@ jobs:
         run: bun run build
 
       - name: Typecheck
-        run: bun run typecheck
+        run: bun run typecheck:test
 
       - name: Install terminal test tools (Linux)
         if: runner.os == 'Linux'
@@ -63,7 +57,7 @@ jobs:
 
       # Formatting and lint are checked here, not just in the monorepo, because
       # sync-back pushes a merged PR's diff *directly to monorepo master* — no
-      # PR, no gate. When this workflow only ran ava, a chardigio-side PR could
+      # PR, no gate. When this workflow only ran the unit tests, a chardigio-side PR could
       # (and did, in #5) land a prettier violation straight onto a red master
       # with every check green here. These steps have to mirror the monorepo's
       # .github/workflows/pappardelle.yml or that hole reopens.
@@ -74,25 +68,68 @@ jobs:
         run: bun --bun xo
 
       - name: Run tests
-        run: bun --bun ava 'source/**/*.test.ts'
+        run: bun run test:unit
 
       - name: Test the compiled CLI after relocation
         env:
           PAPPARDELLE_TEST_STANDALONE: '1'
-        run: bun --bun ava --serial source/open-space-command.test.ts
+        run: bun run test:unit source/open-space-command.test.ts
+
+      # Linux has no osascript.
+      - name: Launcher session names through osascript (macOS)
+        if: runner.os == 'macOS'
+        run: ./scripts/test-session-name-encoding.sh
+
+      - name: Integration checks
+        run: bun run test:integration
+
+  tmux-floor:
+    name: Program status on tmux 3.4
+    runs-on: ubuntu-latest
+    env:
+      # The oldest tmux Pappardelle supports: MIN_TMUX_VERSION in
+      # source/tmux-version.ts. Move both together.
+      TMUX_FLOOR_VERSION: '3.4'
+      TMUX_FLOOR_SHA256: 551ab8dea0bf505c0ad6b7bb35ef567cdde0ccb84357df142c254f35a23e19aa
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build
+        run: bun run build
+
+      - name: Install build and test tools
+        run: sudo apt-get update && sudo apt-get install -y libevent-dev libncurses-dev bison shellcheck
+
+      - name: Build tmux ${{ env.TMUX_FLOOR_VERSION }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o tmux.tar.gz "https://github.com/tmux/tmux/releases/download/$TMUX_FLOOR_VERSION/tmux-$TMUX_FLOOR_VERSION.tar.gz"
+          echo "$TMUX_FLOOR_SHA256  tmux.tar.gz" | sha256sum -c -
+          tar xzf tmux.tar.gz
+          cd "tmux-$TMUX_FLOOR_VERSION"
+          ./configure --prefix="$RUNNER_TEMP/tmux-floor"
+          make -j"$(nproc)"
+          make install
+          echo "$RUNNER_TEMP/tmux-floor/bin" >> "$GITHUB_PATH"
+
+      - name: Check the tests run tmux ${{ env.TMUX_FLOOR_VERSION }}
+        run: test "$(tmux -V)" = "tmux $TMUX_FLOOR_VERSION"
 
       - name: Verify program status transport, lifecycle, cleanup and app
-        run: |
-          bun integration-tests/verify-program-status.ts
-          bun integration-tests/verify-program-status-lifecycle.ts
-          bun integration-tests/verify-program-status-cleanup.ts
-          bun integration-tests/verify-program-status-app.ts
+        run: bun run test:integration program-status program-status-lifecycle program-status-cleanup program-status-app program-resume
 
-      - name: Verify the rail over a state database that cannot be read
-        run: bun integration-tests/verify-unreadable-state-app.ts
-
-      - name: Verify tmux popups close and release their pty
-        run: bun integration-tests/verify-popup-close.ts
+      - name: Verify status reports reach the terminal through tmux
+        run: bun run test:integration status-report
 
   shell-tests:
     name: Shell Tests
@@ -109,24 +146,25 @@ jobs:
             https://github.com/mikefarah/yq/releases/download/v4.54.3/yq_linux_amd64
           sudo chmod +x /usr/local/bin/yq
 
+      # test-install-shim.sh builds the executable through install.sh.
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+
       - name: Beads ID prefix matching
         run: ./scripts/test-beads-id-prefixes.sh
 
+      - name: Derived issue title
+        run: ./scripts/test-derive-title.sh
+
       - name: Issue project extraction
         run: ./scripts/test-extract-issue-project.sh
-
-      - name: tmux session name encoding
-        run: ./scripts/test-session-name-encoding.sh
 
       - name: Config layer merge in idow
         run: ./scripts/test-config-layers.sh
 
       - name: Worktree creation and offline branch reuse
-        env:
-          GIT_AUTHOR_NAME: Test
-          GIT_AUTHOR_EMAIL: test@example.com
-          GIT_COMMITTER_NAME: Test
-          GIT_COMMITTER_EMAIL: test@example.com
         run: ./scripts/test-create-worktree.sh
 
       - name: Claude model and effort resolution
@@ -134,6 +172,12 @@ jobs:
 
       - name: companion_command resolution
         run: ./scripts/test-companion-command.sh
+
+      - name: Linear project auto-assignment
+        run: ./scripts/test-default-project.sh
+
+      - name: Jira issue creation
+        run: ./scripts/test-create-issue-jira.sh
 
       # Skips where the runner has no systemd user manager.
       - name: Scheduled wake-ups on systemd
@@ -148,15 +192,23 @@ jobs:
       - name: Workspace launcher quoting and viewer rebuild
         run: ./scripts/test-workspace-launchers.sh
 
+      # The resume case needs the executable.
+      - name: Build the executable
+        run: bun install --frozen-lockfile && bun run build
+
+      # The history case skips where zsh is missing.
+      - name: Agent and companion session start
+        run: ./scripts/test-start-agent-session.sh
+
+      - name: Install snapshot and shim
+        run: ./scripts/test-install-shim.sh
+
+      - name: Sync Back diff apply and wait
+        run: ./scripts/test-sync-back-apply.sh
+
   python-tests:
-    name: Python Tests (sqliteState ${{ matrix.sqlite_state }})
-    strategy:
-      fail-fast: false
-      matrix:
-        sqlite_state: ['0', '1']
+    name: Python Tests
     runs-on: ubuntu-latest
-    env:
-      PAPPARDELLE_SQLITE_STATE: ${{ matrix.sqlite_state }}
 
     steps:
       - name: Checkout repository
@@ -176,8 +228,12 @@ jobs:
         with:
           python-version: '3.13'
 
+      # The hook tests that start tmux skip without it.
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
       - name: Install pytest
         run: pip install pytest
 
       - name: Run hook tests
-        run: pytest plugins/pappardelle/hooks/ -v
+        run: test/helpers/tmux-guard-run.sh pytest plugins/pappardelle/hooks/ -v

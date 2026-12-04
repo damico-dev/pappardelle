@@ -95,7 +95,8 @@ The ticket rail reads [OSC 7501 Program Status Protocol](https://www.superlogica
 | Status                                                   | Indicator                                    |
 | -------------------------------------------------------- | -------------------------------------------- |
 | Working                                                  | Orange animation                             |
-| Idle or done                                             | Green dot                                    |
+| Idle, or done and already looked at                      | Green dot                                    |
+| Finished a turn you haven't looked at (unread)           | Blue dot                                     |
 | Blocked on a question                                    | Blue question mark and attention highlight   |
 | Blocked on permission, authentication, or another reason | Red exclamation mark and attention highlight |
 | Error                                                    | Red cross                                    |
@@ -107,13 +108,21 @@ Claude hooks supply fallback status until the pane emits its first valid native 
 
 Native working and blocked records have no timeout. Returning from the agent command to the login shell emits OSC 133 A and removes active records; done and error survive. Monitoring stays pinned to the agent pane across window selection and splits. Replacing its process creates a new generation. Monitors remain alive when the TUI closes; closing a workspace revokes its snapshots and leases through both the TUI and CLI. Hook fallback retains its ten-minute timeout for active work.
 
-A read-only `pipe-pane` monitor parses status and writes atomic snapshots without wrapping the agent. With [`experimental.sqliteState`](pappardelle-config.md#experimental-sqlite-state) on it sends each snapshot to the status daemon and writes no snapshot file. Agent sessions set Pi and agy's reporting overrides so they report through tmux without capability negotiation. The monitor never injects replies or keyboard input. Existing unrelated pane pipes are left with their owner, with hooks providing fallback. See [installed-agent results and QA evidence](integration-tests/STE-37-verification.md) and [local protocol verification](integration-tests/README.md#program-status).
+A read-only `pipe-pane` monitor parses status without wrapping the agent and sends each snapshot to the [status daemon](pappardelle-config.md#status-daemon). Agent sessions set Pi and agy's reporting overrides so they report through tmux without capability negotiation. The monitor never injects replies or keyboard input. Existing unrelated pane pipes are left with their owner, with hooks providing fallback. See [installed-agent results and QA evidence](integration-tests/STE-37-verification.md) and [local protocol verification](integration-tests/README.md#program-status).
 
 Existing sessions gain a monitor when the TUI opens.
 
+#### Reporting to the terminal
+
+The TUI reports status back to the terminal it runs in, with the same protocol, so a terminal that supports it ([Rex](https://www.superlogical.com/rex/docs/build/program-status), for one) can show a tab as working or blocked while you are elsewhere. Each space with a known status gets a child record titled with its issue. Its `id` is its place in the rail and its key, such as `01.STA-12`, because the terminal lists child records by id. By default only the main space, where the sous-chef runs, reports blocked, error and done; every other space reports working or idle with its real state in the message, so a terminal that rings for those states rings for the coordinator and not for every agent working in parallel. [`status_notifications`](pappardelle-config.md#status-notifications) reports every space's real state, or nothing, instead. Under the default the root record is the sous-chef's own; otherwise it carries the most urgent space (blocked, error, working, done, then idle; ties go to the higher row in the rail) with `app=pappardelle`, which the children inherit. Terminals that don't know the protocol ignore it. Standalone `idow` windows report nothing.
+
+A space is **unread** when its agent finishes a turn (working to idle, or a native `done`) while you aren't looking at it: the agent viewer shows another space, or the terminal doesn't have focus. The rail draws it with a blue dot and the terminal gets `done`; once you look at it, or it starts working again, it goes back to green and `idle`. Unread lives in the TUI process, so a restart starts every space as read.
+
+Reports reach the terminal through tmux's passthrough. The TUI sets `allow-passthrough all` on its own rail pane, which keeps reports flowing while another window of its session or a zoomed pane hides the rail, and unsets it when it closes in your own session. A client that attaches, or switches back to the TUI's session, gets every record again; otherwise nothing is reported twice, since a terminal announces every report it gets. Quitting clears the TUI's records; a TUI that crashed leaves its records until the next one starts and clears them.
+
 ### tmux version
 
-Pappardelle requires tmux 3.3 or newer; the TUI exits at startup with an error on anything older. Beyond that floor, use a tmux build containing the [synchronized-output fix](https://github.com/tmux/tmux/commit/b2de803871e579565a6f79296f386115142593ed). Stable 3.7c and earlier can expose screen clears before an application finishes a synchronized frame, causing Codex and other TUIs to flash ([tmux/tmux#4983](https://github.com/tmux/tmux/issues/4983)). Pappardelle's incremental renderer reduces redraws, but the tmux fix is also needed to prevent these partial frames.
+Pappardelle requires tmux 3.4 or newer; the TUI exits at startup with an error on anything older. Beyond that floor, use a tmux build containing the [synchronized-output fix](https://github.com/tmux/tmux/commit/b2de803871e579565a6f79296f386115142593ed). Stable 3.7c and earlier can expose screen clears before an application finishes a synchronized frame, causing Codex and other TUIs to flash ([tmux/tmux#4983](https://github.com/tmux/tmux/issues/4983)). Pappardelle's incremental renderer reduces redraws, but the tmux fix is also needed to prevent these partial frames.
 
 The fix is currently available in the official [tmux preview builds](https://github.com/tmux/tmux-builds/releases/tag/preview). We verified `20260924-a4a2501b`, which reports `tmux next-3.9`. Preview downloads track upstream development; `next-3.9` alone does not identify the commit. These are prerelease builds until a stable release includes the fix.
 
@@ -159,7 +168,7 @@ curl -fsSL https://raw.githubusercontent.com/chardigio/pappardelle/main/examples
 
 ### Jumping to the sous-chef
 
-Press `Option+s` (`M-s`) from any pane in the Pappardelle window (the rail, an agent pane or a companion pane) to select the `main` space and focus its agent, where the [sous-chef](#skills) runs. The terminal must send Option as Meta (an "Option as Meta" or "Option as Alt" setting). Pappardelle installs this as a tmux key binding, so in your other tmux windows `M-s` still reaches the program running there. Change or turn off the key with [`sous_chef_key`](pappardelle-config.md#sous-chef-key). When the rail has focus, plain `s` does the same. From a script, `pappardelle highlight main --focus` does.
+Press `Option+s` (`M-s`) from any pane in the Pappardelle window (the rail, an agent pane or a companion pane) to select the `main` space and focus its agent, where the [sous-chef](#skills) runs. The terminal must send Option as Meta (an "Option as Meta" or "Option as Alt" setting). Pappardelle installs this as a tmux key binding, so in your other tmux windows `M-s` still reaches the program running there. Change or turn off the key with [`sous_chef.key`](pappardelle-config.md#sous-chef-key). Only the tmux backend binds it. When the rail has focus, plain `s` does the same. From a script, `pappardelle highlight main --focus` does.
 
 ### Exiting Pappardelle
 
@@ -172,6 +181,32 @@ tmux -L pappardelle_inner kill-server
 tmux kill-server
 ```
 
+### Other terminal backends
+
+tmux is the default and the supported backend. The herdr integration (`herdr` and `herdr-app`) is experimental: it has known gaps, and its behaviour may change between releases.
+
+`backend: herdr` or `backend: herdr-app` in `.pappardelle.yml` (or `PAPPARDELLE_BACKEND` for one run) runs each space's agent, companion and splits as [herdr-core](https://herdr.dev) terminals instead, shown in a `herdr` workspace or in the Herdr desktop window. Some things work only under tmux: typing without Enter, the draft check before a send, `companion width`, the sous-chef key, [program resume](#program-resume), `restart` and the `tui` diagnostics. See [Terminal backend](pappardelle-config.md#terminal-backend) for what each backend needs and the full list.
+
+## Program resume
+
+Under the tmux backend, Pappardelle implements the [OSC 7577 Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) (revision 0.5) in both directions.
+
+As the terminal of a space's agent pane, its companion main pane and every companion split, it gives each pane's first process a fresh `OSC7577_TOKEN` and keeps what the program in the pane reports. When the pane is made again after the tmux server dies, a reboot or `pappardelle restart --hard`, the pane runs the reported command instead of what it runs by default:
+
+| Pane                                | Runs when there is no record, or the record's program can't start |
+| ----------------------------------- | ----------------------------------------------------------------- |
+| Agent                               | The profile's resume-or-fresh launch                              |
+| Companion main                      | The companion command                                             |
+| A configured split                  | Its configured command                                            |
+| A split opened with `companion run` | The command it was opened with, in its direction and size         |
+
+- A record is used once: the pane that restores it starts without it until its program reports again
+- Closing a space, closing a split, replacing a pane's program with `companion run` and exiting a pane's shell discard that pane's records. A split that is closed, whose shell exits or whose session is killed while tmux runs stays closed after a restart. A program that exits on its own loses its record within a few seconds: two after the pane next checks, which it does at its next prompt or at most five seconds later
+- Each argument of a record reaches the program as one argument, never as shell source, after the user's shell has run its startup files. A record whose reported directory is gone is not restored
+- Records are rows in the [state database](pappardelle-config.md#state-database), which only the user can read. Running as root, Pappardelle gives no token and restores nothing
+
+As a program, Pappardelle started outside tmux in a terminal that gives it a token, such as Rex, reports itself, so that terminal reopens it in the same directory after it restarts. It reports no arguments: they may describe a new space. It strips an inherited token from everything it starts. Rex resumes only commands its config trusts: add a `resume.trust` rule for the path Pappardelle reports, `~/.local/bin/pappardelle` for an installed one.
+
 ---
 
 ## 3. Spawning New Sessions
@@ -183,11 +218,14 @@ Run these from the repository or one of its worktrees:
 ```bash
 pappardelle STE-20
 pappardelle "fix auth bug"
+pappardelle --yes "fix auth bug"
 pappardelle --profile mobile "fix auth bug"
 pappardelle --resume STE-20
 ```
 
-Successful command-line setup saves the space in the TUI's list. Opening an
+Successful command-line setup saves the space in the TUI's list. Inputs that are
+not an issue key or Linear URL ask for confirmation on a terminal before filing
+a new issue, and require `--yes` when not run from a terminal. Opening an
 existing workspace by issue key resumes it automatically without sending the
 configured initialization prompt again. Use `--resume` to skip the prompt for
 any input, or `--no-resume` to enable it when the agent session starts. These
@@ -200,7 +238,7 @@ use the selected profile's team prefix when one is configured.
 
 ### Agents in a workspace
 
-Agents can see and change their workspace. In Claude Code, the plugin gives them [MCP tools](#mcp-tools) for this. Everything else, you included, uses the same commands from the command line:
+Agents can see and change their workspace. Claude Code gets the [MCP tools](#mcp-tools) from the plugin, and Codex, OpenCode, Antigravity and Pi get them from `pappardelle mcp install` (which `install.sh` runs). Anything without MCP, you included, uses the same commands from the command line:
 
 ```bash
 pappardelle companion hunk diff --watch            # replace this space's companion command
@@ -213,18 +251,18 @@ pappardelle space get --json                       # this space: phase, title, w
 pappardelle space get --field tmux.agentTarget     # one field, printed bare
 pappardelle space list                             # the main space, then every open space
 pappardelle read STE-20 --turns 3                  # recent turns of another space's conversation
-pappardelle send STE-20 --keys Escape              # press a key in another space's Claude
+pappardelle send STE-20 --keys Escape              # press a key in another space's agent
 pappardelle state STE-20                           # working, at a prompt (and its command), limited, idle...
 pappardelle wait STE-20 --until ready              # return once it stops working
 pappardelle answer STE-20 --option 1               # approve what stays inside the space; anything else is held for you
 pappardelle holds                                   # the prompts held for you; holds approve|dismiss ID decides one
-pappardelle schedule STE-20 --after-limit          # send continue when its Codex usage limit resets
+pappardelle schedule STE-20 --after-limit          # send continue when its usage limit resets
 pappardelle schedule STE-20 --keep-going --every 10m --nudge 'keep going'
 ```
 
-`space get` answers from Pappardelle's stores, so use it instead of building session names, worktree paths or state file paths from the issue key. With no key it answers for the space it runs in: `PAPPARDELLE_SPACE`, else the worktree or main checkout that holds the working directory. It exits 1 when the space is unknown, 2 on a usage error and 3 when a state store can't be read. Run `pappardelle space --help` for every field.
+`space get` answers from Pappardelle's stores, so use it instead of building session names or worktree paths from the issue key. With no key it answers for the space it runs in: `PAPPARDELLE_SPACE`, else the worktree or main checkout that holds the working directory. It exits 1 when the space is unknown, 2 on a usage error, 3 when a state store can't be read and 4 when the terminal runtime can't be asked about the agent (a registered space's record still prints, with `runtimeUnavailable` saying why; for a key the registry lacks nothing prints, since only the runtime can tell whether it is starting). Run `pappardelle space --help` for every field.
 
-Each companion pane other than `main` runs in a tmux session of its own, and the TUI shows it in a framed pane of its own in the companion column. The terminal launchers attach only `main`, so splits show only in the TUI. Run `pappardelle companion --help` for every companion verb.
+Each companion pane other than `main` runs in a tmux session of its own, and the TUI shows it in a framed pane of its own in the companion column. A split with a size sits beside `main` on its side; `main` and the splits with no size share the rest as a grid of even cells. The terminal launchers attach only `main`, so splits show only in the TUI. Run `pappardelle companion --help` for every companion verb.
 
 ### From the TUI
 
@@ -286,7 +324,7 @@ When you create a workspace, Pappardelle runs through these steps:
 
 1. **Profile selection** — Your input is keyword-matched against a profile in `.pappardelle.yml`, and you confirm (or override) the match in the picker.
 
-2. **Issue creation/fetch** — For new descriptions, a Linear (or Jira, or beads) issue is created with a WIP title. For existing issue keys, the issue is fetched.
+2. **Issue creation/fetch** — For new descriptions, a Linear (or Jira, or beads) issue is created with the description as its title, on one line and cut to 80 characters with an ellipsis. For existing issue keys, the issue is fetched.
 
 3. **Git worktree** — An isolated worktree is created at `~/.worktrees/{repo-name}/{issue-key}/`. This is a full working copy of your repo on a new branch, completely isolated from your main checkout.
 
@@ -294,7 +332,7 @@ When you create a workspace, Pappardelle runs through these steps:
 
 5. **Project setup** — Profile `commands` are executed (e.g., `xcodegen generate`, dependency installs). Top-level `post_workspace_init` commands also run after the worktree is created (e.g., copying `.env` files).
 
-6. **Agent & companion sessions spawned** — A named tmux session is created and the configured agent (Claude Code by default) is launched inside it. If `initialization_command` is set in `.pappardelle.yml` (e.g., `do`), the agent runs that skill with the issue key: `/do STA-123` in claude, `$do STA-123` in codex. A companion session rooted at the worktree dir is also spawned, running the `companion_command` (gitui by default).
+6. **Agent & companion sessions spawned** — A named tmux session is created and the configured agent (Claude Code by default) is launched inside it. If `initialization_command` is set in `.pappardelle.yml` (e.g., `do`), the agent runs that skill with the issue key: `/do STA-123` in claude and agy, `$do STA-123` in codex. A companion session rooted at the worktree dir is also spawned, running the `companion_command` (gitui by default).
 
 ---
 
@@ -327,16 +365,16 @@ Pappardelle is configured via a `.pappardelle.yml` file at your repo root. The k
 - **Issue watchlist** — Auto-discover issues assigned to you and spawn workspaces for them. Pappardelle polls your issue tracker and creates workspaces for new matching issues. Filter by status, labels, or `key_prefixes` (e.g. watch `STA-*` but not `WAB-*` when one account spans multiple workspaces), and cap how many workspaces a watchlist keeps open with `max_workspaces`. A profile can also declare its own `issue_watchlist`, polled _in addition_ to the top-level one and auto-scoped to that profile's `team_prefix` — so you can watch one status everywhere and a bespoke status (e.g. "For Pappardelle") for a single project.
 - **Auto-remove when done** — Opt-in flag (`auto_remove_when_done: true`) that drops a space from the rail as soon as the tracker reports its issue as completed or canceled. Same teardown as pressing `d`; the on-disk worktree is left untouched. Leave the flag off and press `K` instead to clear the finished spaces on demand, behind a confirm dialog.
 - **Workspace-aware agents** — Opt-in flag (`workspace_aware_agents: true`) that gives agents the pappardelle MCP tools and the rules for keeping the companion showing their work. Off, the MCP server serves nothing in the repo.
-- **Sous-chef mode** — Opt-in flag (`sous_chef: true`, needs `workspace_aware_agents`) that runs the main checkout's agent as the sous-chef: it launches as `sous-chef` with `/sous-chef` as its first prompt, the rail shows it as sous-chef, and it watches the other spaces and brings their prompts and questions to you. Give it house rules in a `SOUS-CHEF.md` at the repo root.
+- **Sous-chef mode** — Opt-in (`sous_chef: {enabled: true}`, needs `workspace_aware_agents`) that runs the main checkout's agent as the sous-chef, on its own agent profile if `sous_chef.agent_profile` names one: the rail shows it as `sous-chef`, Claude launches with `--name sous-chef`, supported agents (Claude, Codex, agy, or profiles with `prompt_args`) open on `<skill_prefix>sous-chef`, and it watches the other spaces and brings their prompts and questions to you. Give it house rules in a `SOUS-CHEF.md` at the repo root.
 - **Issue status colors** — Optional `state_colors:` map that overrides the ticket-rail color for named issue statuses (hex or an ANSI color name). Off by default, so the rail keeps the tracker's own colors. Most useful on Jira, where one color often covers both "In Progress" and "In Review". In Review is purple by default on every tracker.
 - **Status groups** — Optional `list_view.group_by: status` groups the rail under status headers below the agent spaces: In Progress, In Review and Done, or groups of your own from `list_view.groups`.
 - **Companion pane command** — The right pane runs `companion_command` (defaults to `gitui`). Set it to any shell command — a different git UI (`companion_command: lazygit`), a dev server, a log tailer — or `""` to leave a plain shell. A profile can override the top-level value, so per-project profiles can each launch their own process.
 - **Profiles** — Per-project-type config (keywords, setup commands, VCS labels, optional `emoji:` shown in the ticket rail). Pappardelle keyword-matches your input to auto-select the right profile. Each profile's `tracker_projects` list both routes existing issues to the right profile (Linear project names; Jira project names or keys; beads ID prefixes) and (Linear only) lands brand-new issues in `tracker_projects[0]`.
-- **Agent profiles** — `agent_profiles:` names the CLI a workspace runs (Claude Code by default, or Codex or any other CLI) with its `model`, `effort` and `args`. A profile picks one with `agent_profile:`. Omit `model` and `effort` and no flag is passed, so the CLI picks its own default. The older `claude.model` / `claude.effort` / `claude.extra_args` still work with a deprecation warning, and Pappardelle offers to rewrite them on startup.
+- **Agent profiles** — `agent_profiles:` names the CLI a workspace runs (Claude Code by default, or Codex, agy or any other CLI) with its `model`, `effort`, `mode` and `args`. A profile picks one with `agent_profile:`. Omit `model` and `effort` and no flag is passed, so the CLI picks its own default. The older `claude.model` / `claude.effort` / `claude.extra_args` still work with a deprecation warning, and Pappardelle offers to rewrite them on startup.
 - **Template variables** — All string values support `${VAR_NAME}` expansion (`${ISSUE_KEY}`, `${WORKTREE_PATH}`, `${PR_URL}`, profile `vars`, env vars, etc.).
 - **Custom keybindings** — Bind single keys to bash commands (`run`), skills (`send_skill`) or text for the agent (`send_to_claude`).
 - **Providers** — Pluggable issue trackers (Linear, Jira, beads) and VCS hosts (GitHub, GitLab). Defaults to Linear + GitHub.
-- **Built-in file copies** — `.pappardelle.local.yml` and `.claude/settings.local.json` are automatically copied from the main repo to new worktrees (if they exist).
+- **Built-in file copies** — `.pappardelle.local.yml` and `.claude/settings.local.json` are automatically copied from the main repo to new worktrees (if they exist), and `CLAUDE.local.md` is symlinked to the main checkout's copy.
 - **Workspace lifecycle hooks** — `post_workspace_init` commands run after worktree creation (e.g., copying `.env` files, installing dependencies). Initialization hooks with `background: true` continue without delaying workspace readiness; their output goes to that workspace's idow log in `~/Library/Logs/stardust-workspace/` (see [Logging](#logging)). `pre_workspace_deinit` commands run before workspace deletion (e.g., closing issues, removing worktrees).
 
 For the full schema, all fields, and examples, see the [configuration reference](pappardelle-config.md).
@@ -483,18 +521,21 @@ Note the fallback to `${REPO_ROOT}/repo-a` here ensures this shortcut works in t
 
 ### Prerequisites
 
-| Tool                                                                   | Required   | Install                                                                              |
-| ---------------------------------------------------------------------- | ---------- | ------------------------------------------------------------------------------------ |
-| Bun >= 1.4.4                                                           | Build only | [bun.sh](https://bun.sh/)                                                            |
-| git                                                                    | Yes        | `brew install git`                                                                   |
-| tmux                                                                   | Yes        | `brew install tmux`; [build with synchronized-output fix recommended](#tmux-version) |
-| jq                                                                     | Yes        | `brew install jq`                                                                    |
-| [Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview) | Yes        | `curl -fsSL https://claude.ai/install.sh \| bash`                                    |
-| [linctl](https://github.com/raegislabs/linctl)                         | Optional   | `brew tap raegislabs/linctl && brew install linctl` (for Linear)                     |
-| [gh](https://cli.github.com/)                                          | Optional   | `brew install gh` (for GitHub)                                                       |
-| [glab](https://gitlab.com/gitlab-org/cli)                              | Optional   | `brew install glab` (for GitLab)                                                     |
-| [acli](https://developer.atlassian.com/)                               | Optional   | `brew tap atlassian/homebrew-acli && brew install acli` (for Jira)                   |
-| [bd](https://github.com/gastownhall/beads)                             | Optional   | See the beads install docs (for Beads)                                               |
+| Tool                                                                   | Required   | Install                                                                                                           |
+| ---------------------------------------------------------------------- | ---------- | ----------------------------------------------------------------------------------------------------------------- |
+| Bun >= 1.4.4                                                           | Build only | [bun.sh](https://bun.sh/)                                                                                         |
+| git                                                                    | Yes        | `brew install git`                                                                                                |
+| tmux                                                                   | Yes        | `brew install tmux`; [build with synchronized-output fix recommended](#tmux-version)                              |
+| jq                                                                     | Yes        | `brew install jq`                                                                                                 |
+| [Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview) | Yes        | `curl -fsSL https://claude.ai/install.sh \| bash`                                                                 |
+| [linctl](https://github.com/raegislabs/linctl)                         | Optional   | `brew tap raegislabs/linctl && brew install linctl` (for Linear)                                                  |
+| [gh](https://cli.github.com/)                                          | Optional   | `brew install gh` (for GitHub)                                                                                    |
+| [glab](https://gitlab.com/gitlab-org/cli)                              | Optional   | `brew install glab` (for GitLab)                                                                                  |
+| [acli](https://developer.atlassian.com/)                               | Optional   | `brew tap atlassian/homebrew-acli && brew install acli` (for Jira)                                                |
+| [bd](https://github.com/gastownhall/beads)                             | Optional   | See the beads install docs (for Beads)                                                                            |
+| [hc](https://herdr.dev) (herdr-core)                                   | Optional   | `curl -fsSL https://releases.herdr.dev/core/install.sh \| sh` (for `backend: herdr` or `herdr-app`, experimental) |
+| [herdr](https://herdr.dev)                                             | Optional   | `brew install herdr` (for `backend: herdr`, experimental)                                                         |
+| [Herdr](https://herdr.dev)                                             | Optional   | `brew install --cask herdr-app` (for `backend: herdr-app`, experimental)                                          |
 
 ### Manual installation
 
@@ -520,8 +561,8 @@ cd pappardelle
 > in `dist/pappardelle`, with startup bytecode. Running the installed app requires
 > neither Node nor a separate Bun. Bun 1.4.4+ is needed to build or update; the
 > installer supplies a private, checksum-verified copy when needed. Scripts,
-> hooks, and package metadata stay beside the executable. A pinned Bun fallback
-> remains available for JavaScript development builds. Updates build in a staging
+> hooks, and package metadata stay beside the executable. If the executable is
+> missing, run `install.sh` again to rebuild it. Updates build in a staging
 > folder, so a failed update keeps your current install.
 
 **Manual install:**
@@ -530,26 +571,24 @@ cd pappardelle
 git clone https://github.com/chardigio/pappardelle.git
 cd pappardelle
 bun install --frozen-lockfile
-bun run build           # production bundle + native executable with bytecode
+bun run build           # native executable with bytecode
 bun link                # makes `pappardelle` available globally
 pappardelle plugin install  # installs the plugin (skills, hooks and MCP tools) into Claude Code, Codex and agy
 ```
 
 **Directories created by the installer:**
 
-| Directory / File                                   | Purpose                                                                                               |
-| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `~/.pappardelle/`                                  | Config, logs, and program status files                                                                |
-| `~/.pappardelle/.pappardelle.yml`                  | Optional home config layer                                                                            |
-| `~/.pappardelle/local/`                            | The build a local-clone install runs from, with the commit it came from in `commit-sha`               |
-| `~/.pappardelle/repos/{repoName}/open-spaces.json` | Persisted workspace registry (per-repo, survives reboots)                                             |
-| `~/.pappardelle/repos/{repoName}/issue-meta/`      | Issue metadata for hook tracking (per-repo)                                                           |
-| `~/.pappardelle/claude-status/`                    | Real-time status JSON files from Claude hooks, with `experimental.sqliteState` off                    |
-| `~/.pappardelle/program-status/{repo}/`            | Monitor leases and, with `experimental.sqliteState` off, snapshots per workspace and pane generation  |
-| `~/.pappardelle/state.db`                          | State database, with [`experimental.sqliteState`](pappardelle-config.md#experimental-sqlite-state) on |
-| `~/.pappardelle/status-1.sock`                     | [Status daemon](pappardelle-config.md#status-daemon) socket, with `experimental.sqliteState` on       |
-| `~/.pappardelle/logs/`                             | Daily log files (7-day retention)                                                                     |
-| `~/.worktrees/`                                    | Git worktrees for all your workspaces                                                                 |
+| Directory / File                        | Purpose                                                                                                                 |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `~/.pappardelle/`                       | Config, logs, and program status files                                                                                  |
+| `~/.pappardelle/.pappardelle.yml`       | Optional home config layer                                                                                              |
+| `~/.pappardelle/local/`                 | The build a local-clone install runs from, with the commit it came from in `commit-sha`                                 |
+| `~/.pappardelle/program-status/{repo}/` | Monitor leases per workspace and pane generation                                                                        |
+| `~/.pappardelle/resume/{repo}/{space}/` | One-shot [program resume](#program-resume) token files, each deleted by the process that reads it                       |
+| `~/.pappardelle/state.db`               | [State database](pappardelle-config.md#state-database): open spaces, their identities and state, schedules and the rest |
+| `~/.pappardelle/status-1.sock`          | [Status daemon](pappardelle-config.md#status-daemon) socket                                                             |
+| `~/.pappardelle/logs/`                  | Daily log files (7-day retention)                                                                                       |
+| `~/.worktrees/`                         | Git worktrees for all your workspaces                                                                                   |
 
 > **Multi-repo support:** State is namespaced per repository under `~/.pappardelle/repos/{repoName}/`.
 > Running pappardelle in two different repos keeps their workspace registries completely separate.
@@ -559,12 +598,12 @@ pappardelle plugin install  # installs the plugin (skills, hooks and MCP tools) 
 
 The Pappardelle plugin ships the hooks that connect agent sessions to the TUI: [Claude Code's](plugins/pappardelle/hooks/hooks.json) and [agy's](plugins/pappardelle/hooks.json) hooks files, and the session hook `pappardelle plugin install` adds to `~/.codex/hooks.json` for Codex:
 
-| Hook                           | Trigger                                                                       | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ------------------------------ | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `update-status.py`             | Every Claude session and tool event                                           | Writes session status to `~/.pappardelle/claude-status/<repo>-<space>.json` for live TUI updates, or with `experimental.sqliteState` on sends it to the [status daemon](pappardelle-config.md#status-daemon). The repo and space come from `PAPPARDELLE_REPO` and `PAPPARDELLE_SPACE`, set on the tmux session at launch, so a Claude you restart or `--resume` by hand in the pane keeps updating its space. Outside a pappardelle pane it falls back to the worktree path or `<repo>-<branch>`, or with `experimental.sqliteState` on to the stored space whose worktree holds its directory, reporting nothing outside one. On `SessionStart` and `UserPromptSubmit` it also records Claude's session id for resume |
-| `comment-question-answered.py` | `PostToolUse` (AskUserQuestion)                                               | Posts Q&A exchanges as comments on the issue (Linear, Jira, or beads)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `zap-notification.py`          | `PreToolUse`, `Notification` (`permission_prompt`)                            | Sends push notifications via ntfy when Claude needs user input                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `record-agent-session.py`      | Codex `SessionStart`, `UserPromptSubmit`; agy `SessionStart`, `PreInvocation` | Records the agent's session id for its space so a relaunch resumes the space's own conversation. See [Session resume](pappardelle-config.md#session-resume)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Hook                           | Trigger                                                                       | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------------ | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `update-status.py`             | Every Claude session and tool event                                           | Sends session status to the [status daemon](pappardelle-config.md#status-daemon) for live TUI updates. The repo and space come from `PAPPARDELLE_REPO` and `PAPPARDELLE_SPACE`, set on the tmux session at launch, so a Claude you restart or `--resume` by hand in the pane keeps updating its space. Outside a pappardelle pane it reports under the stored space whose worktree holds its directory, and nothing outside one. On `SessionStart` and `UserPromptSubmit` it also records Claude's session id for resume |
+| `comment-question-answered.py` | `PostToolUse` (AskUserQuestion)                                               | Posts Q&A exchanges as comments on the issue (Linear, Jira, or beads)                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `zap-notification.py`          | `PreToolUse`, `Notification` (`permission_prompt`)                            | Sends push notifications via ntfy when Claude needs user input                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `record-agent-session.py`      | Codex `SessionStart`, `UserPromptSubmit`; agy `SessionStart`, `PreInvocation` | Records the agent's session id for its space so a relaunch resumes the space's own conversation. See [Session resume](pappardelle-config.md#session-resume)                                                                                                                                                                                                                                                                                                                                                              |
 
 ### Versioning and updates
 
@@ -582,7 +621,7 @@ Two paths feed the release workflow:
 - **Direct merge on `chardigio/pappardelle`** — an external contributor opens a PR here and you merge it. The release workflow reads the `release:*` label on the chardigio-side PR directly.
 - **Forward sync from `stardust-labs-io/stardust-labs`** — rsync pushes straight to `main` with no PR on this side. The monorepo's sync workflow reads the merged _monorepo_ PR's `release:*` label and propagates it to the synced commit as a `Release-bump: <major|minor|patch>` trailer, which the release workflow here consumes.
 
-On startup, the TUI checks the GitHub Releases API (cached for 24h at `~/.pappardelle/update-check.json`) and, if a newer tag is available, renders a magenta banner above the workspace list:
+On startup, the TUI checks the GitHub Releases API (cached for 24h in the [state database](pappardelle-config.md#state-database)) and, if a newer tag is available, renders a magenta banner above the workspace list:
 
 ```
 Update available: v0.1.0 → v0.2.0 · U to update · X to dismiss
@@ -647,17 +686,18 @@ grep -lF "[$KEY]" ~/Library/Logs/stardust-workspace/idow-????????-??????.log
 
 ```bash
 bun run dev      # Watch mode (auto-rebuild on changes)
-bun run build    # Build native executable + JavaScript fallback
+bun run build    # Build the native executable
 bun run typecheck # Check TypeScript separately
+bun run typecheck:test # Check the tests, helpers, scripts and integration checks too
 bun start        # Run the built binary
-bun run test         # Lint + format check + tests
+bun run test         # Lint + format check + test typecheck + tests
 ```
 
 See the [OpenTUI migration report](docs/opentui-migration.md) for packaging choices, performance measurements, and validation.
 
 ### Integration tests
 
-Provider scripts in `integration-tests/` verify real services and run locally after provider changes. The isolated tmux program-status suites also run in CI. These are separate from the AVA unit tests.
+Provider scripts in `integration-tests/` verify real services and run locally after provider changes. The isolated tmux program-status suites also run in CI. These are separate from the unit tests.
 
 ```bash
 bun integration-tests/verify-linear.ts     # Linear provider (linctl)
@@ -709,12 +749,12 @@ Claude Code gets the server from the plugin. `install.sh` runs `pappardelle mcp 
 
 The `companion_*` tools are auto-approved, because an agent has to change the companion constantly to keep showing its work. That includes `companion_run`, `companion_type` and `companion_press_keys`, which can run any shell line in a pane, so an agent has Bash's power through them without a Bash prompt. So are `space_get`, `agent_profiles_list`, `space_send` and the supervision tools, since watching other spaces means calling them in a loop. Two checks hold without a prompt, and no tool can override them:
 
-- `space_answer` approves once whatever stays inside the space: its worktree, its own scratchpad, the temp directories, isolated tmux sockets and git on its own branch. Edits, writes and reads are placed by their path, which the status hook records, outside the agent's own settings (`.claude/settings*.json`, `.mcp.json`, `.codex/`, `.git/`). Commands first pass hard stops: deploy and cloud CLIs (dokku, doctl, aws, gcloud, kubectl, wrangler deploy and the like), publishes, `sudo`, deletes outside the space, pushes to main, master or the default branch, dropping shared stash entries or worktrees, and anything that would answer prompts for agents. Then Haiku, run through `claude -p` with no tools or settings, approves unless the call sends secrets off the machine or reaches outside the space. Pushes to other branches and PR changes are fine. A hard stop or a no from Haiku is held: the prompt is declined, the agent is told to carry on, and the hold waits in `pappardelle holds`. Approving it lets the agent's retry of that exact prompt through once. Only the sous-chef and the chef answer prompts and resolve holds: a call from a space is refused, the sous-chef can't approve a hold from its own space, and `space_hold_resolve` asks first. An approval never covers a Codex edit, whose patch isn't on record. If Haiku can't be reached twice in a row, nothing is pressed. Choosing "Yes, and don't ask again" is an error. `pappardelle answer --force` on the command line is the override
+- `space_answer` approves once whatever stays inside the space: its worktree, its own scratchpad, the temp directories, isolated tmux sockets and git on its own branch. Edits, writes and reads are placed by their path (recorded by Claude's status hook or parsed from agy's prompt), outside the agent's own settings (`.claude/settings*.json`, `.mcp.json`, `.codex/`, `.git/`). Commands first pass hard stops: deploy and cloud CLIs (dokku, doctl, aws, gcloud, kubectl, wrangler deploy and the like), publishes, `sudo`, deletes outside the space, pushes to main, master or the default branch, dropping shared stash entries or worktrees, and anything that would answer prompts for agents. Then a model check (defaulting to Haiku through `claude -p`, falling back to `gemini-4-hydrogen-low` through `agy -p` when `claude` isn't installed, or configured via `approval_classifier`) approves unless the call sends secrets off the machine or reaches outside the space. Pushes to other branches and PR changes are fine. A hard stop or a no from the check is held: the prompt is declined, the agent is told to carry on, and the hold waits in `pappardelle holds`. Approving it lets the agent's retry of that exact prompt through once. Only the sous-chef and the chef answer prompts and resolve holds: a call from a space is refused, the sous-chef can't approve a hold from its own space, and `space_hold_resolve` asks first. An approval never covers a Codex edit, whose patch isn't on record. If the check can't be reached twice in a row, nothing is pressed. Choosing "Yes, and don't ask again" (or agy's persistent always-allow) is an error. `pappardelle answer --force` on the command line is the override
 - Sends refuse while a permission prompt or question is on screen, so they can't answer one around that check. They also refuse over text sitting in the agent's input box unless forced, since a send clears the line first
 
 In Claude Code the approval is a plugin hook, and it also applies in plan mode. The other tools ask first wherever the agent normally asks. Every send, answer, schedule and change `space_watch` reports is logged to `~/.pappardelle/repos/<repo>/supervise.jsonl`.
 
-`space_schedule` uses an OS user timer that runs `pappardelle schedule fire` even when no agent or TUI is running: a transient `systemd-run --user` timer on Linux, a launchd agent in `~/Library/LaunchAgents` on macOS.
+`space_schedule` uses an OS user timer that runs `pappardelle schedule fire` even when no agent or TUI is running: a transient `systemd-run --user` timer on Linux, a launchd agent in `~/Library/LaunchAgents` on macOS. Wake-ups dismiss Codex's model-switch offer and agy's `Models & Quota` panel before sending; one-shot jobs that defer (for example over a draft or dialog) retry and surface their reason in `schedules`, `state`, `watch` and `supervise.jsonl`.
 
 An agent in a space is told to keep the companion showing its work, from `scripts/companion-rules.txt`. How that reaches the model depends on the agent:
 
@@ -729,7 +769,7 @@ They ship in the `pappardelle` plugin with the [hooks](#agent-hooks). `install.s
 
 - **Claude Code** gets the `pappardelle-marketplace` marketplace from the install and the plugin at user scope. It loads a plugin from a local marketplace in place, so the skills and hooks always match that install. Run `/reload-plugins` in open sessions after an update or a local install
 - **Codex** gets the same marketplace and `codex plugin add` for the skills. Codex copies the plugin into its cache, which each install refreshes. Codex trusts a plugin's hooks by a hash of the whole plugin, so any update would make you trust the session hook again; instead `pappardelle plugin install` adds it to `~/.codex/hooks.json`, pointing at the install. Codex asks to trust it on its next launch, and that trust lasts until the install moves. A local install always lands at `~/.pappardelle/local`, so reinstalling keeps it
-- **agy** gets a symlink from `~/.gemini/config/plugins/pappardelle` to the install, so new agy sessions load the plugin in place
+- **agy** gets a symlink from `~/.gemini/config/plugins/pappardelle` to the install, so new agy sessions load the plugin in place. Restart open agy sessions after an update (agy has no `/reload-plugins`)
 
 Earlier versions told you to add the marketplace from GitHub, which Claude Code caches by version, and to merge the hooks into `~/.claude/settings.json`. `pappardelle plugin install` moves that marketplace over to the install and removes the old `~/.pappardelle/hooks/` entries from your settings (backing it up to `settings.json.pappardelle.bak` first), so the hooks don't run twice. It also replaces the `record-agent-session.py` entries `install.sh` used to merge into `~/.codex/hooks.json` with one pointing at the install, backing the file up to `hooks.json.pappardelle.bak`. Codex keys hook trust by position in that file, so it asks you to review any of your own hooks listed after the old entries again. It removes the `pappardelle-session` hook that `install.sh` used to merge into `~/.gemini/config/hooks.json` for agy, with a `hooks.json.pappardelle.bak` backup. It leaves the `~/.pappardelle/hooks/` scripts for sessions that were open during the update; delete the directory once those sessions have restarted.
 

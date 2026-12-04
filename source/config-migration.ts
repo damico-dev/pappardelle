@@ -10,31 +10,44 @@ import {
 	type Node,
 	type Pair,
 } from 'yaml';
-import type {AgentSessionsDao, SpaceStateDao} from './space-state.ts';
+import type {AgentSessionsDao} from './agent-sessions.ts';
+import type {SpaceStateDao} from './space-state.ts';
 import {MAIN_WORKTREE_KEY} from './space-utils.ts';
 import {
 	buildConfigFromLayers,
-	builtinAgentDefaults,
-	builtinPromptFlag,
 	configLayerFiles,
 	defaultConfigPaths,
-	deprecationWarnings,
-	dismissDeprecationWarnings,
-	findDeprecatedClaudeFields,
 	getAgentProfile,
+	getDefaultHomeConfigDir,
 	getInitializationCommand,
 	getNamedAgentProfile,
-	LAUNCH_FIELDS,
+	layerErrors,
+	layerOf,
 	mergeConfigLayers,
 	mergedAgentProfiles,
-	needsConfigRewrite,
 	parseConfigLayer,
-	quoteLaunchValue,
-	renderAgentLaunchFlags,
+	parsedLayers,
+	readConfigLayers,
 	resolveAgentProfileName,
+	type ConfigLayerFile,
 	type ConfigPaths,
 	type PappardelleConfig,
 } from './config.ts';
+import {BUILTIN_AGENT_PROFILE_FIELDS} from './builtin-agents.ts';
+import {shellQuote} from './shell-quote.ts';
+import {
+	builtinAgentDefaults,
+	builtinPromptFlag,
+	LAUNCH_FIELDS,
+	quoteLaunchValue,
+	renderAgentLaunchFlags,
+} from './config-launch-flags.ts';
+import {
+	deprecationWarnings,
+	dismissDeprecationWarnings,
+	findDeprecatedClaudeFields,
+	needsConfigRewrite,
+} from './config-deprecation.ts';
 
 type Fields = Record<string, unknown>;
 
@@ -99,13 +112,10 @@ function joinArgs(args: string, extraArgs: string[]): string {
 
 /** The layers merged from the bottom up to and including `index`, unvalidated. */
 function layersUpTo(files: LayerFile[], index: number): PappardelleConfig {
-	const [home, project, local] = files
-		.slice(0, index + 1)
-		.map(({layer}) => (layer ? structuredClone(layer) : null));
 	return mergeConfigLayers(
-		home ?? null,
-		project ?? null,
-		local ?? null,
+		files
+			.slice(0, index + 1)
+			.map(({layer}) => (layer ? structuredClone(layer) : null)),
 	) as unknown as PappardelleConfig;
 }
 
@@ -197,14 +207,6 @@ function removeKeepingComments(
 	found.parent.comment = joinComments(found.parent.comment, comment);
 }
 
-const BUILTIN_FIELDS = [
-	'model_args',
-	'effort_args',
-	'prompt_args',
-	'resume_args',
-	'skill_prefix',
-] as const;
-
 /**
  * Drop each agent profile field that repeats its built-in default, after
  * stripping the trailing prompt flag agy profiles used before prompt_args
@@ -227,7 +229,7 @@ function dropBuiltinDefaults(
 		if (!definition) continue;
 		const builtin = builtinAgentDefaults(definition);
 		const flag = builtinPromptFlag(definition);
-		for (const field of BUILTIN_FIELDS) {
+		for (const field of BUILTIN_AGENT_PROFILE_FIELDS) {
 			const at = ['agent_profiles', name, field];
 			const node = document.getIn(at, true);
 			if (!isScalar(node) || typeof node.value !== 'string') continue;
@@ -492,10 +494,6 @@ function launches(config: PappardelleConfig): Record<string, string> {
 		[undefined, ...Object.keys(config.profiles)].map(profileName => {
 			const agent = getAgentProfile(config, undefined, profileName);
 			const definition = config.agent_profiles?.[agent.name];
-			const promptArgs = definition
-				? (definition.prompt_args ??
-					builtinAgentDefaults(definition).prompt_args)
-				: undefined;
 			// Flag order isn't kept: extra_args move into args, ahead of the
 			// model/effort flags, which no CLI cares about. The prompt template's
 			// flag counts with them, so agy's `-i` moving from model_args into
@@ -503,7 +501,7 @@ function launches(config: PappardelleConfig): Record<string, string> {
 			// more than once, and the rewrite only drops the duplicates.
 			const promptFlag = definition && builtinPromptFlag(definition);
 			const flags =
-				`${agent.command} ${agent.args}${renderAgentLaunchFlags(agent)} ${promptArgs?.replace('{prompt}', '') ?? ''}`
+				`${agent.command} ${agent.args}${renderAgentLaunchFlags(agent)} ${agent.promptArgs?.replace('{prompt}', '') ?? ''}`
 					.split(/\s+/)
 					.filter(
 						(token, index, tokens) =>
@@ -547,23 +545,14 @@ function changedProfile(
 export function planConfigMigrations(
 	paths: ConfigPaths = defaultConfigPaths(),
 ): ConfigMigrationPlan {
-	let files: LayerFile[];
+	const files = readConfigLayers(paths);
+	// Loading reports a broken config on its own.
+	if (layerErrors(files).length > 0) return {kind: 'none'};
+	const layers = parsedLayers(files);
 	let whole: PappardelleConfig;
 	try {
-		files = configLayerFiles(paths).flatMap(({label, path: filePath}) => {
-			if (!filePath) return [];
-			const content = fs.readFileSync(filePath, 'utf8');
-			return [
-				{
-					label,
-					path: filePath,
-					content,
-					layer: parseConfigLayer(label, content),
-				},
-			];
-		});
 		whole = buildConfigFromLayers(
-			files.map(({label, layer}) => ({
+			layers.map(({label, layer}) => ({
 				label,
 				layer: layer && structuredClone(layer),
 			})),
@@ -573,9 +562,9 @@ export function planConfigMigrations(
 		return {kind: 'none'};
 	}
 
-	const agentProfiles = mergedAgentProfiles(files.map(({layer}) => layer));
+	const agentProfiles = mergedAgentProfiles(layers.map(({layer}) => layer));
 	if (
-		!files.some(({layer}) => layer && needsConfigRewrite(layer, agentProfiles))
+		!layers.some(({layer}) => layer && needsConfigRewrite(layer, agentProfiles))
 	) {
 		return {kind: 'none'};
 	}
@@ -591,9 +580,13 @@ export function planConfigMigrations(
 }
 
 function planRewrite(
-	files: LayerFile[],
+	layers: ConfigLayerFile[],
 	whole: PappardelleConfig,
 ): ConfigMigrationPlan {
+	const files = layers.filter(
+		(file): file is Extract<ConfigLayerFile, {kind: 'read'}> =>
+			file.kind === 'read',
+	);
 	const multiLine = multiLineExtraArg(files);
 	if (multiLine) return {kind: 'unsupported', reason: multiLine};
 	const repeated = repeatedLaunchFlag(whole);
@@ -629,7 +622,13 @@ function planRewrite(
 	let after: PappardelleConfig;
 	try {
 		after = buildConfigFromLayers(
-			rewritten.map(({label, layer}) => ({label, layer})),
+			layers.map(({label}) => ({
+				label,
+				// The build renames in place, which would hide a leftover from the check below.
+				layer: structuredClone(
+					rewritten.find(file => file.label === label)?.layer ?? null,
+				),
+			})),
 		);
 	} catch (error) {
 		return {
@@ -788,26 +787,14 @@ export async function confirmConfigMigrations(
 export function dismissResolvedDeprecationWarnings(
 	paths: ConfigPaths = defaultConfigPaths(),
 ): boolean {
-	let remaining: string[];
-	try {
-		const layers = configLayerFiles(paths).flatMap(({label, path: filePath}) =>
-			filePath
-				? [
-						{
-							label,
-							layer: parseConfigLayer(label, fs.readFileSync(filePath, 'utf8')),
-						},
-					]
-				: [],
-		);
-		const agentProfiles = mergedAgentProfiles(layers.map(({layer}) => layer));
-		remaining = layers.flatMap(({label, layer}) =>
-			layer ? deprecationWarnings(layer, label, agentProfiles) : [],
-		);
-	} catch {
-		// A file that no longer parses: nothing is known to be resolved.
-		return false;
-	}
+	const files = readConfigLayers(paths);
+	// A file that no longer parses: nothing is known to be resolved.
+	if (layerErrors(files).length > 0) return false;
+	const layers = parsedLayers(files);
+	const agentProfiles = mergedAgentProfiles(layers.map(({layer}) => layer));
+	const remaining = layers.flatMap(({label, layer}) =>
+		layer ? deprecationWarnings(layer, label, agentProfiles) : [],
+	);
 
 	dismissDeprecationWarnings(new Set(remaining));
 	return remaining.length === 0;
@@ -861,23 +848,15 @@ export function buildConfigFixPrompt(
 	reason: string,
 	paths: ConfigPaths = defaultConfigPaths(),
 ): string {
-	const files = configLayerFiles(paths).filter(
-		(file): file is {label: string; path: string} => Boolean(file.path),
+	const files = readConfigLayers(paths).filter(
+		(file): file is Exclude<ConfigLayerFile, {kind: 'missing'}> =>
+			file.kind !== 'missing',
 	);
-	const layers = files.map(({label, path: filePath}) => {
-		try {
-			return {
-				label,
-				layer: parseConfigLayer(label, fs.readFileSync(filePath, 'utf8')),
-			};
-		} catch {
-			return {label, layer: null};
-		}
+	const agentProfiles = mergedAgentProfiles(files.map(file => layerOf(file)));
+	const warnings = files.flatMap(file => {
+		const layer = layerOf(file);
+		return layer ? deprecationWarnings(layer, file.label, agentProfiles) : [];
 	});
-	const agentProfiles = mergedAgentProfiles(layers.map(({layer}) => layer));
-	const warnings = layers.flatMap(({label, layer}) =>
-		layer ? deprecationWarnings(layer, label, agentProfiles) : [],
-	);
 	return [
 		`My pappardelle config still uses deprecated settings, and pappardelle couldn't rewrite it automatically: ${reason}.`,
 		'',
@@ -892,7 +871,7 @@ export function buildConfigFixPrompt(
 		'Deprecation warnings:',
 		...warnings.map(warning => `- ${warning}`),
 		'',
-		'Rewrite them so no claude.initialization_command, claude.model, claude.effort or claude.extra_args remain, no initialization_command starts with /, and every profile launches with exactly the same command, args, model, effort and initial prompt as today:',
+		'Rewrite them so no claude.initialization_command, claude.model, claude.effort or claude.extra_args remain, no initialization_command starts with /, and every profile launches with exactly the same command, args, model, effort, mode and initial prompt as today:',
 		'- claude.initialization_command becomes initialization_command at the same level',
 		"- initialization_command names a skill without its prefix (`/idow` becomes `idow`); pappardelle adds the agent profile's skill_prefix at launch",
 		'- a space launches the agent profile its profile selects (profiles.<name>.agent_profile, else the top-level agent_profile, else the built-in claude agent profile `command: claude`)',
@@ -900,7 +879,41 @@ export function buildConfigFixPrompt(
 		"- profiles.<name>.claude.* beat the top-level claude.* for that profile; extra_args (profile list over top-level list) are appended after the agent profile's args and after the flags rendered from model/effort, so an extra arg repeating --model or --effort wins today; keep that value",
 		"- if part of it can't be kept exactly (for example an extra arg spanning several lines, since args are one line), stop and ask me how to handle that part rather than change the launch",
 		"- an agy agent profile's model_args or effort_args that ends with -i drops the -i: the built-in prompt_args (-i {prompt}) passes the prompt now",
-		"- to move a profile's claude.* values, copy the agent profile it launches today (command, args, resume_args, model_args, effort_args, prompt_args, skill_prefix, is_claude) into a new entry under agent_profiles, add the values to it, and select it with profiles.<name>.agent_profile",
+		"- to move a profile's claude.* values, copy the agent profile it launches today (command, args, resume_args, model_args, effort_args, mode_args, mode, prompt_args, skill_prefix, is_claude, env) into a new entry under agent_profiles, add the values to it, and select it with profiles.<name>.agent_profile",
 		'- keep comments and formatting',
 	].join('\n');
+}
+
+/**
+ * --add-dir: the home config sits outside the repo, where claude would
+ * otherwise ask before every edit. The prompt is read from a file because
+ * tmux refuses a command line over about 16KB, which a config with many
+ * deprecated keys reaches.
+ */
+function buildConfigFixCommand(
+	promptFile: string,
+	homeConfigDir: string,
+): string {
+	return `claude --add-dir ${shellQuote(homeConfigDir)} "$(cat ${shellQuote(promptFile)})"`;
+}
+
+/** Hand a failed rewrite to Claude through `run`, which runs a shell command and resolves its exit code. */
+export async function runConfigFix(
+	reason: string,
+	run: (command: string) => Promise<number | undefined>,
+	paths: ConfigPaths = defaultConfigPaths(),
+): Promise<number | undefined> {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pappardelle-config-fix-'));
+	try {
+		const promptFile = path.join(dir, 'prompt.md');
+		fs.writeFileSync(promptFile, buildConfigFixPrompt(reason, paths));
+		return await run(
+			buildConfigFixCommand(
+				promptFile,
+				paths.homeConfigDir ?? getDefaultHomeConfigDir(),
+			),
+		);
+	} finally {
+		fs.rmSync(dir, {recursive: true, force: true});
+	}
 }

@@ -1,14 +1,15 @@
 import React from 'react';
-import test from 'ava';
+import {test, expect} from 'bun:test';
 import {RGBA} from '@opentui/core';
-import {render, until} from '../../test/helpers/render.ts';
+import {render} from '../../test/helpers/render.ts';
+import {until} from '../../test/helpers/wait.ts';
 import TuiErrorBoundary from './TuiErrorBoundary.tsx';
 
 function Broken(): React.ReactNode {
 	throw new Error('fixture failure');
 }
 
-test('the close hint is dimmed default text, not bright black', async t => {
+test('the close hint is dimmed default text, not bright black', async () => {
 	const view = await render(
 		React.createElement(TuiErrorBoundary, null, React.createElement(Broken)),
 		{width: 40, height: 6},
@@ -18,11 +19,11 @@ test('the close hint is dimmed default text, not bright black', async t => {
 		.lines.flatMap(line => line.spans)
 		.find(span => span.text.includes('Press q'));
 	await view.unmount();
-	t.truthy(hint);
-	t.true(hint!.fg.equals(RGBA.defaultForeground()));
+	expect(hint).toBeTruthy();
+	expect(hint!.fg.equals(RGBA.defaultForeground())).toBe(true);
 });
 
-test('q in the failed view hands closing to onClose, so the rail can close its layout too', async t => {
+test('q in the failed view hands closing to onClose, so the rail can close its layout too', async () => {
 	let closed = 0;
 	const view = await render(
 		React.createElement(
@@ -38,10 +39,7 @@ test('q in the failed view hands closing to onClose, so the rail can close its l
 	);
 	await until(() => view.lastFrame()?.includes('Press q') ?? false);
 	await view.stdin.write('q');
-	await until(
-		() => closed === 1,
-		() => view.lastFrame(),
-	);
+	await until(() => closed === 1, {frame: () => view.lastFrame()});
 	await view.unmount();
-	t.is(closed, 1);
+	expect(closed).toBe(1);
 });

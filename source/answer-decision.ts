@@ -3,7 +3,19 @@
 // an error.
 
 import path from 'node:path';
-import type {CodexDialog, PermissionPrompt} from './agent-screen.ts';
+import {
+	char,
+	isNamed,
+	keyName,
+	named,
+	parseAgentKeys,
+	type AgentKey,
+} from './agent-keys.ts';
+import type {
+	AgySubagentManageApproval,
+	CodexDialog,
+	PermissionPrompt,
+} from './agent-screen.ts';
 import type {AgentStateReport} from './agent-state.ts';
 import {checkApproval, placeOf, type ApprovalPolicy} from './approve-policy.ts';
 import type {ClaudeSessionState} from './claude-status.ts';
@@ -27,7 +39,7 @@ export type HoldPlan = {reason: string; prompt: HeldPrompt; entry: ActionEntry};
 export type AnswerDecision =
 	| {
 			kind: 'press';
-			pressed: string[];
+			pressed: AgentKey[];
 			entry: ActionEntry;
 			/** Why the policy let this prompt through, when it judged one. */
 			allowed?: string;
@@ -36,7 +48,7 @@ export type AnswerDecision =
 	  }
 	| {
 			kind: 'check';
-			pressed: string[];
+			pressed: AgentKey[];
 			entry: ActionEntry;
 			request: CheckRequest;
 			prompt: HeldPrompt;
@@ -59,13 +71,54 @@ export function holdPlan(
 	return {reason, prompt, entry: {...entry, verdict: `held: ${reason}`}};
 }
 
+/** The keys as a person reads them, for logs and messages. */
+export const keysShown = (keys: readonly AgentKey[]) =>
+	keys.map(key => keyName(key)).join(' ');
+
+/** The digits that pick option `number`. */
+export const numberKeys = (number: number): AgentKey[] =>
+	[...String(number)].map(digit => char(digit));
+
 /** The arrows from the highlighted option to `option`, then Enter. */
-function arrowKeys(selected: number, option: number): string[] {
+export function arrowKeys(selected: number, option: number): AgentKey[] {
 	const steps = option - selected;
 	return [
-		...Array.from({length: Math.abs(steps)}, () => (steps > 0 ? 'Down' : 'Up')),
-		'Enter',
+		...Array.from({length: Math.abs(steps)}, () =>
+			named(steps > 0 ? 'Down' : 'Up'),
+		),
+		named('Enter'),
 	];
+}
+
+const TRAILING_ELLIPSIS = /(?:\.{3}|…)$/;
+
+/** Verify that agy's `subagent_manage` approval matches the banner being denied. */
+export function matchesSubagentManage(
+	permission: PermissionPrompt | null,
+	approval: AgySubagentManageApproval,
+): boolean {
+	if (!permission) return false;
+	if (approval.tool !== permission.tool && approval.rawTool !== permission.tool)
+		return false;
+	const normalize = (text: string | null) => {
+		const collapsed = (text ?? '').replace(/\s+/g, ' ').trim();
+		const truncated = TRAILING_ELLIPSIS.test(collapsed);
+		return {
+			text: truncated
+				? collapsed.replace(TRAILING_ELLIPSIS, '').trim()
+				: collapsed,
+			truncated,
+		};
+	};
+
+	const shown = normalize(approval.command);
+	const expected = normalize(permission.command);
+	if (!shown.text && !expected.text) return true;
+	if (!shown.text || !expected.text) return false;
+	if (shown.text === expected.text) return true;
+	if (expected.truncated && shown.text.startsWith(expected.text)) return true;
+	if (shown.truncated && expected.text.startsWith(shown.text)) return true;
+	return false;
 }
 
 /**
@@ -75,7 +128,7 @@ function arrowKeys(selected: number, option: number): string[] {
 export function codexDialogKeys(
 	dialog: CodexDialog | null,
 	option: number,
-): string[] | null {
+): AgentKey[] | null {
 	if (!dialog?.selected || option > dialog.options) return null;
 	return arrowKeys(dialog.selected, option);
 }
@@ -87,13 +140,17 @@ export function codexDialogKeys(
 export function optionKeys(
 	permission: PermissionPrompt,
 	option: number,
-): string[] | null {
-	if (permission.choose === 'digit') return [String(option)];
+): AgentKey[] | null {
+	if (permission.choose === 'digit') return numberKeys(option);
 	const shortcut = permission.options.find(
 		candidate => candidate.number === option,
 	)?.shortcut;
 	if (!shortcut) return null;
-	return [shortcut === 'esc' ? 'Escape' : shortcut];
+	const parsed = parseAgentKeys([shortcut === 'esc' ? 'Escape' : shortcut]);
+	if (parsed.kind === 'invalid') return null;
+	return permission.subagentBanner?.vimInsert
+		? [named('Escape'), ...parsed.keys]
+		: parsed.keys;
 }
 
 const FILE_TOOLS = new Set([
@@ -104,7 +161,7 @@ const FILE_TOOLS = new Set([
 	'NotebookEdit',
 ]);
 const FILE_HEADER =
-	/^(?:Edit|Create|Write|Overwrite|Read) file$|^Edit notebook$/;
+	/^(?:Edit|Create|Write|Overwrite|Read) file$|^Edit notebook$|^File access$/;
 // What a file prompt asks when its header is off the screen.
 const FILE_QUESTION = /^Do you want to (?:create|make this edit to|overwrite) /;
 // Answering prompts is the chef's: a call to these from a space would let
@@ -121,6 +178,12 @@ function promptFile(
 	permission: PermissionPrompt,
 	hook: ClaudeSessionState | null,
 ): {kind: 'file'; file: string} | {kind: 'hold'; reason: string} {
+	if (permission.source === 'agy') {
+		return permission.filePath
+			? {kind: 'file', file: permission.filePath}
+			: {kind: 'hold', reason: "the file this prompt is for isn't known"};
+	}
+
 	const pending = hook?.pendingFiles ?? [];
 	if (pending.length === 0)
 		return {kind: 'hold', reason: "the file this prompt is for isn't known"};
@@ -158,21 +221,27 @@ export function decideAnswer(
 ): AnswerDecision {
 	const chosen = command.options[0];
 	if (report.state === 'dialog') {
-		// Codex's dialogs decide things like trusting a folder, and Escape on
-		// one can quit Codex, so a person answers them.
-		const sent = chosen === undefined ? command.keys.join(' ') : String(chosen);
+		// Codex's and agy's modal dialogs take keyboard focus (Escape on Codex
+		// trust quits Codex), so a person answers them unless forced.
+		const sent =
+			chosen === undefined ? keysShown(command.keys) : String(chosen);
+		const dialogKind = report.codexDialog ? 'Codex dialog' : 'agy dialog';
+		const dialogTitle = report.codexDialog?.title
+			? ` ("${report.codexDialog.title}")`
+			: '';
 		const entry = {
 			action: 'answer' as const,
 			key,
 			sent,
 			detail: report.codexDialog?.title ?? '',
 		};
+		const article = report.codexDialog ? 'a' : 'an';
 		if (!command.force) {
 			return {
 				kind: 'error',
 				exit: POLICY_REFUSED_EXIT,
-				message: `${key} shows a Codex dialog ("${report.codexDialog?.title ?? ''}"); a person answers it`,
-				entry: {...entry, verdict: 'refused: Codex dialog'},
+				message: `${key} shows ${article} ${dialogKind}${dialogTitle}; a person answers it`,
+				entry: {...entry, verdict: `refused: ${dialogKind}`},
 			};
 		}
 
@@ -181,6 +250,14 @@ export function decideAnswer(
 				kind: 'press',
 				pressed: command.keys,
 				entry: {...entry, verdict: 'forced'},
+			};
+		}
+
+		if (!report.codexDialog) {
+			return {
+				kind: 'error',
+				exit: 1,
+				message: `${key}'s dialog needs --keys`,
 			};
 		}
 
@@ -196,7 +273,7 @@ export function decideAnswer(
 		return {
 			kind: 'press',
 			pressed,
-			entry: {...entry, sent: pressed.join(' '), verdict: 'forced'},
+			entry: {...entry, sent: keysShown(pressed), verdict: 'forced'},
 		};
 	}
 
@@ -215,7 +292,7 @@ export function decideAnswer(
 		...(permission ? {command: permission.command} : {}),
 	};
 	if (chosen === undefined) {
-		const onlyEscape = command.keys.every(name => name === 'Escape');
+		const onlyEscape = command.keys.every(each => isNamed(each, 'Escape'));
 		if (report.state === 'permission' && !onlyEscape && !command.force) {
 			return {
 				kind: 'error',
@@ -223,7 +300,7 @@ export function decideAnswer(
 				message: `Keys other than Escape on ${key}'s permission prompt need --force; answer it with --option`,
 				entry: {
 					...base,
-					sent: command.keys.join(' '),
+					sent: keysShown(command.keys),
 					verdict: 'refused: keys on a permission prompt',
 				},
 			};
@@ -232,11 +309,30 @@ export function decideAnswer(
 		return {
 			kind: 'press',
 			pressed: command.keys,
-			entry: {...base, sent: command.keys.join(' ')},
+			entry: {...base, sent: keysShown(command.keys)},
 		};
 	}
 
-	const pressed = [String(chosen)];
+	// A digit picks an option on its own, so a number the prompt doesn't show,
+	// or one of two digits on a prompt that could not be read, would type
+	// keys that answer something else.
+	const listed =
+		report.state === 'question'
+			? report.question?.options
+			: permission?.options;
+	if (listed && !listed.some(option => option.number === chosen))
+		return {
+			kind: 'error',
+			exit: 1,
+			message: `${key}'s prompt has no option ${chosen}`,
+		};
+	if (!listed && chosen > 9)
+		return {
+			kind: 'error',
+			exit: 1,
+			message: `Option ${chosen} can't be picked on ${key}'s prompt, which could not be read: only 1 to 9 are typed as one key. Check it with \`pappardelle screen ${key}\``,
+		};
+	const pressed = numberKeys(chosen);
 	if (report.state === 'question') {
 		const label = report.question?.options.find(
 			option => option.number === chosen,
@@ -246,7 +342,7 @@ export function decideAnswer(
 			pressed,
 			entry: {
 				...base,
-				sent: label ? `${chosen}. ${label}` : pressed[0],
+				sent: label ? `${chosen}. ${label}` : String(chosen),
 				...(report.question ? {detail: report.question.question} : {}),
 			},
 		};
@@ -261,7 +357,7 @@ export function decideAnswer(
 			return {
 				kind: 'press',
 				pressed,
-				entry: {...base, sent: pressed[0], verdict: 'forced'},
+				entry: {...base, sent: String(chosen), verdict: 'forced'},
 			};
 		return {
 			kind: 'error',
@@ -315,7 +411,8 @@ export function decideAnswer(
 		? FILE_HEADER.test(permission.tool)
 		: FILE_TOOLS.has(hook?.currentTool ?? '') ||
 			FILE_QUESTION.test(permission.question);
-	if (fileTool && !hook)
+	const isAgy = permission.source === 'agy';
+	if (fileTool && !hook && !isAgy)
 		return {
 			kind: 'error',
 			exit: 1,
@@ -375,7 +472,9 @@ export function decideAnswer(
 
 	if (permission.cutOff)
 		return held(
-			"the top of the prompt is off the screen, so the call can't be read",
+			isAgy
+				? "part of the command is hidden on screen, so the call can't be read"
+				: "the top of the prompt is off the screen, so the call can't be read",
 		);
 	// A Bash command naming these is only text; pappardelle answer and holds
 	// are hard stops in the rules.
@@ -385,11 +484,11 @@ export function decideAnswer(
 	)
 		return held('it answers prompts for agents, which only the chef does');
 	if (tool === 'Bash command') {
-		// Codex wraps a long command onto more lines with no mark, so its
-		// lines are also read as one.
+		// Codex and agy can wrap a long command onto more lines with no mark, so
+		// its lines are also checked as one.
 		const wrapped =
 			// A heredoc's end must stay on a line of its own.
-			permission.choose === 'shortcut' &&
+			(permission.choose === 'shortcut' || isAgy) &&
 			permission.command.includes('\n') &&
 			!permission.command.includes('<<')
 				? checkApproval(permission.command.replaceAll('\n', ' '), policy, {
@@ -400,7 +499,8 @@ export function decideAnswer(
 		const verdict = checkApproval(permission.command, policy, {
 			// Claude's shell stays where the agent last cd'd, which only the hook
 			// knows.
-			startDir: permission.choose === 'shortcut' ? null : (hook?.cwd ?? null),
+			startDir:
+				permission.choose === 'shortcut' || isAgy ? null : (hook?.cwd ?? null),
 		});
 		if (verdict.kind === 'hold') return held(verdict.reason);
 	}

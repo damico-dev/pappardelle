@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Local verification script for JiraProvider against a real Jira instance.
- * NOT an ava test — run manually with `bun integration-tests/verify-jira.ts`
+ * NOT a unit test — run manually with `bun integration-tests/verify-jira.ts`
  *
  * Env vars:
  *   JIRA_BASE_URL  — (required) e.g. https://mycompany.atlassian.net
@@ -11,15 +11,12 @@
 
 import {JiraProvider} from '../source/providers/jira-provider.ts';
 import {loadConfig, matchProfileByProject} from '../source/config.ts';
+import {requiredEnv} from './required-env.ts';
 
-const BASE_URL = process.env['JIRA_BASE_URL'];
-if (!BASE_URL) {
-	console.error(
-		'❌ JIRA_BASE_URL is required. Example:\n  JIRA_BASE_URL=https://mycompany.atlassian.net bun integration-tests/verify-jira.ts',
-	);
-	process.exit(1);
-}
-
+const BASE_URL = requiredEnv(
+	'JIRA_BASE_URL',
+	'JIRA_BASE_URL=https://mycompany.atlassian.net bun integration-tests/verify-jira.ts',
+);
 const EXPLICIT_ISSUE = process.env['JIRA_ISSUE'];
 const STATUSES = (process.env['JIRA_STATUSES'] ?? 'To Do,In Progress')
 	.split(',')

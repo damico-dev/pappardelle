@@ -15,52 +15,54 @@ Pappardelle gives each issue a git worktree, an agent session (Claude, or the ag
 
 - `PAPPARDELLE_SPACE` is the key of your space, such as `STA-696` or `pappardelle-dq9`. The main checkout's session has no `PAPPARDELLE_SPACE`; its key is `main`
 - `PAPPARDELLE_MAIN_REPO_ROOT` is the main checkout
-- Each space has a worktree and two tmux sessions on Pappardelle's inner socket: the agent's and the companion's. Each companion split is a session of its own, which the TUI shows in a framed pane beside the companion. Splits show only in the TUI, not in the terminal launchers
-- The TUI runs in the session `pappardelle-{repo}` on the default tmux server
+- `PAPPARDELLE_BACKEND` names the terminal backend: `tmux` (the default and supported one), or the experimental `herdr` or `herdr-app`
+- Each space has a worktree, an agent and a companion. Each companion split runs on its own, and the TUI shows it in a pane beside the companion. Splits show only in the TUI, not in the terminal launchers
+- Under `tmux`, the agent, companion and each split are tmux sessions on Pappardelle's inner socket, and the TUI runs in the session `pappardelle-{repo}` on the default tmux server
+- Under `herdr` and `herdr-app`, they are herdr-core (`hc`) terminals, shown in a herdr workspace or the Herdr window. The `tmux` and `panes` fields of `space_get` are null
 
 Get a space's worktree path, branch, profile, tmux socket, session names and targets, pane ids, PR, pipeline and status from the `space_get` tool. Never build them from the key. `space` picks the space and defaults to yours, `field` returns one value such as `worktreePath` or `tmux.agentTarget`, and `all` lists the main space and every open space.
 
-Never drive tmux directly. The sessions are on another socket, and Pappardelle handles naming, exact-match targets, and quoting.
+Never drive tmux, `hc` or Herdr directly. The sessions are on another socket or core, and Pappardelle handles naming, exact-match targets, and quoting.
 
-To talk to the agent in another space, use Claude Code's SendMessage and ListAgents. Sessions are named by space key, so the recipient is the key (`SendMessage({to: "STA-696", message: "..."})`; with `sous_chef: true` the main checkout's agent is `sous-chef`), and the message carries who sent it and can be answered. `space_send` types into that agent's TUI as if the user did; use it when the user asks for it.
+In Claude Code, talk to another Claude space with `SendMessage` and `ListAgents`: sessions are named by space key (`SendMessage({to: "STA-696", message: "..."})`, or `sous-chef` for `main` when `sous_chef.enabled` is true and the sous-chef runs Claude Code), and the recipient sees who sent it and can reply. When either side isn't Claude Code (agy, Codex, OpenCode, Pi, etc.), use `spaces_list` and `space_send` instead (never `SendMessage`, which only exists in Claude Code); `space_send` types into that agent's TUI and prepends `[from <caller>]` on non-command prompts.
 
 ## Without the MCP tools
 
 If you don't have the tools, either the repo's config doesn't set `workspace_aware_agents: true`, or your agent doesn't have the server: `pappardelle mcp install` adds it to Codex, OpenCode, Antigravity and Pi. Every tool is also a `pappardelle` command. Run them from the repo or any of its worktrees. `pappardelle --help` and `pappardelle companion --help` have the details.
 
-| Tools                        | Command                                                                                         |
-| ---------------------------- | ----------------------------------------------------------------------------------------------- |
-| `companion_*`                | `pappardelle companion run\|keys\|read\|resize\|close\|list\|width`                             |
-| `spaces_list`                | `pappardelle spaces [--json]`                                                                   |
-| `space_get`                  | `pappardelle space get [KEY] [--json] [--field NAME]`, `space list` for `all`                   |
-| `space_read`                 | `pappardelle read KEY [--turns N] [--json]`                                                     |
-| `space_highlight`            | `pappardelle highlight KEY [--focus]`                                                           |
-| `space_send`                 | `pappardelle send KEY`, with the text on stdin                                                  |
-| `space_press_keys`           | `pappardelle send KEY --keys Escape`                                                            |
-| `space_open`                 | `pappardelle [--resume\|--no-resume] [--wait] [--profile NAME] [--agent-profile NAME] -- INPUT` |
-| `agent_profiles_list`        | `pappardelle agent-profile list [--json]`                                                       |
-| `space_screen`               | `pappardelle screen KEY [--companion [--pane NAME]] [--lines N]`                                |
-| `space_state`                | `pappardelle state KEY --json`, `--tabs` for `space_question_tabs`                              |
-| `space_wait`                 | `pappardelle wait KEY --until STATE [--timeout S] --json`                                       |
-| `space_watch`                | `pappardelle watch [KEY...] [--until STATE...] [--since CURSOR] --json`                         |
-| `space_answer`               | `pappardelle answer KEY --option N...`, `--text T` or `--keys K`                                |
-| `space_queue`                | `pappardelle queue KEY`, with the text on stdin                                                 |
-| `space_schedule*`            | `pappardelle schedule\|schedules\|unschedule`                                                   |
-| `tui_panes`, `tui_focus_log` | `pappardelle tui panes\|focus-log`                                                              |
-| `space_close`                | `pappardelle close KEY --yes`                                                                   |
-| `tui_restart`                | `pappardelle restart`                                                                           |
-| `link_pr`                    | `pappardelle link-pr URL [--workspace ROOT]`, from the source repository                        |
+| Tools                        | Command                                                                                                 |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `companion_*`                | `pappardelle companion run\|keys\|read\|resize\|close\|list\|width`                                     |
+| `spaces_list`                | `pappardelle spaces [--json]`                                                                           |
+| `space_get`                  | `pappardelle space get [KEY] [--json] [--field NAME]`, `space list` for `all`                           |
+| `space_read`                 | `pappardelle read KEY [--turns N] [--json]`                                                             |
+| `space_highlight`            | `pappardelle highlight KEY [--focus]`                                                                   |
+| `space_send`                 | `pappardelle send KEY`, with the text on stdin                                                          |
+| `space_press_keys`           | `pappardelle send KEY --keys Escape`                                                                    |
+| `space_open`                 | `pappardelle [--resume\|--no-resume] [--wait] [--profile NAME] [--agent-profile NAME] [--yes] -- INPUT` |
+| `agent_profiles_list`        | `pappardelle agent-profile list [--json]`                                                               |
+| `space_screen`               | `pappardelle screen KEY [--companion [--pane NAME]] [--lines N]`                                        |
+| `space_state`                | `pappardelle state KEY --json`, `--tabs` for `space_question_tabs`                                      |
+| `space_wait`                 | `pappardelle wait KEY --until STATE [--timeout S] --json`                                               |
+| `space_watch`                | `pappardelle watch [KEY...] [--until STATE...] [--since CURSOR] --json`                                 |
+| `space_answer`               | `pappardelle answer KEY --option N...`, `--text T` or `--keys K`                                        |
+| `space_queue`                | `pappardelle queue KEY`, with the text on stdin                                                         |
+| `space_schedule*`            | `pappardelle schedule\|schedules\|unschedule`                                                           |
+| `tui_panes`, `tui_focus_log` | `pappardelle tui panes\|focus-log`                                                                      |
+| `space_close`                | `pappardelle close KEY --yes`                                                                           |
+| `tui_restart`                | `pappardelle restart`                                                                                   |
+| `link_pr`                    | `pappardelle link-pr URL [--workspace ROOT]`, from the source repository                                |
 
-Keep the companion showing your work there too: what a decision depends on before you ask, what to review before you ask for a review, and the app or a test watcher in a split instead of a background task. The companion is an open terminal sandbox: a quick script that shows what you're building, kitty graphics, a process's output, the terminal app itself to try, or a login or a typed command waiting for the user.
+Keep the companion showing your work there too: what a decision depends on before you ask, what to review before you ask for a review, and the app or a test watcher in a split so the user can watch it. Every space starts with main open, running the companion command: check what main and any splits show, and reuse or change an open pane before adding a split. The companion is for showing, not checking: verify with tests, curl, agent-browser or your own shell. The companion is an open terminal sandbox: a quick script that shows what you're building, kitty graphics, a process's output, the terminal app itself to try, or a login or a typed command waiting for the user.
 
 ## Supervising another space
 
 To keep an agent in another space moving, wait on it instead of checking it over and over:
 
-1. `space_wait` with `until: ready` returns when the agent stops working: idle, at a prompt or question, at a Codex usage limit, or with a draft in its composer. It returns after 50 seconds either way; call it again
-2. At `permission`, the state has the command. `space_answer` with the option approves a Bash command once only when it passes the hard refusals (push, PR changes, `--force`, rm outside QA scratch) and a model check that it publishes nothing, deletes nothing outside the worktree or scratch, and sends no secrets. Anything else comes back refused, with the reason, with the command: ask the user, and don't retry it another way
+1. `space_wait` with `until: ready` returns when the agent stops working: idle, at a prompt or question, at a usage limit, or with a draft in its composer. It returns after 50 seconds either way; call it again
+2. At `permission`, `space_answer` approves once what stays inside the space (file paths and commands/tools that pass hard stops and the model check) and holds anything else in `space_holds` (declining the prompt and telling the agent to carry on) for the user to decide with `space_hold_resolve` — don't retry a held call another way
 3. At `question`, `space_question_tabs` reads every question of a multi-question dialog. Answer it with the user's choice: `option` for one, `options` for every tick on a multi-select question, or `text` for a typed answer in its free-text row. A multi-question dialog takes one `space_answer` per question, then `option: 1` on its review step. An answer the dialog didn't take fails with the step it got stuck on
-4. At `usage_limit`, `space_schedule` with `after_limit` sends `continue` once it resets. `keep_going` checks every interval, continues after limits, and nudges an agent that sits idle twice in a row
+4. At `usage_limit`, `space_schedule` with `after_limit` sends `continue` once it resets. `keep_going` checks every interval, continues after limits, and nudges an agent that sits idle twice in a row. Scheduled wake-ups dismiss Codex's model-switch offer and agy's `Models & Quota` panel before sending; if a one-shot wake-up defers (for example over a draft or dialog), `space_schedules`, `space_state` and `space_watch` surface the reason and retry count
 5. `space_send` refuses while a prompt is up, and over a draft unless `force`. Not submitted means the text is in the input box but didn't send: check `space_screen` before sending again
 
 To supervise several spaces, loop on `space_watch` instead. With `until: [blocked]` it returns every space waiting on a person, each with its prompt, question or dialog. Handle them, then call it again with the `cursor` it returned: a space that changed while you were busy comes back at once, and one still on a prompt you already saw doesn't. `result: timed_out` means nothing changed; call it again with the same cursor. Two identical prompts in a row look unchanged, so after answering a space, check it with `space_state` if `space_watch` stays quiet.
@@ -84,4 +86,5 @@ Every send, answer, schedule and reported watch change is logged in `~/.papparde
 3. Use `pappardelle restart` when the TUI looks frozen or stale. If it exits nonzero, relay its reason
 4. `install.sh` installs a copy of the checkout it runs from. Run it from the worktree whose build the user wants. Processes already running (MCP servers, pane monitors, the status daemon) keep their binary until they restart; hooks and anything they start afterwards use the new build
 5. `--help` on `restart` or `update` changes nothing. Both reject unknown flags with exit 2
-6. Run `restart --hard --yes` only when the user explicitly asks to reset every session. Say first that it ends every agent session including yours, and wait for the go. Your reply won't arrive after it runs
+6. Under `herdr` and `herdr-app`, `restart`, `restart --hard`, `update --restart-tuis` and `tui panes`/`focus-log` say they are not supported and exit 1; `update` still installs first. Ask the user to quit the TUI with q and run `pappardelle` again
+7. Run `restart --hard --yes` only when the user explicitly asks to reset every session. Say first that it ends every agent session including yours, and wait for the go. Your reply won't arrive after it runs

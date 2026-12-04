@@ -1,7 +1,13 @@
-import test from 'ava';
+import {test, expect} from 'bun:test';
 import React from 'react';
 import {render} from '../../test/helpers/render.ts';
-import type {LogEntry} from '../logger.ts';
+import {
+	clearRecentErrors,
+	createLogger,
+	getRecentErrors,
+	isErrorEntry,
+	type LogEntry,
+} from '../logger.ts';
 import type {PopupActions, PopupSpec} from '../popup/spec.ts';
 import PopupRoot from './PopupRoot.tsx';
 
@@ -22,33 +28,33 @@ async function frame(spec: PopupSpec, width: number, height: number) {
 	return lines;
 }
 
-test('a close dialog too short for its spacing keeps every line of text', async t => {
+test('a close dialog too short for its spacing keeps every line of text', async () => {
 	for (const height of [10, 11, 12]) {
 		const lines = await frame(
 			{
 				kind: 'close-space',
-				props: {spaceName: 'STA-123', currentIssue: null, tracker: null},
+				props: {spaceName: 'STA-123', currentIssue: null},
 			},
 			44,
 			height,
 		);
 		const text = lines.join('\n');
-		t.is(lines.length, height, `Rendered dialog:\n${text}`);
+		expect(lines.length, `Rendered dialog:\n${text}`).toBe(height);
 		for (const line of [
 			'Close Space',
 			'Close space STA-123?',
 			'remain on disk.',
 			'to cancel',
 		]) {
-			t.true(
+			expect(
 				text.includes(line),
 				`${height} rows, missing "${line}":\n${text}`,
-			);
+			).toBe(true);
 		}
 	}
 });
 
-test('an error list taller than its popup keeps the header and its keys', async t => {
+test('an error list taller than its popup keeps the header and its keys', async () => {
 	const errors: LogEntry[] = Array.from({length: 8}, (_, i) => ({
 		timestamp: String(i),
 		level: 'error',
@@ -57,11 +63,24 @@ test('an error list taller than its popup keeps the header and its keys', async 
 		error: 'boom',
 	}));
 	const lines = await frame({kind: 'errors', props: {errors}}, 60, 18);
-	t.is(lines.length, 18);
-	t.regex(
-		lines[2]!,
+	expect(lines.length).toBe(18);
+	expect(lines[2]!, `Rendered dialog:\n${lines.join('\n')}`).toMatch(
 		/Errors \(8\) +c clear Esc close/,
-		`Rendered dialog:\n${lines.join('\n')}`,
 	);
-	t.true(lines.at(-1)!.startsWith('╚'), 'the list stays inside the frame');
+	expect(lines.at(-1)!.startsWith('╚'), 'the list stays inside the frame').toBe(
+		true,
+	);
+});
+
+test('the error list carries a notice in full, without counting it as an error', async () => {
+	const log = createLogger('app');
+	clearRecentErrors();
+	log.notice('sous_chef.key (M-s) works only with backend: tmux.');
+	const errors = getRecentErrors();
+	expect(errors.filter(entry => isErrorEntry(entry))).toEqual([]);
+	const lines = await frame({kind: 'errors', props: {errors}}, 70, 12);
+	const text = lines.join('\n');
+	expect(text, `Rendered dialog:\n${text}`).toContain('Errors (0) · 1 notice');
+	expect(text).toContain('sous_chef.key (M-s) works only with backend: tmux.');
+	clearRecentErrors();
 });

@@ -1,9 +1,9 @@
 import meow from 'meow';
-import {packageModuleUrl} from './runtime.ts';
+import {packageJsonUrl} from './runtime.ts';
 
 const helpText = `
 	Usage
-	  $ pappardelle [--profile <name>] [prompt]
+	  $ pappardelle [--profile <name>] [--yes] [prompt]
 	  $ pappardelle --resume <prompt or issue-key>
 	  $ pappardelle highlight <issue-key> [--focus]
 	  $ pappardelle send <issue-key> [text]
@@ -25,7 +25,8 @@ const helpText = `
 	  companion panes for the selected space.
 
 	  If a prompt is provided, creates a new session directly without
-	  entering the interactive TUI.
+	  entering the interactive TUI. Prompts that are not an issue key or
+	  Linear URL ask before filing a new issue (pass --yes non-interactively).
 	  Existing workspaces resume automatically when opened by issue key.
 
 	Commands
@@ -38,8 +39,9 @@ const helpText = `
 	                   included. Reads stdin when no text is given
 	  close <key>      Close a space, same as x in the TUI
 	  send <key> --keys <key>
-	                   Press tmux key names (Escape, S-Tab, C-c) in the space's
-	                   agent session, in order, without submitting anything.
+	                   Press keys (tmux key names such as Escape, S-Tab, C-c,
+	                   M-Enter, C-Left, F5, PageUp, or one character) in the
+	                   space's agent, in order, without submitting anything.
 	                   Repeat --keys for several
 	  spaces           List open spaces with status, title, PR and branch
 	                   summary (--json for the full record)
@@ -87,9 +89,9 @@ const helpText = `
 	Options
 	  --profile <name>    Use a configured profile instead of automatic selection
 	  --agent-profile <name>
-	                      Launch the space's agent on this agent profile, for
-	                      this launch only. Not applied to an agent already
-	                      running
+	                      Launch the space's agent on this agent profile,
+	                      which the space keeps. Not applied to an agent
+	                      already running
 	  --resume            Skip the initialization prompt when opening a space
 	  --no-resume         Enable the initialization prompt for an existing space
 	  --wait              After opening a space, wait up to 60s for its agent to
@@ -98,15 +100,17 @@ const helpText = `
 	  --workspace         Outer workspace root when linking a nested repository
 	  --restart-tuis      After update, restart running TUIs without asking
 	  --no-restart-tuis   After update, leave running TUIs alone and print a hint
-	  --yes               Skip the confirmation for close or restart --hard
+	  --yes               Skip the confirmation for close, restart --hard, or
+	                      filing a new issue from a description
 
 	Examples
 	  $ pappardelle              # Run with tmux layout
 	  $ pappardelle --no-layout  # Run standalone (list only)
-	  $ pappardelle "fix auth bug"  # Create new session with prompt
+	  $ pappardelle "fix auth bug"  # Confirm, then file a new issue and open a space
+	  $ pappardelle --yes "fix auth bug"  # File a new issue without asking
 	  $ pappardelle --profile mobile "fix auth bug"  # Select the mobile profile
 	  $ pappardelle --resume STA-313  # Reopen without an initialization prompt
-	  $ pappardelle --agent-profile codex STA-313  # Open STA-313 on codex this time
+	  $ pappardelle --agent-profile codex STA-313  # Open STA-313 on codex from now on
 	  $ pappardelle --resume --wait STA-313  # Reopen, then wait for its agent
 	  $ pappardelle highlight STA-313  # Highlight row in running TUI
 	  $ pappardelle highlight main --focus  # Jump to the sous-chef's agent pane
@@ -131,7 +135,8 @@ export const SPACE_HELP = `
 	repo, key, phase (starting, open, closing or closed), title, worktreePath,
 	branch, profile, agentSessions, tmux (socket, socketFlag, agentSession,
 	companionSession, agentTarget, companionTarget), panes (agent, companion),
-	prNumber, prLinks, pipeline, unresolvedCommentCount and status. With no
+	prNumber, prLinks, pipeline, unresolvedCommentCount, status and
+	runtimeUnavailable (why the runtime could not be asked, else null). With no
 	key it answers for the space it runs in: PAPPARDELLE_SPACE, else the
 	worktree or main checkout that holds the working directory.
 
@@ -149,6 +154,11 @@ export const SPACE_HELP = `
 	  2  Usage
 	  3  A state store could not be read. space list still prints the
 	     spaces it could read and names each one it could not
+	  4  The terminal runtime could not be asked about the agent. For a
+	     registered space the record is still printed, its status the hook's
+	     last record and runtimeUnavailable saying why; for a key the
+	     registry lacks, nothing is printed, since only the runtime can tell
+	     whether that space is starting
 `;
 
 export const AGENT_PROFILE_USAGE =
@@ -175,7 +185,7 @@ export const AGENT_PROFILE_HELP = `
 
 export function parseCli(argv: readonly string[] = process.argv.slice(2)) {
 	return meow(helpText, {
-		importMeta: {...import.meta, url: packageModuleUrl},
+		importMeta: {...import.meta, url: packageJsonUrl},
 		// `send` reads its key and text from raw argv (parseSendArgs).
 		argv: argv[0] === 'send' ? ['send'] : [...argv],
 		// `update` asks on a TTY only when neither --restart-tuis nor
@@ -304,7 +314,8 @@ const subcommands = {
 	    Removes the hooks older installs merged into ~/.claude/settings.json.
 	  Codex: installs the plugin's skills, and points the session hook in
 	    ~/.codex/hooks.json at the install.
-	  agy: links ~/.gemini/config/plugins/pappardelle to the install.
+	  agy: links ~/.gemini/config/plugins/pappardelle to the install. Restart
+	    open agy sessions to load it (agy has no /reload-plugins).
 	Files it changes are backed up to <file>.pappardelle.bak first.
 `,
 	},
@@ -347,6 +358,17 @@ export function parseSendArgs(argv: readonly string[]): {
 		keys,
 		force: force || trailing,
 	};
+}
+
+export function unexpectedSubcommandArgs(
+	input: readonly string[],
+): string | null {
+	const name = input[0];
+	if ((name !== 'restart' && name !== 'update') || input.length <= 1) {
+		return null;
+	}
+
+	return `Unknown command pappardelle ${input.join(' ')}\nUsage: ${subcommands[name].usage}`;
 }
 
 export type SubcommandGate =

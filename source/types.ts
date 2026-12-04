@@ -25,7 +25,7 @@ import type {ProgramStatusInfo} from './program-status.ts';
  */
 export interface SpaceData {
 	name: string; // Issue key (e.g., STA-123) or branch name for main worktree
-	statusKey?: string; // Repo-qualified key for status file lookups (e.g., "pappa-chex-main"); defaults to name
+	statusKey?: string; // Repo-qualified key for hook status lookups (e.g., "pappa-chex-main"); defaults to name
 	// eslint-disable-next-line @typescript-eslint/no-deprecated
 	linearIssue?: LinearIssue;
 	/** Provider-agnostic alias for linearIssue. Prefer this in new code. */
@@ -38,13 +38,4 @@ export interface SpaceData {
 	pendingTitle?: string; // Title text for pending rows (e.g., "Opening..." or "Starting new session...")
 	railStatus?: RailStatus; // Snapshot of PR pipeline state + unresolved comment count (from VcsHostProvider.getRailStatus)
 	profileEmoji?: string; // Optional emoji for the active profile, rendered to the left of the Claude status icon
-}
-
-/**
- * Pane layout configuration for the main pappardelle window
- */
-export interface PaneLayout {
-	listPaneId: string;
-	agentViewerPaneId: string; // Viewer pane that attaches to agent-STA-XXX session
-	companionViewerPaneId: string; // Viewer pane that attaches to companion-STA-XXX session
 }

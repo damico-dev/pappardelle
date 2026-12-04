@@ -1,18 +1,23 @@
 import {bunIsolationArgs} from './runtime.ts';
-import {existsSync, readdirSync} from 'node:fs';
+import {existsSync} from 'node:fs';
 import {sameFile} from './same-file.ts';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {
+	clearRailPassthroughArgs,
 	clearSousChefKeyArgs,
+	clearRailHookArgs,
 	defaultServerTmuxRunner,
 	OUTER_SESSION_PREFIX,
+	outerDetachOnDestroyArgs,
 	outerSessionName,
+	tmuxFailure,
 	type OuterTmuxRunner,
+	type PaneLayout,
 } from './tmux.ts';
+import {sleepSync} from './tmux-send.ts';
 import {shellQuote} from './shell-quote.ts';
 import {tmuxFormatLiteral} from './tmux-format.ts';
-import type {PaneLayout} from './types.ts';
 import {
 	tryRestartLock,
 	type TuiMarker,
@@ -38,15 +43,8 @@ export type RunningTui = {session: string; repo: string};
 // TUIs; a user's own `pappardelle-*` session stays off the list.
 export function listRunningTuis(
 	tmux: OuterTmuxRunner,
-	repoStateRoot: string,
+	repos: string[],
 ): RunningTui[] {
-	let repos: string[];
-	try {
-		repos = readdirSync(repoStateRoot);
-	} catch {
-		return [];
-	}
-
 	// Two repos can claim one session name once tmux's rewriting is allowed
 	// for (`my.app` and `my_app`); the repo named exactly like the session wins.
 	const repoBySession = new Map([
@@ -73,14 +71,6 @@ export function listSessionNames(tmux: OuterTmuxRunner): string[] {
 
 export function plural(count: number, word: string): string {
 	return count === 1 ? word : `${word}s`;
-}
-
-function tmuxFailure(result: ReturnType<OuterTmuxRunner>): string {
-	return (
-		result.stderr?.trim() ||
-		result.error?.message ||
-		`tmux exited ${result.status ?? 'without a status'}`
-	);
 }
 
 type PaneOutcome = {ok: true; paneId: string} | {ok: false; reason: string};
@@ -260,7 +250,7 @@ async function waitForTuiMarker(
 	}
 }
 
-// With an `expectedCliPath`, a TUI that comes up on any other cli.js is a
+// With an `expectedCliPath`, a TUI that comes up on any other build is a
 // failure. Returns whether the TUI is confirmed running.
 export async function restartAndVerifyTui(
 	tui: RunningTui,
@@ -353,10 +343,10 @@ export async function restartTuis(
 
 // The command a new TUI session runs, which every later restart reruns. A TUI
 // started from the installed release runs through the ~/.local/bin shim, which
-// each install re-pins to a runtime meeting that release's floor; baking in the
-// launching runtime would outlive it. Other builds (e.g. a dev build at
-// ~/.local/bin/pappardelle-sta862) keep their own Bun and cli.js so they don't
-// fall back to the release.
+// each install rewrites to run that install's executable, so a restart follows
+// a later local install instead of staying on the release. Other builds (e.g. a
+// dev build at ~/.local/bin/pappardelle-sta862, or a source run) keep their own
+// command so they don't fall back to the release.
 export function tuiLaunchCommand(options: {
 	execPath: string;
 	cliPath: string;
@@ -364,29 +354,36 @@ export function tuiLaunchCommand(options: {
 	home: string;
 	exists?: (file: string) => boolean;
 }): string {
-	const exists = options.exists ?? existsSync;
-	const releaseCli = path.join(
-		options.home,
-		'.pappardelle',
-		'repo',
-		'dist',
-		'cli.js',
-	);
-	const shim = path.join(options.home, '.local', 'bin', 'pappardelle');
-	const command =
-		[releaseCli, path.join(path.dirname(releaseCli), 'pappardelle')].includes(
-			path.resolve(options.cliPath),
-		) && exists(shim)
-			? shellQuote(shim)
-			: options.execPath === options.cliPath
-				? shellQuote(options.execPath)
-				: [options.execPath, ...bunIsolationArgs, options.cliPath]
-						.map(arg => shellQuote(arg))
-						.join(' ');
-	return [command, ...options.args].join(' ');
+	return [
+		...tuiLaunchArgv(options).map(arg => shellQuote(arg)),
+		...options.args,
+	].join(' ');
 }
 
-// What a restart runs after an install: the shim the installer just re-pinned,
+export function tuiLaunchArgv(options: {
+	execPath: string;
+	cliPath: string;
+	home: string;
+	exists?: (file: string) => boolean;
+}): string[] {
+	const exists = options.exists ?? existsSync;
+	// The curl install's release and a local install's snapshot, which the
+	// shim runs.
+	const installedExecutables = ['repo', 'local'].map(install =>
+		path.join(options.home, '.pappardelle', install, 'dist', 'pappardelle'),
+	);
+	const shim = path.join(options.home, '.local', 'bin', 'pappardelle');
+	if (
+		installedExecutables.includes(path.resolve(options.cliPath)) &&
+		exists(shim)
+	)
+		return [shim];
+	return options.execPath === options.cliPath
+		? [options.execPath]
+		: [options.execPath, ...bunIsolationArgs, options.cliPath];
+}
+
+// What a restart runs after an install: the shim the installer just rewrote,
 // or this build when there is no shim.
 export function installedLaunchCommand(options: {
 	execPath: string;
@@ -401,10 +398,6 @@ export function installedLaunchCommand(options: {
 		: tuiLaunchCommand({...options, args: []});
 }
 
-function sleepSync(ms: number): void {
-	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 export type CloseLayoutDeps = {
 	currentSession: () => string | null;
 	killSession: (sessionName: string) => void;
@@ -412,6 +405,8 @@ export type CloseLayoutDeps = {
 	layoutTmux: OuterTmuxRunner;
 	/** The panes showing the companion's splits, which come and go with the space. */
 	splitPanes: () => string[];
+	/** The detached session holding the split frames no space is using. */
+	parkingSession: string;
 };
 
 export type RestartOwnTuiDeps = Omit<RestartTuiDeps, 'tuiMarker'> &
@@ -427,6 +422,13 @@ function isOwnTuiSession(
 	return session !== null && tuiSessionNames(repoName).includes(session);
 }
 
+// A session made by an older build, which a restart keeps, has no
+// detach-on-destroy of its own.
+function closeOwnSession(session: string, deps: CloseLayoutDeps): void {
+	deps.layoutTmux(outerDetachOnDestroyArgs(session));
+	deps.killSession(session);
+}
+
 // One call per pane: tmux skips the rest of a command list after a failure,
 // so a viewer the user already closed would keep the other one open.
 function closeViewerPanes(layout: PaneLayout, deps: CloseLayoutDeps): void {
@@ -437,6 +439,10 @@ function closeViewerPanes(layout: PaneLayout, deps: CloseLayoutDeps): void {
 	])
 		if (paneId) deps.layoutTmux(['kill-pane', '-t', paneId]);
 	deps.layoutTmux(clearSousChefKeyArgs(layout.listPaneId));
+	// The rail pane goes back to the user's shell, which shouldn't keep the
+	// rail's passthrough or wake a TUI that is gone.
+	deps.layoutTmux(clearRailPassthroughArgs(layout.listPaneId));
+	deps.layoutTmux(clearRailHookArgs(layout.listPaneId));
 }
 
 // Quitting takes the TUI's own session down with it. A TUI started inside the
@@ -449,7 +455,8 @@ export function closeTuiLayout(
 	deps: CloseLayoutDeps,
 ): void {
 	const current = deps.currentSession();
-	if (isOwnTuiSession(repoName, current)) deps.killSession(current);
+	deps.layoutTmux(['kill-session', '-t', `=${deps.parkingSession}:`]);
+	if (isOwnTuiSession(repoName, current)) closeOwnSession(current, deps);
 	else closeViewerPanes(layout, deps);
 }
 
@@ -510,5 +517,5 @@ export function restartOwnTui(
 		`Couldn't restart: ${result.reason}. Relaunch with pappardelle.\nPress any key to close.`,
 	);
 	deps.waitForKey();
-	deps.killSession(current);
+	closeOwnSession(current, deps);
 }

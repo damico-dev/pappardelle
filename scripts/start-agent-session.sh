@@ -2,12 +2,17 @@
 
 # start-agent-session.sh - Ensure agent and companion tmux sessions exist for an issue
 #
-# Usage: start-agent-session.sh --issue-key <KEY> --repo-name <NAME> --worktree <PATH> --agent-session <NAME> --companion-session <NAME> --legacy-agent-session <NAME> [--init-cmd <CMD>] [--no-prompt] [--companion-command <CMD>] [--no-agent] [--skip-permissions] [--agent-command <CMD>] [--agent-args <ARGS>] [--agent-resume-args <ARGS>] [--agent-prompt-args <TEMPLATE>] [--agent-is-claude <true|false>] [--agent-launch-flags <FLAGS>] [--agent-env <NAME=VALUE>]...
+# Usage: start-agent-session.sh --issue-key <KEY> --repo-name <NAME> --worktree <PATH> [--backend <NAME>] [--agent-session <NAME> --companion-session <NAME> --legacy-agent-session <NAME>] [--init-cmd <CMD>] [--no-prompt] [--companion-command <CMD>] [--no-agent] [--skip-permissions] [--agent-command <CMD>] [--agent-args <ARGS>] [--agent-resume-args <ARGS>] [--agent-prompt-args <TEMPLATE>] [--agent-is-claude <true|false>] [--agent-launch-flags <FLAGS>] [--agent-env <NAME=VALUE>]...
 #
 # Creates detached tmux sessions with the names `pappardelle space get` reports
 # for the space:
 #   --agent-session      — runs the configured agent (default: Claude Code)
 #   --companion-session  — runs the companion command (default: gitui; see --companion-command)
+#
+# --backend: the backend idow resolved (tmux when omitted). Off tmux the
+#            script builds the same agent command, then hands it to
+#            `pappardelle --internal-runtime start-space`, and the session
+#            names and PAPPARDELLE_TMUX_SOCKET are not needed.
 #
 # Idempotent: if sessions already exist, does nothing. A live
 # --legacy-agent-session, the agent's name before it was renamed to agent-, is
@@ -42,24 +47,25 @@
 #                     filled in, or empty when no session is recorded.
 
 set -e
+# Each pane gets a token of its own; one from the terminal this runs in is never passed on.
+unset OSC7577_TOKEN
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATUS_MONITOR=()
 STATUS_GATE=""
-STATUS_BUN="${PAPPARDELLE_BUN:-$(command -v bun || true)}"
+RESUME_MONITOR_TOKEN=""
 if [[ -x "${PAPPARDELLE_EXECUTABLE:-}" ]]; then
     STATUS_MONITOR=("$PAPPARDELLE_EXECUTABLE" --internal-status-monitor)
 elif [[ -x "$SCRIPT_DIR/../dist/pappardelle" ]]; then
     # Direct idow launches use the compiled monitor, which never loads the
     # workspace's .env or bunfig.toml and needs no Bun on PATH.
     STATUS_MONITOR=("$SCRIPT_DIR/../dist/pappardelle" --internal-status-monitor)
-elif [[ -x "$STATUS_BUN" && -f "$SCRIPT_DIR/../dist/program-status-monitor-cli.js" ]]; then
-    STATUS_MONITOR=("$STATUS_BUN" --no-env-file --config=/dev/null "$SCRIPT_DIR/../dist/program-status-monitor-cli.js")
 fi
 
 ISSUE_KEY=""
 REPO_NAME=""
 WORKTREE_PATH=""
+BACKEND="tmux"
 AGENT_SESSION=""
 COMPANION_SESSION=""
 LEGACY_AGENT_SESSION=""
@@ -75,6 +81,7 @@ NO_PROMPT=false
 AGENT_IS_CLAUDE=""
 PROFILE_LAUNCH_FLAGS=""
 AGENT_PROFILE_ENV=()
+RUNTIME_ENV_ARGS=()
 # Default mirrors DEFAULT_COMPANION_COMMAND in pappardelle/source/config.ts.
 # An empty value (passed explicitly via --companion-command "") leaves a plain
 # shell; the non-empty default means the companion command is sent.
@@ -92,6 +99,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --worktree)
             WORKTREE_PATH="$2"
+            shift 2
+            ;;
+        --backend)
+            BACKEND="$2"
             shift 2
             ;;
         --agent-session)
@@ -153,6 +164,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --agent-env)
             AGENT_PROFILE_ENV+=(-e "$2")
+            RUNTIME_ENV_ARGS+=(--env "$2")
             shift 2
             ;;
         *)
@@ -177,17 +189,166 @@ if [[ -z "$WORKTREE_PATH" ]]; then
     exit 1
 fi
 
-if [[ -z "$AGENT_SESSION" || -z "$COMPANION_SESSION" || -z "$LEGACY_AGENT_SESSION" ]]; then
-    echo "Error: --agent-session, --companion-session and --legacy-agent-session are required" >&2
-    exit 1
-fi
-
 if [[ -z "$AGENT_COMMAND" ]]; then
     AGENT_COMMAND="claude"
     AGENT_IS_CLAUDE="true"
     [[ "$AGENT_RESUME_ARGS_SET" == true ]] || AGENT_RESUME_ARGS="--continue"
 elif [[ "$AGENT_IS_CLAUDE" != "true" && "$AGENT_IS_CLAUDE" != "false" ]]; then
     echo "Error: --agent-command requires --agent-is-claude true|false" >&2
+    exit 1
+fi
+
+# Pre-trust the worktree directory for Claude Code (skipped for other agents:
+# the trust dialog is a Claude Code behavior).
+# Claude Code stores workspace trust in ~/.claude.json under projects.<path>.hasTrustDialogAccepted
+# Without this, every new worktree triggers a "do you trust this folder?" prompt
+# This trust dialog was introduced in Claude Code v2.1.53 for directories with risky project settings
+# (e.g. .claude/commands/ with Bash tool access, hooks, etc.)
+if [[ "$AGENT_IS_CLAUDE" == "true" ]]; then
+    python3 -c "
+import json, os, sys
+config_path = os.environ.get('PAPPARDELLE_CLAUDE_CONFIG_PATH', os.path.expanduser('~/.claude.json'))
+try:
+    with open(config_path) as f:
+        config = json.load(f)
+except (FileNotFoundError, json.JSONDecodeError):
+    config = {}
+projects = config.setdefault('projects', {})
+path = sys.argv[1]
+if path not in projects:
+    projects[path] = {}
+if not projects[path].get('hasTrustDialogAccepted'):
+    projects[path]['hasTrustDialogAccepted'] = True
+    with open(config_path, 'w') as f:
+        json.dump(config, f, indent=2)
+" "$WORKTREE_PATH" 2>/dev/null || true
+fi
+
+# shellcheck source=scripts/agent-helpers.sh
+source "$SCRIPT_DIR/agent-helpers.sh"
+
+# Pre-trust the worktree directory for Antigravity CLI (agy).
+# agy stores workspace trust in ~/.gemini/antigravity-cli/settings.json under trustedWorkspaces.
+if is_agy_command "$AGENT_COMMAND"; then
+    python3 -c '
+import json, os, stat, sys, tempfile
+
+settings_path = os.environ.get(
+    "PAPPARDELLE_AGY_SETTINGS_PATH",
+    os.path.expanduser("~/.gemini/antigravity-cli/settings.json"),
+)
+worktree = sys.argv[1]
+target_path = settings_path
+file_mode = 0o600
+settings = {}
+if os.path.exists(settings_path) or os.path.islink(settings_path):
+    target_path = os.path.realpath(settings_path)
+if os.path.exists(target_path):
+    try:
+        file_mode = stat.S_IMODE(os.stat(target_path).st_mode)
+        with open(target_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        sys.exit(0)
+    if not isinstance(loaded, dict):
+        sys.exit(0)
+    settings = loaded
+
+trusted = settings.get("trustedWorkspaces")
+if trusted is None:
+    trusted = []
+elif not isinstance(trusted, list):
+    sys.exit(0)
+if worktree in trusted:
+    sys.exit(0)
+trusted.append(worktree)
+settings["trustedWorkspaces"] = trusted
+
+parent = os.path.dirname(os.path.abspath(target_path))
+os.makedirs(parent, exist_ok=True)
+fd, tmp_path = tempfile.mkstemp(prefix=".settings.", suffix=".tmp", dir=parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(settings, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp_path, file_mode)
+    os.replace(tmp_path, target_path)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+' "$WORKTREE_PATH" 2>/dev/null || true
+fi
+
+# Claude agents get --dangerously-skip-permissions and --name set to the issue key so the session is findable via /resume
+# and shows up in the terminal title. Other agents run `{command} {args}`
+# plus their rendered launch flags. Flag order matches
+# buildAgentResumeCommand() in source/agent-launch.ts and open-iterm-agent.sh:
+#   command → --dangerously-skip-permissions → args → model/effort → extra args → --name
+# Model/effort flags precede the resume args so a resume subcommand
+# (codex's `resume`) still follows every flag.
+# Agent args and launch flags arrive as ready-made shell words, so
+# they're not quoted again.
+AGENT_CMD="$AGENT_COMMAND"
+if [[ "$AGENT_IS_CLAUDE" == "true" && "$SKIP_PERMISSIONS" == true ]]; then
+    AGENT_CMD="${AGENT_CMD} --dangerously-skip-permissions"
+fi
+if [[ -n "$AGENT_ARGS" ]]; then
+    AGENT_CMD="${AGENT_CMD} ${AGENT_ARGS}"
+fi
+if [[ -n "$PROFILE_LAUNCH_FLAGS" ]]; then
+    AGENT_CMD="${AGENT_CMD} ${PROFILE_LAUNCH_FLAGS}"
+fi
+if [[ "$AGENT_IS_CLAUDE" == "true" ]]; then
+    AGENT_CMD="${AGENT_CMD} --name $(printf '%q' "$ISSUE_KEY")"
+fi
+
+# The prompt template is split around {prompt} rather than
+# substituted with ${//}: bash 5.2 expands & in a replacement, and
+# quoting the replacement behaves differently in bash 3.2.
+PROMPT_WORDS=""
+if [[ "$NO_PROMPT" != true ]]; then
+    if [[ -n "$INIT_CMD" ]]; then
+        AGENT_ARG="${INIT_CMD} ${ISSUE_KEY}"
+    else
+        AGENT_ARG="${ISSUE_KEY}"
+    fi
+    PROMPT_WORDS=$(printf '%q' "$AGENT_ARG")
+    if [[ -n "$AGENT_PROMPT_ARGS" ]]; then
+        PROMPT_WORDS="${AGENT_PROMPT_ARGS%%\{prompt\}*}${PROMPT_WORDS}${AGENT_PROMPT_ARGS#*\{prompt\}}"
+    fi
+fi
+LAUNCH_CMD="${AGENT_CMD}${PROMPT_WORDS:+ $PROMPT_WORDS}"
+if [[ -n "$AGENT_RESUME_ARGS" ]]; then
+    RESUME_CMD="${AGENT_CMD} ${AGENT_RESUME_ARGS}"
+    if [[ -n "$INIT_CMD" ]]; then
+        RESUME_CMD="${RESUME_CMD}${PROMPT_WORDS:+ $PROMPT_WORDS}"
+    fi
+    FINAL_CMD="${RESUME_CMD} || { printf '\\033[A\\033[2K'; false; } || ${LAUNCH_CMD}"
+else
+    FINAL_CMD="${LAUNCH_CMD}"
+fi
+
+# Every other backend starts the space through the binary, with the command
+# tmux would have run, so a first prompt or resume reaches it the same way.
+if [[ "$BACKEND" != tmux ]]; then
+    # shellcheck source=scripts/state-cli.sh
+    source "$SCRIPT_DIR/state-cli.sh"
+    RUNTIME_ARGS=(start-space --repo "$REPO_NAME" --key "$ISSUE_KEY" --worktree "$WORKTREE_PATH"
+        --companion-command "$COMPANION_COMMAND" "${RUNTIME_ENV_ARGS[@]}")
+    if [[ "$NO_AGENT" == true ]]; then
+        RUNTIME_ARGS+=(--no-agent)
+    else
+        RUNTIME_ARGS+=(-- "$FINAL_CMD")
+    fi
+    pappardelle_runtime "${RUNTIME_ARGS[@]}"
+    exit 0
+fi
+
+if [[ -z "$AGENT_SESSION" || -z "$COMPANION_SESSION" || -z "$LEGACY_AGENT_SESSION" ]]; then
+    echo "Error: --agent-session, --companion-session and --legacy-agent-session are required" >&2
     exit 1
 fi
 
@@ -217,13 +378,15 @@ STARTUP_GATE_OPTION="@pappardelle_startup_gate"
 # PAPPARDELLE_SPACE names the space the pane belongs to, so a Claude started
 # later in the pane by hand (a restart, `claude --resume` from another
 # directory) still reports its status under this space, not under its cwd.
-# PAPPARDELLE_REPO qualifies the status file name: spaces of two repos can
-# share a key, and every repo writes to the same status directory.
-SESSION_ENV=(-e "PAPPARDELLE_REPO=$REPO_NAME" -e "PAPPARDELLE_SPACE=$ISSUE_KEY")
+# PAPPARDELLE_REPO qualifies the status key: spaces of two repos can share a
+# key, and every repo reports to the same status daemon.
+# PAPPARDELLE_BACKEND tells the agent's hooks which backend runs the session,
+# as sessionEnv() in source/spawn-env.ts does for the TUI's.
+SESSION_ENV=(-e "PAPPARDELLE_REPO=$REPO_NAME" -e "PAPPARDELLE_SPACE=$ISSUE_KEY" -e "PAPPARDELLE_BACKEND=$BACKEND")
 if [[ -n "${PAPPARDELLE_MAIN_REPO_ROOT:-}" ]]; then
     SESSION_ENV+=(-e "PAPPARDELLE_MAIN_REPO_ROOT=$PAPPARDELLE_MAIN_REPO_ROOT")
 fi
-# Only the agent session gets these, mirroring buildAgentSessionEnvArgs() in
+# Only the agent session gets these, mirroring agentSessionEnv() in
 # source/spawn-env.ts: Pi and agy report their status to the pane monitor only
 # when asked.
 AGENT_SESSION_ENV=(
@@ -232,32 +395,6 @@ AGENT_SESSION_ENV=(
     -e "AGY_CLI_OSC7501=on"
 )
 
-# Pre-trust the worktree directory for Claude Code (skipped for other agents:
-# the trust dialog is a Claude Code behavior).
-# Claude Code stores workspace trust in ~/.claude.json under projects.<path>.hasTrustDialogAccepted
-# Without this, every new worktree triggers a "do you trust this folder?" prompt
-# This trust dialog was introduced in Claude Code v2.1.53 for directories with risky project settings
-# (e.g. .claude/commands/ with Bash tool access, hooks, etc.)
-if [[ "$AGENT_IS_CLAUDE" == "true" ]]; then
-    python3 -c "
-import json, os, sys
-config_path = os.environ.get('PAPPARDELLE_CLAUDE_CONFIG_PATH', os.path.expanduser('~/.claude.json'))
-try:
-    with open(config_path) as f:
-        config = json.load(f)
-except (FileNotFoundError, json.JSONDecodeError):
-    config = {}
-projects = config.setdefault('projects', {})
-path = sys.argv[1]
-if path not in projects:
-    projects[path] = {}
-if not projects[path].get('hasTrustDialogAccepted'):
-    projects[path]['hasTrustDialogAccepted'] = True
-    with open(config_path, 'w') as f:
-        json.dump(config, f, indent=2)
-" "$WORKTREE_PATH" 2>/dev/null || true
-fi
-
 # Launches are handed to tmux as the pane's command rather than typed at a
 # prompt, so they never land in the user's shell history (pappardelle-2i0).
 # The trailing `:` stops the interactive shell from exec'ing its last command
@@ -265,26 +402,77 @@ fi
 # (macOS /bin/sh and /bin/bash) starts the login shell outside the terminal's
 # foreground process group, where it spins at 100% CPU and never reads input.
 new_launch_session() {
-    local session="$1" command="$2"
-    shift 2
-    # shellcheck disable=SC2016 # expanded by the inner sh, not here
-    local shell_handoff='"$1" -ic "$2$(printf "\n:")"; exec "$1" -l'
-    if [[ "$session" == "$AGENT_SESSION" ]]; then
-        # shellcheck disable=SC2016 # expanded by the inner sh, not here
-        shell_handoff='"$1" -ic "$2$(printf "\n:")"; printf "\033]133;A\007"; exec "$1" -l'
+    local session="$1" command="$2" pane="$3"
+    shift 3
+    local report_exit=0
+    [[ "$session" == "$AGENT_SESSION" ]] && report_exit=1
+    prepare_launch "$pane" "$command" "$report_exit"
+    local pipe=()
+    if [[ -n "$RESUME_PIPE" ]]; then
+        pipe=(';' pipe-pane -o -t "=$session:" "$RESUME_PIPE")
     fi
     if [[ "$session" == "$AGENT_SESSION" && ${#STATUS_MONITOR[@]} -gt 0 ]]; then
         STATUS_GATE="pappardelle-status-$$"
         # shellcheck disable=SC2016 # expanded by the inner sh, not here
         new_inner_session "$session" "$@" \
             /bin/sh -c 'tmux "$1" "$2" wait-for "$3"; shift 3; exec "$@"' sh "${TMUX_SOCKET_ARGS[@]}" "$STATUS_GATE" \
-            /bin/sh -c "$shell_handoff" sh "${SHELL:-/bin/sh}" "$command" \
-            ';' set-option -t "=$session:" "$STARTUP_GATE_OPTION" "$STATUS_GATE"
-        return
+            "${PANE_ARGV[@]}" \
+            ';' set-option -t "=$session:" "$STARTUP_GATE_OPTION" "$STATUS_GATE" ||
+            { discard_launch; return 1; }
+    else
+        new_inner_session "$session" "$@" "${PANE_ARGV[@]}" "${pipe[@]}" ||
+            { discard_launch; return 1; }
     fi
-    # shellcheck disable=SC2016 # expanded by the inner sh, not here
-    new_inner_session "$session" "$@" \
-        /bin/sh -c "$shell_handoff" sh "${SHELL:-/bin/sh}" "$command"
+    # Before the monitor can save: a launch's token is the pane's once it runs.
+    if [[ -n "$RESUME_TOKEN_HASH" ]]; then
+        "${STATUS_MONITOR[@]}" commit "$REPO_NAME" "$ISSUE_KEY" "$pane" "$RESUME_TOKEN_HASH" || true
+    fi
+}
+
+# A launch whose pane was never made leaves its records for the next one, and
+# none of its one-shot files. They share the monitor token file's name
+# (preparePaneLaunch in resume-launch.ts).
+discard_launch() {
+    [[ -n "$RESUME_MONITOR_TOKEN" ]] || return 0
+    local launch="${RESUME_MONITOR_TOKEN%.monitor-token}"
+    rm -f "$launch.token" "$launch.monitor-token" "$launch.restore"
+}
+
+# A resumable pane's argv, from the binary, which also gives it a fresh
+# OSC 7577 token and the record it restores (see resume-launch-cli.ts). Sets
+# PANE_ARGV, RESUME_MONITOR_TOKEN, RESUME_TOKEN_HASH and RESUME_PIPE. Without the binary the
+# pane gets the plain handoff and no token.
+prepare_launch() {
+    local pane="$1" command="$2" report_exit="$3" word index=0
+    PANE_ARGV=()
+    RESUME_MONITOR_TOKEN=""
+    RESUME_TOKEN_HASH=""
+    RESUME_PIPE=""
+    if [[ ${#STATUS_MONITOR[@]} -gt 0 ]]; then
+        while IFS= read -r -d '' word; do
+            case $index in
+                0) RESUME_MONITOR_TOKEN="$word" ;;
+                1) RESUME_TOKEN_HASH="$word" ;;
+                2) RESUME_PIPE="$word" ;;
+                *) PANE_ARGV+=("$word") ;;
+            esac
+            index=$((index + 1))
+        done < <("${STATUS_MONITOR[@]}" prepare "$REPO_NAME" "$ISSUE_KEY" "$pane" "$WORKTREE_PATH" "$report_exit" "$command" 2>/dev/null)
+    fi
+    if [[ ${#PANE_ARGV[@]} -eq 0 ]]; then
+        RESUME_MONITOR_TOKEN=""
+        RESUME_TOKEN_HASH=""
+        RESUME_PIPE=""
+        # An empty command leaves a plain shell, as without the binary.
+        [[ -n "$command" ]] || return 0
+        # shellcheck disable=SC2016 # expanded by the inner sh, not here
+        local handoff='"$1" -ic "$2$(printf "\n:")"; exec "$1" -l'
+        if [[ "$report_exit" == 1 ]]; then
+            # shellcheck disable=SC2016 # expanded by the inner sh, not here
+            handoff='"$1" -ic "$2$(printf "\n:")"; printf "\033]133;A\007"; exec "$1" -l'
+        fi
+        PANE_ARGV=(/bin/sh -c "$handoff" sh "${SHELL:-/bin/sh}" "$command")
+    fi
 }
 
 # The command that starts the inner server sets the server's working
@@ -324,59 +512,15 @@ if ! tmux "${TMUX_SOCKET_ARGS[@]}" has-session -t "=$AGENT_SESSION:" 2>/dev/null
     if [[ "$NO_AGENT" == true ]]; then
         new_inner_session "$AGENT_SESSION" "${AGENT_SESSION_ENV[@]}"
     else
-        # Claude agents get --dangerously-skip-permissions and --name set to the issue key so the session is findable via /resume
-        # and shows up in the terminal title. Other agents run `{command} {args}`
-        # plus their rendered launch flags. Flag order matches
-        # buildAgentResumeCommand() in source/tmux.ts and open-iterm-agent.sh:
-        #   command → --dangerously-skip-permissions → args → model/effort → extra args → --name
-        # Model/effort flags precede the resume args so a resume subcommand
-        # (codex's `resume`) still follows every flag.
-        # Agent args and launch flags arrive as ready-made shell words, so
-        # they're not quoted again.
-        AGENT_CMD="$AGENT_COMMAND"
-        if [[ "$AGENT_IS_CLAUDE" == "true" && "$SKIP_PERMISSIONS" == true ]]; then
-            AGENT_CMD="${AGENT_CMD} --dangerously-skip-permissions"
-        fi
-        if [[ -n "$AGENT_ARGS" ]]; then
-            AGENT_CMD="${AGENT_CMD} ${AGENT_ARGS}"
-        fi
-        if [[ -n "$PROFILE_LAUNCH_FLAGS" ]]; then
-            AGENT_CMD="${AGENT_CMD} ${PROFILE_LAUNCH_FLAGS}"
-        fi
-        if [[ "$AGENT_IS_CLAUDE" == "true" ]]; then
-            AGENT_CMD="${AGENT_CMD} --name $(printf '%q' "$ISSUE_KEY")"
-        fi
-
-        # The prompt template is split around {prompt} rather than
-        # substituted with ${//}: bash 5.2 expands & in a replacement, and
-        # quoting the replacement behaves differently in bash 3.2.
-        PROMPT_WORDS=""
-        if [[ "$NO_PROMPT" != true ]]; then
-            if [[ -n "$INIT_CMD" ]]; then
-                AGENT_ARG="${INIT_CMD} ${ISSUE_KEY}"
-            else
-                AGENT_ARG="${ISSUE_KEY}"
-            fi
-            PROMPT_WORDS=$(printf '%q' "$AGENT_ARG")
-            if [[ -n "$AGENT_PROMPT_ARGS" ]]; then
-                PROMPT_WORDS="${AGENT_PROMPT_ARGS%%\{prompt\}*}${PROMPT_WORDS}${AGENT_PROMPT_ARGS#*\{prompt\}}"
-            fi
-        fi
-        LAUNCH_CMD="${AGENT_CMD}${PROMPT_WORDS:+ $PROMPT_WORDS}"
-        if [[ -n "$AGENT_RESUME_ARGS" ]]; then
-            RESUME_CMD="${AGENT_CMD} ${AGENT_RESUME_ARGS}"
-            if [[ -n "$INIT_CMD" ]]; then
-                RESUME_CMD="${RESUME_CMD}${PROMPT_WORDS:+ $PROMPT_WORDS}"
-            fi
-            new_launch_session "$AGENT_SESSION" "${RESUME_CMD} || { printf '\\033[A\\033[2K'; false; } || ${LAUNCH_CMD}" "${AGENT_SESSION_ENV[@]}"
-        else
-            new_launch_session "$AGENT_SESSION" "${LAUNCH_CMD}" "${AGENT_SESSION_ENV[@]}"
-        fi
+        new_launch_session "$AGENT_SESSION" "$FINAL_CMD" agent "${AGENT_SESSION_ENV[@]}"
     fi
 fi
 
 if [[ ${#STATUS_MONITOR[@]} -gt 0 ]]; then
-    "${STATUS_MONITOR[@]}" attach "$REPO_NAME" "$ISSUE_KEY" "$AGENT_SESSION" "$PAPPARDELLE_TMUX_SOCKET" || true
+    # A new agent pane's monitor also keeps its resume records.
+    resume_args=()
+    [[ -n "$RESUME_MONITOR_TOKEN" ]] && resume_args=("$RESUME_MONITOR_TOKEN")
+    "${STATUS_MONITOR[@]}" attach "$REPO_NAME" "$ISSUE_KEY" "$AGENT_SESSION" "$PAPPARDELLE_TMUX_SOCKET" "${resume_args[@]}" || true
 fi
 STATUS_GATE="$(tmux "${TMUX_SOCKET_ARGS[@]}" show-option -qv -t "=$AGENT_SESSION:" "$STARTUP_GATE_OPTION")"
 if [[ -n "$STATUS_GATE" ]]; then
@@ -388,8 +532,8 @@ fi
 # Ensure companion tmux session (default: gitui; overridable via --companion-command).
 # An empty command leaves a plain shell.
 if ! tmux "${TMUX_SOCKET_ARGS[@]}" has-session -t "=$COMPANION_SESSION:" 2>/dev/null; then
-    if [[ "$NO_AGENT" != true && -n "$COMPANION_COMMAND" ]]; then
-        new_launch_session "$COMPANION_SESSION" "$COMPANION_COMMAND"
+    if [[ "$NO_AGENT" != true && ( -n "$COMPANION_COMMAND" || ${#STATUS_MONITOR[@]} -gt 0 ) ]]; then
+        new_launch_session "$COMPANION_SESSION" "$COMPANION_COMMAND" main
     else
         new_inner_session "$COMPANION_SESSION"
     fi

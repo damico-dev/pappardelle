@@ -3,30 +3,21 @@
 // screen adds what the agent is blocked on and the states only the screen
 // shows: a Codex usage limit and a draft in its composer.
 
+import path from 'node:path';
 import type {ClaudeStatusInfo} from './claude-status.ts';
 import {
+	draftIn,
+	isAgyArtifactBanner,
 	parseAgentScreen,
 	type AgentScreen,
+	type AgyDialogKind,
 	type PermissionPrompt,
 	type CodexDialog,
 	type QuestionDialog,
 	type UsageLimit,
 } from './agent-screen.ts';
-import {
-	parseStatusPane,
-	STATUS_PANE_FORMAT,
-	STATUS_PANE_OPTION,
-	statusSocket,
-	type ProgramStatusSnapshot,
-	type StatusPane,
-} from './program-status-monitor.ts';
 import type {ProgramStatusInfo} from './program-status.ts';
-import {
-	exactSessionTarget,
-	resolveInnerSessionTargetSync,
-	type OuterTmuxRunner,
-} from './tmux.ts';
-import type {SpaceIdentityDao} from './space-identity.ts';
+import type {SpaceRef, TerminalRuntime, Unavailable} from './backend-port.ts';
 import {mergeProgramStatus} from './workspace-status.ts';
 
 export const AGENT_STATES = [
@@ -38,6 +29,7 @@ export const AGENT_STATES = [
 	'usage_limit',
 	'draft',
 	'idle',
+	'exited',
 	'no_session',
 ] as const;
 
@@ -53,6 +45,13 @@ export const BLOCKED: readonly AgentState[] = [
 	'usage_limit',
 ];
 
+/** True when no live agent process is running in the space. */
+export function isEndedAgentState(
+	state: AgentState,
+): state is 'exited' | 'no_session' {
+	return state === 'exited' || state === 'no_session';
+}
+
 /** The states each `wait --until` target accepts; `changed` is any new state. */
 export const WAIT_TARGETS: Record<
 	Exclude<WaitTarget, 'changed'>,
@@ -61,7 +60,15 @@ export const WAIT_TARGETS: Record<
 	working: ['working'],
 	idle: ['idle', 'draft'],
 	blocked: BLOCKED,
-	ready: ['idle', 'draft', 'no_session', ...BLOCKED],
+	ready: ['idle', 'draft', 'exited', 'no_session', ...BLOCKED],
+};
+
+export type DeferredSchedule = {
+	id: string;
+	at: string;
+	reason: string;
+	count: number;
+	message: string;
 };
 
 export type AgentStateReport = {
@@ -74,239 +81,192 @@ export type AgentStateReport = {
 	question: QuestionDialog | null;
 	usageLimit: UsageLimit | null;
 	codexDialog: CodexDialog | null;
+	agyDialog: AgyDialogKind | null;
+	/** Null also when an unstyled capture could not tell a draft from the placeholder. */
 	composer: string | null;
+	/** Deferred one-shot wake-ups waiting on this space, when any. */
+	deferredSchedules?: DeferredSchedule[];
 	screen: string;
 };
+
+export type AgentPaneState = {
+	dead?: boolean;
+	currentCommand?: string | null;
+	/** False when a Claude hook record predates the tmux session's creation. */
+	hookFresh?: boolean;
+};
+
+const SHELL_COMMANDS = new Set([
+	'sh',
+	'bash',
+	'zsh',
+	'fish',
+	'dash',
+	'ksh',
+	'mksh',
+	'yash',
+	'ash',
+	'csh',
+	'tcsh',
+	'nu',
+	'xonsh',
+	'elvish',
+	'pwsh',
+]);
+
+function normalizeCommandName(command: string | null | undefined): string {
+	return command ? path.posix.basename(command.trim()).replace(/^-/, '') : '';
+}
+
+export function isShellCommand(command: string | null | undefined): boolean {
+	const base = normalizeCommandName(command);
+	if (!base) return false;
+	if (SHELL_COMMANDS.has(base)) return true;
+	const userShell = normalizeCommandName(process.env['SHELL']);
+	return userShell !== '' && base === userShell;
+}
 
 export function classifyAgent(
 	status: ProgramStatusInfo | null,
 	screen: AgentScreen | null,
+	pane?: AgentPaneState | null,
 ): AgentState {
 	if (!screen) return 'no_session';
+	if (pane?.dead) return 'exited';
 	if (screen.permission) return 'permission';
 	if (screen.question) return 'question';
-	// Claude's hook says it's blocked for prompts the screen doesn't parse.
+	// An exhausted Models & Quota panel is a usage limit (while still exposing
+	// agyDialog: 'quota_panel' so scheduled wake-ups dismiss it with Escape).
+	if (screen.agyDialog === 'quota_panel' && screen.usageLimit) {
+		return 'usage_limit';
+	}
+
+	// Modal dialogs (such as agy's trust dialog or /artifact review) can also
+	// carry an OSC blocked/permission report; classify them as dialog first.
+	if (screen.codexDialog || screen.agyDialog) return 'dialog';
+	// Claude's hook or OSC says it's blocked for prompts the screen doesn't parse.
+	// Agy keeps OSC blocked/permission "Approve plan" while showing its open
+	// composer under `N artifact · /artifact to review`; that is not a modal prompt.
 	if (status?.status === 'blocked') {
 		if (status.kind === 'question') return 'question';
 		if (status.kind === 'auth') return 'auth';
-		return 'permission';
+		if (!isAgyArtifactBanner(status, screen)) return 'permission';
 	}
 
-	if (screen.codexDialog) return 'dialog';
 	if (screen.usageLimit) return 'usage_limit';
 	if (status?.status === 'working' || screen.spinner) return 'working';
-	if (screen.composer) return 'draft';
+	if (draftIn(screen) !== null) return 'draft';
+	// Require a prior status source from this session so a newly started shell
+	// (including a respawned Claude space with a stale hook on disk) or an
+	// unmonitored stub does not report as exited before the agent launches.
+	const hasLiveSource =
+		status?.source === 'osc' ||
+		(status?.source === 'hook' && pane?.hookFresh !== false);
+	if (
+		screen.composer === null &&
+		hasLiveSource &&
+		isShellCommand(pane?.currentCommand)
+	) {
+		return 'exited';
+	}
+
 	return 'idle';
 }
 
 export type AgentStateDeps = {
-	identities: Pick<SpaceIdentityDao, 'get'>;
-	runner: OuterTmuxRunner;
+	repo: string;
+	runtime: TerminalRuntime;
 	now: () => Date;
-	sleep: (ms: number) => Promise<void>;
-	/** The hook file's key: the space key, or `{repo}-{branch}` for main. */
+	/** The hook's status key: the space key, or `{repo}-{branch}` for main. */
 	hookKey: string;
-	readHook: (key: string) => Promise<ClaudeStatusInfo | null>;
-	readSnapshot: (
-		key: string,
-		pane: StatusPane,
-	) => Promise<ProgramStatusSnapshot | null>;
+	readHook: (key: string) => Promise<ClaudeStatusInfo>;
 };
 
 const SCREEN_TAIL_LINES = 40;
 
-function tmuxOut(runner: OuterTmuxRunner, args: string[]): string | null {
-	const result = runner(args);
-	return result.error || result.status !== 0 ? null : result.stdout;
+/** The keys of every space with a live agent or companion. */
+export async function listAgentKeys(
+	runtime: Pick<TerminalRuntime, 'liveSpaces'>,
+	repo: string,
+): Promise<{kind: 'keys'; keys: string[]} | Unavailable> {
+	const live = await runtime.liveSpaces(repo);
+	return live.kind === 'live' ? {kind: 'keys', keys: [...live.keys]} : live;
 }
 
-/**
- * A `list-panes` format for picking a session's status pane with
- * `statusPaneOf`: whether the pane is the session's current one, the pane
- * the session pinned, and the pane's status fields.
- */
-export const AGENT_PANE_FORMAT = `#{window_active}#{pane_active}\t#{${STATUS_PANE_OPTION}}\t${STATUS_PANE_FORMAT}`;
+/** The agent's screen, parsed. */
+export type ScreenRead =
+	| {kind: 'screen'; screen: AgentScreen}
+	| {kind: 'no-session'}
+	| Unavailable;
 
-/**
- * The pane the TUI's status monitor pinned, else the session's current pane,
- * from one session's `AGENT_PANE_FORMAT` lines.
- */
-export function statusPaneOf(
-	lines: string[],
-	socket: string,
-): StatusPane | null {
-	const rows = lines.map(line => {
-		const [active = '', pinned = '', ...pane] = line.split('\t');
-		return {current: active === '11', pinned, pane: pane.join('\t')};
-	});
-	const pinned = rows.find(row => row.pinned)?.pinned;
-	const row = pinned
-		? rows.find(each => each.pane.startsWith(`${pinned}\t`))
-		: rows.find(each => each.current);
-	return row ? parseStatusPane(row.pane, socket) : null;
-}
-
-/**
- * The pane the TUI's status monitor pinned, read without attaching one: that
- * stays the TUI's job, and attaching from here would race it.
- */
-function pinnedStatusPane(
-	session: string,
-	runner: OuterTmuxRunner,
-): StatusPane | null {
-	const listing = tmuxOut(runner, [
-		'list-panes',
-		'-s',
-		'-t',
-		exactSessionTarget(session),
-		'-F',
-		AGENT_PANE_FORMAT,
-	]);
-	return listing
-		? statusPaneOf(listing.split('\n').filter(Boolean), statusSocket())
-		: null;
-}
-
-/**
- * A space's status as the rail shows it: the hook's record merged with what
- * the agent reported on its pane, when the pane is known.
- */
-export async function readAgentStatus(
-	key: string,
-	pane: StatusPane | null,
-	deps: Pick<AgentStateDeps, 'hookKey' | 'readHook' | 'readSnapshot'>,
-): Promise<ProgramStatusInfo | null> {
-	return mergeProgramStatus(
-		await deps.readHook(deps.hookKey),
-		pane ? await deps.readSnapshot(key, pane) : null,
-		pane,
-	);
-}
-
-/** The keys of every space whose stored agent session is live. */
-export function listAgentKeys(
-	identities: Pick<SpaceIdentityDao, 'list'>,
-	runner: OuterTmuxRunner,
-): string[] {
-	const listed = identities.list();
-	if (listed.kind === 'unreadable') return [];
-	const live = new Set(
-		(tmuxOut(runner, ['list-sessions', '-F', '#{session_name}']) ?? '').split(
-			'\n',
-		),
-	);
-	return listed.identities
-		.filter(identity => live.has(identity.tmux.agentSession))
-		.map(identity => identity.key);
-}
-
-// A window nobody is viewing keeps the size of whatever last showed it: a
-// phone's, or tmux's 80x24 for one never shown. The agent draws a dialog only
-// within it, on the alternate screen with no scrollback to read the rest from,
-// so a question with a few described options loses its top. Before a read, a
-// window no client shows grows to at least this, and the next client to show
-// it sizes it to itself again.
-export const READ_WINDOW = {columns: 120, rows: 60};
-// Claude redraws within about 35 ms of a resize.
-const REDRAW_MS = 200;
-
-async function growUnviewedWindow(
-	target: string,
-	deps: Pick<AgentStateDeps, 'runner' | 'sleep'>,
-): Promise<void> {
-	const [attached, columns, rows] = (
-		tmuxOut(deps.runner, [
-			'display-message',
-			'-p',
-			'-t',
-			target,
-			'#{session_attached} #{window_width} #{window_height}',
-		]) ?? ''
-	)
-		.trim()
-		.split(' ')
-		.map(Number);
-	if (
-		attached !== 0 ||
-		columns === undefined ||
-		rows === undefined ||
-		(columns >= READ_WINDOW.columns && rows >= READ_WINDOW.rows)
-	)
-		return;
-	const resized = deps.runner([
-		'resize-window',
-		'-t',
-		target,
-		'-x',
-		String(Math.max(columns, READ_WINDOW.columns)),
-		'-y',
-		String(Math.max(rows, READ_WINDOW.rows)),
-		';',
-		// resize-window pins the window at its size; unset, it follows the
-		// next client that shows it.
-		'set-option',
-		'-wu',
-		'-t',
-		target,
-		'window-size',
-	]);
-	if (!resized.error && resized.status === 0) await deps.sleep(REDRAW_MS);
-}
-
-function agentSessionOf(
-	key: string,
-	deps: Pick<AgentStateDeps, 'identities'>,
-): string | null {
-	const lookup = deps.identities.get(key);
-	return lookup.kind === 'identity' ? lookup.identity.tmux.agentSession : null;
-}
-
-export async function captureAgentScreen(
-	key: string,
+/** The agent's screen with `lines` of history. */
+export async function readAgentScreen(
+	space: SpaceRef,
 	lines: number,
-	deps: Pick<AgentStateDeps, 'identities' | 'runner' | 'sleep'>,
-): Promise<string | null> {
-	const session = agentSessionOf(key, deps);
-	const target = session && resolveInnerSessionTargetSync(session, deps.runner);
-	if (!target) return null;
-	await growUnviewedWindow(target, deps);
-	return tmuxOut(deps.runner, [
-		'capture-pane',
-		'-p',
-		'-e',
-		'-J',
-		'-S',
-		`-${lines}`,
-		'-t',
-		target,
-	]);
+	runtime: Pick<TerminalRuntime, 'capture'>,
+	now: Date,
+): Promise<ScreenRead> {
+	const captured = await runtime.capture(space, lines);
+	return captured.kind === 'screen'
+		? {
+				kind: 'screen',
+				screen: parseAgentScreen(captured.text, now, {
+					styled: captured.styled,
+				}),
+			}
+		: captured;
 }
+
+/** An unreachable runtime is no answer about the agent, never `no_session`. */
+export type AgentStateRead =
+	| {kind: 'report'; report: AgentStateReport}
+	| Unavailable;
 
 export async function readAgentState(
 	key: string,
 	deps: AgentStateDeps,
-): Promise<AgentStateReport> {
-	const {runner} = deps;
-	const capture = await captureAgentScreen(key, SCREEN_TAIL_LINES, deps);
-	const screen =
-		capture === null ? null : parseAgentScreen(capture, deps.now());
-	const session = agentSessionOf(key, deps);
-	const pane = screen && session ? pinnedStatusPane(session, runner) : null;
-	const status = await readAgentStatus(key, pane, deps);
-	return {
+): Promise<AgentStateRead> {
+	const space = {repo: deps.repo, key};
+	const read = await readAgentScreen(
+		space,
+		SCREEN_TAIL_LINES,
+		deps.runtime,
+		deps.now(),
+	);
+	if (read.kind === 'unavailable') return read;
+	const screen = read.kind === 'screen' ? read.screen : null;
+	const lookup = screen ? await deps.runtime.agentFacts(space) : null;
+	if (lookup?.kind === 'unavailable') return lookup;
+	const facts = lookup?.kind === 'agent' ? lookup.facts : null;
+	const hook = await deps.readHook(deps.hookKey);
+	const status = mergeProgramStatus(hook, facts?.reported ?? null);
+	const hookFresh =
+		hook?.lastUpdate !== undefined && typeof facts?.startedAtMs === 'number'
+			? hook.lastUpdate >= facts.startedAtMs
+			: true;
+	const state = classifyAgent(status, screen, {
+		dead: facts?.exited,
+		currentCommand: facts?.currentCommand,
+		hookFresh,
+	});
+	const live = state !== 'exited';
+	const report: AgentStateReport = {
 		key,
-		state: classifyAgent(status, screen),
+		state,
 		app: status?.app ?? null,
 		status,
-		permission: screen?.permission ?? null,
-		question: screen?.question ?? null,
-		usageLimit: screen?.usageLimit ?? null,
-		codexDialog: screen?.codexDialog ?? null,
-		composer: screen?.composer ?? null,
+		permission: live ? (screen?.permission ?? null) : null,
+		question: live ? (screen?.question ?? null) : null,
+		usageLimit: live ? (screen?.usageLimit ?? null) : null,
+		codexDialog: live ? (screen?.codexDialog ?? null) : null,
+		agyDialog: live ? (screen?.agyDialog ?? null) : null,
+		composer:
+			live && typeof screen?.composer === 'string' ? screen.composer : null,
 		screen: (screen?.lines ?? [])
 			.map(line => line.trimEnd())
 			.filter(line => line !== '')
 			.slice(-SCREEN_TAIL_LINES)
 			.join('\n'),
 	};
+	return {kind: 'report', report};
 }

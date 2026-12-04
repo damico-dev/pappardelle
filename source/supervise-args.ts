@@ -1,4 +1,5 @@
 import {parseArgs, type ParseArgsConfig} from 'node:util';
+import {parseAgentKeys, type AgentKey} from './agent-keys.ts';
 import type {WaitTarget} from './agent-state.ts';
 import {
 	decodeCursor,
@@ -73,7 +74,7 @@ export type SuperviseCommand =
 			/** More than one only on a multi-select question. */
 			options: number[];
 			text?: string;
-			keys: string[];
+			keys: AgentKey[];
 			force: boolean;
 	  }
 	| {verb: 'queue'; key: string; text?: string}
@@ -112,17 +113,20 @@ export const superviseHelp = `
 
 	Commands
 	  screen      Print the agent's screen (or its companion's) with scrollback
-	  state       working, permission, question, auth, dialog (a Codex dialog,
-	              answered by a person), usage_limit, draft
-	              (text in the input box), idle or no_session, with the
-	              pending command or question. --tabs also reads every tab of a
-	              question dialog, which presses Right and Left in it
-	  wait        Return once the state matches, or after --timeout (default 50,
+	  state       working, permission, question, auth, dialog (a Codex or agy
+	              dialog, answered by a person), usage_limit, draft
+	              (text in the input box), idle, exited or no_session, with the
+	              pending command, question or deferred wake-ups. --tabs also
+	              reads every tab of a question dialog, which presses Right and
+	              Left in it
+	  wait        Return once the state matches (or at once if the agent has
+	              exited or the session is gone), or after --timeout (default 50,
 	              at most ${MAX_WAIT_SECONDS}) with the state as it is then
 	  watch       Wait for any of several spaces (default: every space with an
 	              agent but your own) to change state, or with --until to reach
 	              one of those states (blocked is any that waits on a person).
-	              A space that closes comes back whatever --until says.
+	              A space that closes or whose agent exits comes back whatever
+	              --until says.
 	              Without --since, spaces already in an --until state come back
 	              at once. The answer carries a cursor: pass it as --since next
 	              time, and nothing that changed in between is missed
@@ -131,7 +135,7 @@ export const superviseHelp = `
 	              type --text into a question's free-text row. It checks the
 	              screen after each step, and fails if the agent didn't take
 	              it. Approving once is checked: a command or file that stays
-	              inside the space is approved, after a Haiku check for
+	              inside the space is approved, after a model check for
 	              anything that leaves it. A hard stop (deploys, cloud CLIs,
 	              publishes, sudo, deletes outside the space, pushes to main)
 	              or a no from the check is held: the prompt is declined, the
@@ -139,9 +143,10 @@ export const superviseHelp = `
 	              Choosing "don't ask again" exits 3. --force skips the checks
 	  queue       Hold a message for the next scheduled send to that space
 	  schedule    Wake the agent with an OS timer: a message at a time, continue
-	              once a Codex usage limit resets, or a nudge whenever it sits
-	              idle two checks in a row
-	  schedules   List scheduled wake-ups
+	              once a usage limit resets, or a nudge whenever it sits
+	              idle two checks in a row (dismisses Codex's model-switch offer
+	              and agy's Models & Quota panel before sending)
+	  schedules   List scheduled wake-ups, with any deferred retry count and reason
 	  unschedule  Cancel one
 	  holds       List the prompts held for the chef (--all: resolved ones
 	              too). approve lets the agent's retry of that prompt through
@@ -389,12 +394,19 @@ export function parseSuperviseArgs(argv: string[]): SuperviseCommand {
 				throw new SuperviseUsageError('--text needs some text');
 			}
 
+			const parsedKeys = parseAgentKeys(keys);
+			if (parsedKeys.kind === 'invalid') {
+				throw new SuperviseUsageError(
+					`Unknown key ${JSON.stringify(parsedKeys.name)}; ${parsedKeys.hint}`,
+				);
+			}
+
 			return {
 				verb,
 				key: oneKey(positionals, verb),
 				options,
 				...(text === undefined ? {} : {text}),
-				keys,
+				keys: parsedKeys.keys,
 				force: Boolean(values.force),
 			};
 		}

@@ -7,17 +7,18 @@
 # cancelled one leaves no unit behind. Skipped without a systemd user bus.
 #
 # The tmux server lives under its own TMUX_TMPDIR with $TMUX unset, and is
-# killed through its socket path only. The repo name is unique per run, so its
-# job files and units can't collide with real ones.
+# killed through its socket path only. HOME is a throwaway one, which the timer
+# is handed too, so the supervise log is the test's own. The repo name is
+# unique per run, so its units can't collide with real ones.
 #
 # Usage: ./test-schedule-systemd.sh
 
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=SCRIPTDIR/../test/helpers/shell-asserts.sh
+source "$SCRIPT_DIR/../test/helpers/shell-asserts.sh"
 PROJECT="$(cd "$SCRIPT_DIR/.." && pwd)"
-PASS=0
-FAIL=0
 
 if [[ -z "${XDG_RUNTIME_DIR:-}" ]] || ! command -v systemd-run >/dev/null || ! command -v bun >/dev/null ||
     ! systemctl --user show-environment >/dev/null 2>&1; then
@@ -25,6 +26,9 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" ]] || ! command -v systemd-run >/dev/null || ! c
     exit 0
 fi
 
+# A version manager's bun shim finds its config through HOME, so it would fail
+# under the throwaway HOME below. Ahead of the guard, which puts its tmux first.
+PATH="$(dirname "$(bun -e 'console.log(process.execPath)')"):$PATH"
 TMUX_GUARD_ENV=$("$SCRIPT_DIR/../test/helpers/tmux-guard-env.sh") || exit 1
 eval "$TMUX_GUARD_ENV"
 TMUX_REFUSALS=${PAPPARDELLE_TEST_TMUX_REFUSALS:-}
@@ -33,11 +37,13 @@ ROOT="$(mktemp -d /tmp/pq-XXXXXX)"
 REPO_NAME="pappardelle-qa-$(basename "$ROOT" | cut -d- -f2 | tr '[:upper:]' '[:lower:]')"
 REPO="$ROOT/$REPO_NAME"
 export TMUX_TMPDIR="$ROOT/t"
-mkdir -p "$REPO" "$TMUX_TMPDIR"
+export HOME="$ROOT/home"
+mkdir -p "$REPO" "$TMUX_TMPDIR" "$HOME"
 SOCKET=""
 
 T() { env -u TMUX -u TMUX_PANE tmux -L pappardelle_inner "$@"; }
 
+# shellcheck disable=SC2329  # invoked via trap
 cleanup() {
     local status=$?
     for unit in $(systemctl --user list-units --all --plain --no-legend "pappardelle-$REPO_NAME-*" | awk '{print $1}'); do
@@ -47,14 +53,11 @@ cleanup() {
     if [[ -n "$SOCKET" && "$SOCKET" == "$TMUX_TMPDIR"/* ]]; then
         env -u TMUX -u TMUX_PANE tmux -S "$SOCKET" kill-server 2>/dev/null
     fi
-    rm -rf "$ROOT" "$HOME/.pappardelle/repos/$REPO_NAME"
+    rm -rf "$ROOT"
     "$SCRIPT_DIR/../test/helpers/tmux-guard-env.sh" --finish "$TMUX_REFUSALS" || status=1
     exit "$status"
 }
 trap cleanup EXIT
-
-pass() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
-fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 
 git init -q "$REPO"
 printf 'version: 1\nteam_prefix: QA\nissue_tracker:\n  provider: jira\n  base_url: https://example.invalid\nprofiles:\n  test:\n    display_name: Test\n' > "$REPO/.pappardelle.yml"
@@ -69,16 +72,11 @@ fi
 
 # This may itself run inside a space, whose PAPPARDELLE_* would point the
 # timer at that space's repo.
-SQLITE_STATE="${PAPPARDELLE_SQLITE_STATE:-}"
 for name in $(compgen -e | grep '^PAPPARDELLE_' | grep -v '^PAPPARDELLE_TEST_'); do unset "$name"; done
-# The run keeps its state mode. This test runs under the real $HOME, so the
-# database and the status daemon's socket are its own, and the timer it starts
-# is handed all three.
+# Set apart from HOME, so a timer that wasn't handed HOME still can't reach
+# the real database or status daemon.
 export PAPPARDELLE_STATE_DB="$ROOT/state.db"
 export PAPPARDELLE_STATUS_SOCKET="$ROOT/status-1.sock"
-if [[ -n "$SQLITE_STATE" ]]; then
-    export PAPPARDELLE_SQLITE_STATE="$SQLITE_STATE"
-fi
 
 # The jobs the test's database holds for this repo.
 stored_jobs() {
@@ -94,7 +92,7 @@ pappardelle() {
 }
 
 echo "schedule --at"
-# Register QA-1's identity so sqliteState=1 resolves its tmux session.
+# Register QA-1's identity, which the timer resolves its tmux session from.
 if (cd "$REPO" && env -u TMUX -u TMUX_PANE bun "$PROJECT/source/state-cli.ts" prepare-space --repo "$REPO_NAME" --worktree "$ROOT/worktrees/QA-1" --main-root "$REPO" QA-1) >/dev/null; then
     pass "prepared QA-1 identity"
 else
@@ -108,10 +106,8 @@ else
 fi
 units="$(systemctl --user list-timers --all --plain --no-legend "pappardelle-$REPO_NAME-*" | wc -l)"
 if [[ "$units" -eq 1 ]]; then pass "one timer loaded"; else fail "expected one timer, found $units"; fi
-if [[ "$SQLITE_STATE" == 1 ]]; then
-    jobs="$(stored_jobs)"
-    if [[ "$jobs" -eq 1 ]]; then pass "the job is a row in the test's database"; else fail "expected one stored job, found $jobs"; fi
-fi
+jobs="$(stored_jobs)"
+if [[ "$jobs" -eq 1 ]]; then pass "the job is a row in the test's database"; else fail "expected one stored job, found $jobs"; fi
 
 seen=""
 for _ in $(seq 1 40); do
@@ -125,10 +121,8 @@ if [[ -n "$seen" ]]; then pass "the timer typed the message into the session"; e
 sleep 2
 left="$(pappardelle schedules)"
 if [[ "$left" == "No scheduled wake-ups" ]]; then pass "the fired job removed itself"; else fail "jobs left: $left"; fi
-if [[ "$SQLITE_STATE" == 1 ]]; then
-    jobs="$(stored_jobs)"
-    if [[ "$jobs" -eq 0 ]]; then pass "the timer's process removed the row"; else fail "$jobs stored jobs left"; fi
-fi
+jobs="$(stored_jobs)"
+if [[ "$jobs" -eq 0 ]]; then pass "the timer's process removed the row"; else fail "$jobs stored jobs left"; fi
 if bun -e '
     import {readFileSync} from "node:fs";
     const entries = readFileSync(process.argv[1], "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
@@ -145,6 +139,4 @@ if pappardelle unschedule "$id" >/dev/null; then pass "unscheduled $id"; else fa
 units="$(systemctl --user list-timers --all --plain --no-legend "pappardelle-$REPO_NAME-*" | wc -l)"
 if [[ "$units" -eq 0 ]]; then pass "no timer left"; else fail "$units timers left"; fi
 
-echo
-echo "Results: $PASS passed, $FAIL failed"
-[[ "$FAIL" -eq 0 ]]
+summarize

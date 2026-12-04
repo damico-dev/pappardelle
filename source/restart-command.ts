@@ -1,12 +1,15 @@
+import type {TerminalBackend} from './backend-port.ts';
+import type {TerminalBackendName} from './backend.ts';
+import {listKnownRepos} from './state-db.ts';
 import {cliFilePath} from './runtime.ts';
-import {spawn, spawnSync} from 'node:child_process';
+import {spawn} from 'node:child_process';
 import {homedir} from 'node:os';
 import {
+	attachOuterSession,
 	currentDefaultServerSession,
 	defaultInnerTmuxRunner,
 	defaultServerTmuxEnv,
 	defaultServerTmuxRunner,
-	exactSessionTarget,
 	innerTmuxArgs,
 	isInTmux,
 	isOnInnerServer,
@@ -38,6 +41,8 @@ export type RestartCommandDeps = {
 	tmux: OuterTmuxRunner;
 	innerTmux: OuterTmuxRunner;
 	repoStateRoot: string;
+	/** Every repo with Pappardelle state, whose TUIs may be running. */
+	knownRepos: () => string[];
 	tuiMarker: (repo: string) => Pick<TuiMarkerDao, 'read'>;
 	launchCommand: string;
 	cliPath: string;
@@ -52,11 +57,35 @@ export type RestartCommandDeps = {
 	print: (line: string) => void;
 };
 
+/** The backend a restart reaches the rail through. */
+export type RailBackend = Pick<TerminalBackend, 'name' | 'railTools'>;
+
+export function railNotSupported(
+	command: string,
+	backend: TerminalBackendName,
+): string {
+	return `${command} is not supported under backend: ${backend}`;
+}
+
+/** `pappardelle restart`: rerun this repo's rail, where its backend can. */
+export async function restartRail(
+	rail: RailBackend,
+	print: (line: string) => void,
+): Promise<number> {
+	if (!rail.railTools) {
+		print(railNotSupported('pappardelle restart', rail.name));
+		return 1;
+	}
+
+	const restarted = await rail.railTools.restart();
+	return restarted.kind === 'restarted' ? 0 : 1;
+}
+
 export async function restartRepo(
 	repoName: string,
 	deps: RestartCommandDeps,
 ): Promise<number> {
-	const tui = listRunningTuis(deps.tmux, deps.repoStateRoot).find(
+	const tui = listRunningTuis(deps.tmux, deps.knownRepos()).find(
 		running => running.repo === repoName,
 	);
 	if (!tui) {
@@ -75,7 +104,7 @@ export async function hardRestart(
 	yes: boolean,
 	deps: RestartCommandDeps,
 ): Promise<number> {
-	const running = listRunningTuis(deps.tmux, deps.repoStateRoot);
+	const running = listRunningTuis(deps.tmux, deps.knownRepos());
 	const innerCount = listSessionNames(deps.innerTmux).length;
 
 	if (!yes) {
@@ -145,6 +174,7 @@ export function defaultRestartCommandDeps(): RestartCommandDeps {
 		tmux: defaultServerTmuxRunner,
 		innerTmux: defaultInnerTmuxRunner,
 		repoStateRoot: DEFAULT_REPO_STATE_ROOT,
+		knownRepos: () => listKnownRepos(),
 		tuiMarker: repo => daosFor(repo).tuiMarker,
 		launchCommand: tuiLaunchCommand({
 			execPath: process.execPath,
@@ -157,14 +187,7 @@ export function defaultRestartCommandDeps(): RestartCommandDeps {
 		onInnerServer: isOnInnerServer(process.env),
 		inTmux: isInTmux(),
 		attach(sessionName) {
-			const result = spawnSync(
-				'tmux',
-				['attach-session', '-t', exactSessionTarget(sessionName)],
-				{
-					stdio: 'inherit',
-				},
-			);
-			return result.status ?? 1;
+			return attachOuterSession(sessionName).status ?? 1;
 		},
 		runDetached(steps) {
 			const script = steps

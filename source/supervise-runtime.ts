@@ -1,16 +1,24 @@
 // The real dependencies of the supervision verbs: this machine's tmux, clock,
 // timers and environment. Read once here, so the verbs stay testable.
 
-import {spawnSync} from 'node:child_process';
+import {execFile, spawnSync} from 'node:child_process';
 import {realpathSync} from 'node:fs';
 import {homedir, tmpdir, userInfo} from 'node:os';
 import path from 'node:path';
-import {classifyCommand, defaultClassifierRun} from './approve-classifier.ts';
+import {promisify} from 'node:util';
+import {inferAgyModel, parseAgyQuota} from './agent-screen.ts';
+import type {AgentStateReport} from './agent-state.ts';
+import {classifyWithConfig} from './approve-classifier.ts';
 import type {ApprovalPolicy} from './approve-policy.ts';
 import {newHoldId} from './holds.ts';
 import {MAIN_WORKTREE_KEY} from './space-utils.ts';
-import {spaceStatusKey} from './claude-status.ts';
-import {getMainRepoRoot, getRepoName} from './config.ts';
+import {
+	getMainRepoRoot,
+	getRepoName,
+	getSpaceAgentProfile,
+	readConfig,
+} from './config.ts';
+import {unwrapCommand} from './config-launch-flags.ts';
 import {selfLaunchArgs} from './runtime.ts';
 import {rearmMissingTimers, type ScheduleDao} from './schedule.ts';
 import {
@@ -19,45 +27,184 @@ import {
 	type TimerBackend,
 	type TimerContext,
 } from './schedule-timers.ts';
+import type {SpaceStateDao} from './space-state.ts';
 import type {StateDaos} from './state-daos.ts';
-import {defaultReadStdin, type SuperviseDeps} from './supervise-command.ts';
+import {BACKEND_ENV_VAR, type TerminalBackendName} from './backend.ts';
+import {keyName} from './agent-keys.ts';
+import {
+	pressAgentKeys,
+	resultName,
+	submitPrompt,
+	typeAnswerText,
+} from './agent-send.ts';
+import type {TerminalBackend} from './backend-port.ts';
+import {createBackend, processBackendDeps} from './backends.ts';
+import {
+	defaultReadStdin,
+	type AgyQuotaResult,
+	type SuperviseDeps,
+} from './supervise-command.ts';
 import {callerFromEnv, recordSupervision} from './supervise-log.ts';
 import {createLogger} from './logger.ts';
-import {
-	getMainWorktreeInfo,
-	getWorktreePath,
-	spaceSessionNames,
-	resolveInnerSessionTargetSync,
-	sendKeysToSpaceAgent,
-	type SendToSpaceAgentResult,
-	sendToSpaceAgent,
-	supervisedInnerTmuxRunner,
-	supervisedServerTmuxRunner,
-} from './tmux.ts';
+import {firstChange} from './status-client.ts';
+import {getWorktreePath} from './tmux.ts';
 
 const log = createLogger('supervise');
+const execFileAsync = promisify(execFile);
 
-// Timer services start with a bare environment; these decide which tmux
-// server, status files, state database and status daemon `pappardelle`
-// reaches when one fires.
+export const AGY_QUOTA_TIMEOUT_MS = 10_000;
+
+/**
+ * Strip `PAPPARDELLE_*` and `TMUX*` so `agy -p /quota` does not trigger
+ * session-recording hooks or interact with the caller's tmux session.
+ */
+export function sanitizedAgyEnv(
+	env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+	return Object.fromEntries(
+		Object.entries(env).filter(
+			([name]) => !name.startsWith('PAPPARDELLE_') && !name.startsWith('TMUX'),
+		),
+	);
+}
+
+export type QuotaCommandResult = {kind: 'ok'; output: string} | {kind: 'error'};
+
+export type QuotaCommandRunner = (
+	command: string,
+	args: readonly string[],
+	options: {env: NodeJS.ProcessEnv; timeoutMs: number},
+) => Promise<QuotaCommandResult>;
+
+async function defaultQuotaRunner(
+	command: string,
+	args: readonly string[],
+	{env, timeoutMs}: {env: NodeJS.ProcessEnv; timeoutMs: number},
+): Promise<QuotaCommandResult> {
+	try {
+		const {stdout} = await execFileAsync(command, [...args], {
+			env,
+			timeout: timeoutMs,
+			encoding: 'utf8',
+		});
+		return {kind: 'ok', output: stdout};
+	} catch (error) {
+		log.warn(`agy quota check failed for ${command}`, error as Error);
+		return {kind: 'error'};
+	}
+}
+
+function expandLeadingTilde(command: string, env: NodeJS.ProcessEnv): string {
+	if (!command.startsWith('~/')) return command;
+	const home = env['HOME'] || homedir();
+	return path.join(home, command.slice(2));
+}
+
+export async function readAgyQuota(
+	command: string,
+	options: {
+		env?: Record<string, string>;
+		unset?: readonly string[];
+		model?: string;
+		baseEnv?: NodeJS.ProcessEnv;
+		now?: () => Date;
+		run?: QuotaCommandRunner;
+		timeoutMs?: number;
+	} = {},
+): Promise<AgyQuotaResult> {
+	const {
+		env,
+		unset = [],
+		model,
+		baseEnv = process.env,
+		now = () => new Date(),
+		run = defaultQuotaRunner,
+		timeoutMs = AGY_QUOTA_TIMEOUT_MS,
+	} = options;
+	const dropped = new Set(unset);
+	const spawnEnv = Object.fromEntries(
+		Object.entries(sanitizedAgyEnv({...baseEnv, ...env})).filter(
+			([name]) => !dropped.has(name),
+		),
+	);
+	const executable = expandLeadingTilde(command, spawnEnv);
+	const result = await run(executable, ['-p', '/quota'], {
+		env: spawnEnv,
+		timeoutMs,
+	});
+	if (result.kind === 'error') return {kind: 'error'};
+	return parseAgyQuota(result.output, now(), model);
+}
+
+function agyQuotaTargetForSpace(
+	key: string,
+	report: AgentStateReport,
+	spaceState: Pick<SpaceStateDao, 'read'>,
+): {
+	command: string;
+	env: Record<string, string>;
+	unset: string[];
+	model: string | undefined;
+} | null {
+	if (report.app && report.app !== 'antigravity') return null;
+	const load = readConfig();
+	if (load.kind === 'valid') {
+		const profile = getSpaceAgentProfile(
+			load.config,
+			key,
+			spaceState.read(key),
+		);
+		const unwrapped = unwrapCommand(profile.command);
+		if (unwrapped && path.posix.basename(unwrapped.word) === 'agy') {
+			return {
+				command: unwrapped.word,
+				env: {...profile.env, ...unwrapped.env},
+				unset: unwrapped.unset,
+				model: profile.model || inferAgyModel(report.screen),
+			};
+		}
+	}
+
+	return report.app === 'antigravity'
+		? {
+				command: 'agy',
+				env: {},
+				unset: [],
+				model: inferAgyModel(report.screen),
+			}
+		: null;
+}
+
+// Timer services don't start with the shell's environment; these decide which
+// home, monitor leases, state database and status daemon `pappardelle`
+// reaches when one fires, and the backend adds where its terminals are.
 const PASSED_TO_TIMERS = [
+	'HOME',
 	'PATH',
-	'TMUX_TMPDIR',
-	'PAPPARDELLE_TMUX_SOCKET',
-	'PAPPARDELLE_STATUS_DIR',
 	'PAPPARDELLE_PROGRAM_STATUS_DIR',
-	'PAPPARDELLE_SQLITE_STATE',
 	'PAPPARDELLE_STATE_DB',
 	'PAPPARDELLE_STATUS_SOCKET',
 ];
 
-function timerBackend(): TimerBackend {
-	const env = Object.fromEntries(
-		PASSED_TO_TIMERS.flatMap(name => {
-			const value = process.env[name];
-			return value ? [[name, value]] : [];
-		}),
-	);
+/** The env a timer starts `pappardelle` with, to reach what this process reaches. */
+export function timerEnv(
+	backend: TerminalBackend,
+	env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+	return {
+		...Object.fromEntries(
+			PASSED_TO_TIMERS.flatMap(name => {
+				const value = env[name];
+				return value ? [[name, value]] : [];
+			}),
+		),
+		...backend.runtime.detachedEnv(),
+		[BACKEND_ENV_VAR]: backend.name,
+	};
+}
+
+function timerBackend(backend: TerminalBackend): TimerBackend {
+	const env = timerEnv(backend);
 	const context: TimerContext = {
 		repo: getRepoName(),
 		cwd: getMainRepoRoot(),
@@ -77,22 +224,6 @@ function timerBackend(): TimerBackend {
 	}
 
 	throw new Error(`Scheduling isn't supported on ${process.platform}`);
-}
-
-function agentCwd(key: string): string | null {
-	const session = spaceSessionNames(key)?.agent;
-	const target =
-		session &&
-		resolveInnerSessionTargetSync(session, supervisedInnerTmuxRunner);
-	if (!target) return null;
-	const result = supervisedInnerTmuxRunner([
-		'display-message',
-		'-p',
-		'-t',
-		target,
-		'#{pane_current_path}',
-	]);
-	return result.status === 0 ? result.stdout.trim() || null : null;
 }
 
 const unique = (paths: string[]) => [...new Set(paths)];
@@ -146,11 +277,14 @@ function approvalPolicy(key: string): ApprovalPolicy {
 }
 
 /** Run as the TUI starts, so wake-ups lost to a reboot come back. */
-export async function rearmSchedules(schedules: ScheduleDao): Promise<void> {
+export async function rearmSchedules(
+	schedules: ScheduleDao,
+	backend: TerminalBackend,
+): Promise<void> {
 	try {
 		const rearmed = await rearmMissingTimers(
 			schedules,
-			timerBackend(),
+			timerBackend(backend),
 			new Date(),
 		);
 		for (const job of rearmed) {
@@ -170,82 +304,123 @@ export async function rearmSchedules(schedules: ScheduleDao): Promise<void> {
 	}
 }
 
-const keyOutcome = (result: SendToSpaceAgentResult) =>
-	result === 'sent' || result === 'no-session' ? result : 'failed';
-
 export function defaultSuperviseDeps(
 	resolveKey: (raw: string) => string,
+	backendName: TerminalBackendName,
 	{
 		claudeStatus,
 		schedules,
 		holds,
 		programStatus,
 		spaceIdentities,
+		spaceState,
+		tuiMarker,
 	}: Pick<
 		StateDaos,
-		'claudeStatus' | 'schedules' | 'holds' | 'programStatus' | 'spaceIdentities'
+		| 'claudeStatus'
+		| 'schedules'
+		| 'holds'
+		| 'programStatus'
+		| 'spaceIdentities'
+		| 'spaceState'
+		| 'tuiMarker'
 	>,
 ): SuperviseDeps {
+	const now = () => new Date();
+	const backend = createBackend(
+		backendName,
+		processBackendDeps(
+			{spaceIdentities, tuiMarker, programStatus},
+			{supervised: true},
+		),
+	);
+	const {runtime} = backend;
+	const space = (key: string) => ({repo: getRepoName(), key});
+	const agentCwd = async (key: string) => {
+		const lookup = await runtime.agentFacts(space(key));
+		return lookup.kind === 'agent' ? lookup.facts.cwd : null;
+	};
 	return {
 		repo: getRepoName,
-		identities: spaceIdentities,
 		resolveKey,
-		hookKey: async key =>
-			spaceStatusKey(claudeStatus, getRepoName(), key, async () => {
-				const main = await getMainWorktreeInfo();
-				return main?.branch;
-			}),
+		hookKey: async key => claudeStatus.readableKey(getRepoName(), key),
 		readHook: async hookKey => claudeStatus.read(hookKey),
 		readHookState: async hookKey => claudeStatus.readState(hookKey),
-		readSnapshot: async (key, pane) => programStatus.read(key, pane),
-		runner: supervisedInnerTmuxRunner,
-		serverRunner: supervisedServerTmuxRunner,
-		now: () => new Date(),
+		async readAgyQuota(key, report) {
+			const target = agyQuotaTargetForSpace(key, report, spaceState);
+			return target
+				? readAgyQuota(target.command, {
+						env: target.env,
+						unset: target.unset,
+						model: target.model,
+						now,
+					})
+				: {kind: 'not_agy'};
+		},
+		runtime,
+		backend: backendName,
+		railTools: backend.railTools,
+		now,
 		async sleep(ms) {
 			await new Promise(resolve => {
 				setTimeout(resolve, ms);
 			});
 		},
 		async waitForStatusChange(ms) {
-			await Promise.race([
-				claudeStatus.waitForChange(ms),
-				programStatus.waitForChange(ms),
-			]);
+			await firstChange(listener => {
+				const stopHooks = claudeStatus.watch(listener);
+				const stopReports = runtime.watchReports(getRepoName(), listener);
+				return () => {
+					stopHooks();
+					stopReports();
+				};
+			}, ms);
 		},
 		async send(key, text) {
-			return sendToSpaceAgent(key, text);
+			const result = await submitPrompt(runtime, space(key), text);
+			if (typeof result !== 'string') {
+				log.warn(`Not sent to ${key}: ${result.reason}`);
+			}
+
+			return resultName(result);
 		},
-		sendKeys(key, keys) {
-			const result = sendKeysToSpaceAgent(key, keys, {
-				runner: supervisedInnerTmuxRunner,
+		async sendKeys(key, keys) {
+			const result = await pressAgentKeys(runtime, space(key), keys, {
 				answering: true,
 			});
-			return keyOutcome(result);
+			if (result.kind === 'unsupported') {
+				log.warn(
+					`Not pressed in ${key}: ${keyName(result.key)} cannot be typed under backend: ${backendName}`,
+				);
+			}
+
+			return result.kind === 'sent' || result.kind === 'no-session'
+				? result.kind
+				: 'failed';
 		},
-		typeText(key, text) {
-			const result = sendKeysToSpaceAgent(key, [text], {
-				runner: supervisedInnerTmuxRunner,
-				answering: true,
-				literal: true,
-			});
-			return keyOutcome(result);
+		async typeText(key, text) {
+			return typeAnswerText(runtime, space(key), text);
 		},
 		async classify(key, request) {
-			return classifyCommand(
+			const load = readConfig();
+			return classifyWithConfig(
 				{
 					...request,
 					worktree: worktreeOf(key),
-					cwd: request.cwd ?? agentCwd(key),
+					cwd: request.cwd ?? (await agentCwd(key)),
 					tempRoots: tempRoots(),
 				},
-				defaultClassifierRun,
+				{
+					config:
+						load.kind === 'valid' ? load.config.approval_classifier : undefined,
+				},
 			);
 		},
 		policy: approvalPolicy,
 		store: () => schedules,
 		holds: () => holds,
 		newHoldId,
-		timers: timerBackend,
+		timers: () => timerBackend(backend),
 		caller: callerFromEnv(process.env),
 		readStdin: defaultReadStdin,
 		out(text) {

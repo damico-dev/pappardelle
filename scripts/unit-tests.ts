@@ -1,0 +1,305 @@
+// Runs the unit tests: bun test across worker processes, in an environment
+// of the run's own. test/helpers/test-guard.ts refuses any other.
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+	makeThrowawayHome,
+	pathWithBun,
+	testRunEnv,
+} from '../test/helpers/env.ts';
+import {
+	HC_GUARDED_BINARIES,
+	TEST_HC_GUARD,
+	TEST_HC_REFUSALS,
+	TEST_HOME,
+	TEST_REAL_HC,
+	TEST_TMPDIR,
+	TEST_TMUX_REFUSALS,
+	TEST_TMUX_TMPDIR,
+} from '../test/helpers/test-run-env.ts';
+import {processesNaming} from '../test/helpers/processes.ts';
+
+const TEST_TIMEOUT_MS = 120_000;
+const repoRoot = path.resolve(import.meta.dir, '..');
+
+// The test tmux guard: tests and everything they start get a tmux that
+// refuses the user's own servers, a private TMUX_TMPDIR and no TMUX. A test
+// that reached the inner server once ended every agent session the user had
+// open. The script reads the TMUX_TMPDIR this run was started with to learn
+// which directory is live.
+const guardSetup = Bun.spawnSync(
+	[path.join(repoRoot, 'test/helpers/tmux-guard-env.sh')],
+	{env: {...process.env, PATH: pathWithBun()}, stderr: 'inherit'},
+);
+if (!guardSetup.success)
+	throw new Error('Could not set up the test tmux guard');
+const guardExports: Record<string, string> = {};
+for (const line of guardSetup.stdout.toString().split('\n')) {
+	const exported = /^export (\w+)='(.*)'$/.exec(line);
+	if (exported)
+		guardExports[exported[1]!] = exported[2]!.replaceAll(`'\\''`, "'");
+}
+
+// Without tmux the guard sets nothing up and the tmux tests skip themselves.
+const guardRefusals = guardExports[TEST_TMUX_REFUSALS];
+
+// Under /tmp rather than os.tmpdir(): on macOS that is a long /var/folders
+// path, and the sockets tests create under it would pass the ~104-byte unix
+// socket limit.
+const runRoot = fs.mkdtempSync('/tmp/ptr-');
+const runTmpdir = path.join(runRoot, 'tmp');
+fs.mkdirSync(runTmpdir);
+// Unguarded, a TMUX_TMPDIR of the run's own still keeps a test's default and
+// -L servers off the user's.
+const runTmuxTmpdir = guardExports['TMUX_TMPDIR'] ?? path.join(runRoot, 'tmux');
+fs.mkdirSync(runTmuxTmpdir, {recursive: true});
+// Outside the run tmpdir, so what tests leave in HOME doesn't count against
+// its leak check.
+const throwawayHome = makeThrowawayHome();
+
+const hcGuard = setUpHcGuard();
+
+const env: Record<string, string | undefined> = {
+	...testRunEnv(throwawayHome),
+	...guardExports,
+	PATH: [
+		path.join(hcGuard.dir, 'bin'),
+		guardExports['PATH'] ?? testRunEnv(throwawayHome)['PATH'],
+	].join(path.delimiter),
+	[TEST_HC_GUARD]: hcGuard.dir,
+	[TEST_HC_REFUSALS]: hcGuard.refusals,
+	[TEST_REAL_HC]: hcGuard.realHc,
+	TMPDIR: runTmpdir,
+	TMUX_TMPDIR: runTmuxTmpdir,
+	[TEST_HOME]: throwawayHome,
+	[TEST_TMPDIR]: runTmpdir,
+	[TEST_TMUX_TMPDIR]: runTmuxTmpdir,
+	// Bun keeps transpiled modules under HOME; the developer's cache saves
+	// every run from starting cold.
+	BUN_RUNTIME_TRANSPILER_CACHE_PATH:
+		process.env['BUN_RUNTIME_TRANSPILER_CACHE_PATH'] ??
+		path.join(
+			process.env['XDG_CACHE_HOME'] ??
+				path.join(process.env['HOME'] ?? throwawayHome, '.cache'),
+			'bun',
+			'@t@',
+		),
+};
+
+const tests = Bun.spawn(
+	[
+		process.execPath,
+		'test',
+		'--parallel',
+		`--timeout=${TEST_TIMEOUT_MS}`,
+		...process.argv.slice(2),
+	],
+	{cwd: repoRoot, env, stdio: ['inherit', 'inherit', 'inherit']},
+);
+// The workers have to stop before the run's directories are swept and
+// removed under them.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+	process.on(signal, () => {
+		tests.kill(signal);
+	});
+}
+
+const testsExit = await tests.exited;
+// A core outlives whatever started it (launchd on macOS) and names nothing of
+// the run in its command line, so the process sweep would never find it.
+const strayCores = await stopCores(runRoot, hcGuard.realHc);
+// Stops the tmux servers left in the run's directories before the process
+// sweep, which would kill a server and leave its panes' children running.
+// Teardowns often discard tmux's exit status, so the guard logs each refusal,
+// and unlike leaks, a refusal fails even a run that already failed: the test
+// that made it would have killed the user's tmux sessions.
+const finish = guardRefusals
+	? Bun.spawnSync(
+			[
+				path.join(repoRoot, 'test/helpers/tmux-guard-env.sh'),
+				'--finish',
+				guardRefusals,
+				...(testsExit === 0 ? ['--fail-on-leaks'] : []),
+				runRoot,
+			],
+			{env, stdio: ['ignore', 2, 'inherit']},
+		)
+	: undefined;
+const leaks = [
+	...strayCores,
+	...sweepProcesses(runRoot),
+	...sweepProcesses(runTmuxTmpdir),
+];
+// A failed or interrupted run stops tests before their own cleanup runs, so
+// leftovers then say nothing about the tests.
+// Bun keeps the headers of its built-in C compiler here for every later
+// compile, as the graphics proxy's pty shim does in each companion pane.
+const BUN_COMPILER_CACHE = /^bun-cc-\d+$/;
+if (testsExit === 0) {
+	leaks.push(
+		...fs
+			.readdirSync(runTmpdir)
+			.filter(entry => !BUN_COMPILER_CACHE.test(entry))
+			.map(entry => `left ${entry}`),
+	);
+}
+
+if (testsExit === 0 && leaks.length > 0) {
+	console.error(
+		`Tests left ${leaks.length} things behind. Remove what a test creates or starts, e.g. with tempDir(prefix) from test/helpers/temp-dir.ts and teardown() from test/helpers/teardown.ts:`,
+	);
+	for (const leak of leaks) console.error(`  ${leak}`);
+}
+
+// Like the tmux guard's, a refusal fails even a run that already failed.
+const hcRefusals = fs.existsSync(hcGuard.refusals)
+	? fs.readFileSync(hcGuard.refusals, 'utf8').trim()
+	: '';
+if (hcRefusals) {
+	console.error(
+		`The test hc guard refused hc, herdr or herdr-app calls outside the run tmpdir. Give each test an isolated core with HC_SOCKET under its tempDir():\n${hcRefusals}`,
+	);
+}
+
+for (const dir of [runRoot, throwawayHome]) {
+	try {
+		fs.rmSync(dir, {
+			recursive: true,
+			force: true,
+			maxRetries: 10,
+			retryDelay: 50,
+		});
+	} catch (error) {
+		// A process the sweep could not stop can still be writing; what it
+		// leaves is under /tmp and says nothing about the tests.
+		console.warn(`Could not remove ${dir}: ${String(error)}`);
+	}
+}
+
+process.exitCode =
+	finish?.success === false ||
+	hcRefusals !== '' ||
+	(testsExit === 0 && leaks.length > 0)
+		? 1
+		: testsExit;
+
+/** Kills what is still running with `root` in its command line. */
+function sweepProcesses(root: string): string[] {
+	const killed: string[] = [];
+	for (const pid of processesNaming(root)) {
+		try {
+			process.kill(pid, 'SIGKILL');
+			killed.push(`process ${pid}`);
+		} catch {}
+	}
+
+	return killed;
+}
+
+/**
+ * The test hc guard: a wrapper for each of hc, herdr and herdr-app, first on
+ * PATH, that runs test/helpers/hc-guard.sh with the real binary found now, or
+ * none. Kept in the run root, outside the run tmpdir its leak check reads.
+ */
+function setUpHcGuard(): {dir: string; refusals: string; realHc: string} {
+	const dir = path.join(runRoot, 'hc-guard');
+	fs.mkdirSync(path.join(dir, 'bin'), {recursive: true});
+	const script = path.join(dir, 'hc-guard.sh');
+	fs.copyFileSync(path.join(repoRoot, 'test/helpers/hc-guard.sh'), script);
+	const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+	const real: Record<string, string> = {};
+	for (const name of HC_GUARDED_BINARIES) {
+		real[name] = Bun.which(name) ?? '';
+		fs.writeFileSync(
+			path.join(dir, 'bin', name),
+			`#!/bin/sh\nexec /bin/sh ${quote(script)} ${name} ${quote(real[name])} "$@"\n`,
+			{mode: 0o755},
+		);
+	}
+
+	return {dir, refusals: path.join(dir, 'refusals.log'), realHc: real['hc']!};
+}
+
+/**
+ * Stops every core still serving a socket under `root` and names each one. A
+ * test's tempDir() removes the socket file with the dir, but not the core, so
+ * cores are also found by the socket they hold open.
+ */
+async function stopCores(root: string, realHc: string): Promise<string[]> {
+	if (!realHc) return [];
+	const roots = [root, fs.realpathSync(root)].map(dir => `${dir}/`);
+	const socketFiles = (
+		fs.readdirSync(root, {recursive: true, encoding: 'utf8'}) as string[]
+	)
+		.map(entry => path.join(root, entry))
+		.filter(entry => entry.endsWith('.sock') && isSocket(entry));
+	const held = coreListeners().filter(({socket}) =>
+		roots.some(dir => socket.startsWith(dir)),
+	);
+	const sockets = new Set([
+		...socketFiles,
+		...held.map(({socket}) => socket).filter(socket => isSocket(socket)),
+	]);
+	const stopped = await Promise.all(
+		[...sockets].map(async socket => {
+			// A socket that isn't a core's never answers; `hc server stop` with
+			// no core behind the socket starts none.
+			const stop = Bun.spawn([realHc, 'server', 'stop', '--json'], {
+				env: {...env, HC_SOCKET: socket},
+				stdout: 'pipe',
+				stderr: 'ignore',
+				timeout: 5000,
+			});
+			const output = await new Response(stop.stdout).text();
+			await stop.exited;
+			return output.includes('"stopped":true') ? socket : null;
+		}),
+	);
+	const stoppedSockets = new Set(stopped.filter(socket => socket !== null));
+	const left = [...stoppedSockets].map(
+		socket => `herdr-core left running on ${socket}`,
+	);
+	for (const {pid, socket} of held) {
+		if (stoppedSockets.has(socket)) continue;
+		try {
+			process.kill(pid, 'SIGKILL');
+			left.push(`herdr-core ${pid} left running on ${socket}, removed`);
+		} catch {}
+	}
+
+	return left;
+}
+
+/** herdr-core processes and the unix sockets they listen on, from lsof. */
+function coreListeners(): Array<{pid: number; socket: string}> {
+	if (!Bun.which('lsof')) return [];
+	const listing = Bun.spawnSync(['lsof', '-U', '-F', 'pcn'], {
+		stdout: 'pipe',
+		stderr: 'ignore',
+	});
+	const found: Array<{pid: number; socket: string}> = [];
+	let pid = 0;
+	let command = '';
+	for (const line of listing.stdout.toString().split('\n')) {
+		const field = line.slice(1);
+		if (line.startsWith('p')) pid = Number(field);
+		else if (line.startsWith('c')) command = field;
+		else if (
+			line.startsWith('n') &&
+			command.startsWith('herdr-co') &&
+			field.startsWith('/')
+		) {
+			found.push({pid, socket: field});
+		}
+	}
+
+	return found;
+}
+
+function isSocket(file: string): boolean {
+	try {
+		return fs.statSync(file).isSocket();
+	} catch {
+		return false;
+	}
+}

@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {promisify} from 'node:util';
-import test from 'ava';
+import {test, expect} from 'bun:test';
+import {tmuxTest} from '../test/helpers/tmux-test.ts';
+import {teardown} from '../test/helpers/teardown.ts';
+import {rejectionOf} from '../test/helpers/thrown.ts';
 import {
 	ControlClientNeverStarted,
 	TmuxControlClient,
@@ -12,22 +15,22 @@ import {
 
 const exec = promisify(execFile);
 
-test('a command that would hold the queue, or span lines, is left to a process', t => {
-	t.is(controlCommandLine(['wait-for', 'channel']), undefined);
-	t.is(
+test('a command that would hold the queue, or span lines, is left to a process', () => {
+	expect(controlCommandLine(['wait-for', 'channel'])).toBe(undefined);
+	expect(
 		controlCommandLine(['set-option', '-g', '@a', 'b', ';', 'wait-for', 'c']),
+	).toBe(undefined);
+	expect(controlCommandLine(['kill-server'])).toBe(undefined);
+	expect(controlCommandLine(['set-option', '-g', '@a', 'two\nlines'])).toBe(
 		undefined,
 	);
-	t.is(controlCommandLine(['kill-server']), undefined);
-	t.is(controlCommandLine(['set-option', '-g', '@a', 'two\nlines']), undefined);
-	t.is(
-		controlCommandLine(['wait-for', '-S', 'channel']),
+	expect(controlCommandLine(['wait-for', '-S', 'channel'])).toBe(
 		"'wait-for' '-S' 'channel'",
 	);
 });
 
-test('separators stay separators and every other argument is quoted whole', t => {
-	t.is(
+test('separators stay separators and every other argument is quoted whole', () => {
+	expect(
 		controlCommandLine([
 			'set-option',
 			'-g',
@@ -36,20 +39,12 @@ test('separators stay separators and every other argument is quoted whole', t =>
 			';',
 			'kill-pane',
 		]),
-		String.raw`'set-option' '-g' '@a' 'it'\''s; here' ; 'kill-pane'`,
-	);
+	).toBe(String.raw`'set-option' '-g' '@a' 'it'\''s; here' ; 'kill-pane'`);
 });
 
-test.serial(
+tmuxTest(
 	'real tmux answers quoted commands, command lists and failures like a process would',
-	async t => {
-		try {
-			await exec('tmux', ['-V']);
-		} catch {
-			t.pass('tmux unavailable');
-			return;
-		}
-
+	async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'papp-control-'));
 		const socket = path.join(dir, 'server');
 		const env = {...process.env, TMUX: ''};
@@ -71,7 +66,7 @@ test.serial(
 			],
 			{cwd: dir},
 		);
-		t.teardown(async () => {
+		teardown(async () => {
 			client.stop();
 			try {
 				await exec('tmux', ['-S', socket, 'kill-server'], {env});
@@ -82,8 +77,8 @@ test.serial(
 		const run = async (args: string[]) => client.run(controlCommandLine(args)!);
 
 		const awkward = String.raw`it's "quoted" $HOME #{pane_id} ; 'x' \ end`;
-		t.is(await run(['set-option', '-g', '@probe', awkward]), '');
-		t.is(await run(['show-option', '-gqv', '@probe']), `${awkward}\n`);
+		expect(await run(['set-option', '-g', '@probe', awkward])).toBe('');
+		expect(await run(['show-option', '-gqv', '@probe'])).toBe(`${awkward}\n`);
 
 		// A pane id starts with the same character as a reply's guard lines.
 		const paneId = await run([
@@ -93,8 +88,8 @@ test.serial(
 			'fixture',
 			'#{pane_id}',
 		]);
-		t.regex(paneId, /^%\d+\n$/);
-		t.is(
+		expect(paneId).toMatch(/^%\d+\n$/);
+		expect(
 			await run([
 				'display-message',
 				'-p',
@@ -106,19 +101,17 @@ test.serial(
 				'-gqv',
 				'@probe',
 			]),
-			`${paneId}${awkward}\n`,
-		);
+		).toBe(`${paneId}${awkward}\n`);
 
-		const failure = await t.throwsAsync(
+		const failure = await rejectionOf(
 			run(['has-session', '-t', '=no-such-session:']),
 		);
-		t.like(failure, {code: 1, killed: false, signal: null});
-		t.regex(
-			(failure as unknown as {stderr: string}).stderr,
+		expect(failure).toMatchObject({code: 1, killed: false, signal: null});
+		expect((failure as unknown as {stderr: string}).stderr).toMatch(
 			/^can't find session:/m,
 		);
 		// A conditional's own commands answer as part of the list that ran it.
-		t.is(
+		expect(
 			await run([
 				'if-shell',
 				'-F',
@@ -130,23 +123,28 @@ test.serial(
 				'-gqv',
 				'@branch',
 			]),
-			'from the branch\ntaken\n',
+		).toBe('from the branch\ntaken\n');
+		// A list that stops part-way has still printed what came before.
+		const partial = await rejectionOf(
+			run([
+				'display-message',
+				'-p',
+				'before',
+				';',
+				'has-session',
+				'-t',
+				'=no-such-session:',
+			]),
 		);
+		expect((partial as unknown as {stdout: string}).stdout).toBe('before\n');
 		// The queue keeps answering after a failure.
-		t.is(await run(['show-option', '-gqv', '@probe']), `${awkward}\n`);
+		expect(await run(['show-option', '-gqv', '@probe'])).toBe(`${awkward}\n`);
 	},
 );
 
-test.serial(
+tmuxTest(
 	'a client that starts a session with two commands answers the first command sent',
-	async t => {
-		try {
-			await exec('tmux', ['-V']);
-		} catch {
-			t.pass('tmux unavailable');
-			return;
-		}
-
+	async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'papp-control-'));
 		const socket = path.join(dir, 'server');
 		const client = new TmuxControlClient(
@@ -169,7 +167,7 @@ test.serial(
 			],
 			{cwd: dir},
 		);
-		t.teardown(async () => {
+		teardown(async () => {
 			client.stop();
 			try {
 				await exec('tmux', ['-S', socket, 'kill-server'], {
@@ -179,31 +177,22 @@ test.serial(
 
 			fs.rmSync(dir, {recursive: true, force: true});
 		});
-		t.is(
+		expect(
 			await client.run(controlCommandLine(['display-message', '-p', 'first'])!),
-			'first\n',
-		);
-		t.is(
+		).toBe('first\n');
+		expect(
 			await client.run(
 				controlCommandLine(['display-message', '-p', 'second'])!,
 			),
-			'second\n',
-		);
+		).toBe('second\n');
 	},
 );
 
-test.serial(
+tmuxTest(
 	'commands queued on a client that never starts say tmux has not run them',
-	async t => {
-		try {
-			await exec('tmux', ['-V']);
-		} catch {
-			t.pass('tmux unavailable');
-			return;
-		}
-
+	async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'papp-control-'));
-		t.teardown(() => {
+		teardown(() => {
 			fs.rmSync(dir, {recursive: true, force: true});
 		});
 		const client = new TmuxControlClient(
@@ -217,10 +206,10 @@ test.serial(
 			],
 			{cwd: dir},
 		);
-		await t.throwsAsync(
+		await rejectionOf(
 			client.run(controlCommandLine(['display-message', '-p', 'x'])!),
-			{instanceOf: ControlClientNeverStarted},
+			ControlClientNeverStarted,
 		);
-		t.false(client.usable);
+		expect(client.usable).toBe(false);
 	},
 );

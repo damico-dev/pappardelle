@@ -1,16 +1,14 @@
 // Tmux session attachment for pappardelle
 // Attaches to existing agent-STA-XXX and companion-STA-XXX sessions created by idow
-import {exec, execFile, spawn, spawnSync} from 'node:child_process';
+import {execFile, spawn, spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {readFileSync, statSync, writeFileSync} from 'node:fs';
+import {statSync} from 'node:fs';
 import {stat} from 'node:fs/promises';
 import {setTimeout as delay} from 'node:timers/promises';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
-import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
 
-const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 
 export type AsyncTmuxRunner = (args: string[]) => Promise<string>;
@@ -18,7 +16,7 @@ export type AsyncTmuxRunner = (args: string[]) => Promise<string>;
 // The command that starts a tmux server sets the server's working directory.
 // Started from a worktree that is later removed, tmux next-3.9 starts every
 // later session in that deleted directory, even with -c.
-const TMUX_SERVER_CWD = homedir();
+export const TMUX_SERVER_CWD = homedir();
 
 const tmuxTimeoutMs = (args: string[]) =>
 	args.includes('new-session') ? 10_000 : 5000;
@@ -123,46 +121,68 @@ const runTmux: AsyncTmuxRunner = async args => {
 		clearTimeout(timer);
 	}
 };
+import {isPidAlive} from './file-lock.ts';
 import {
-	DEFAULT_COMPANION_COMMAND,
-	bindResumeArgs,
 	DEFAULT_RESOLVED_AGENT_PROFILE,
-	getAgentProfile,
+	checkAgentProfile,
+	type ConfigLoad,
 	getNamedAgentProfile,
-	resolveAgentProfileName,
-	renderAgentLaunchFlags,
-	getCompanionCommand,
-	getCompanionSplits,
-	quoteLaunchValue,
-	getDangerouslySkipPermissions,
-	getMainRepoRoot,
+	getSpaceAgentProfile,
 	getListLayout,
 	getPaneWidths,
 	getRepoName,
-	readConfig,
-	type ResolvedCompanionSplit,
 	type PappardelleConfig,
 	type ResolvedAgentProfile,
-	sousChefLaunch,
-	type AgentLaunch,
-	workspaceAwareAgents,
 } from './config.ts';
-import {agentRulesFlags, installAgentRules} from './companion-rules.ts';
+import {AGENT_NAME_FALLBACK, agentDisplayName} from './config-launch-flags.ts';
+import {
+	buildShellLaunchArgs,
+	companionLaunch,
+	ensuredRunning,
+	launchArgv,
+	mainRepoRootIfKnown,
+	prepareAgentLaunch,
+	prepareCompanionLaunch,
+	reportHeldBack,
+	storedLaunchOf,
+	type AgentLaunchInputs,
+	type CompanionLaunchInputs,
+	type LaunchContext,
+	type StoredLaunch,
+} from './agent-launch.ts';
+import type {
+	EnsureOutcome,
+	KillOutcome,
+	PreparedLaunch,
+	ShowOutcome,
+	SpaceRef,
+	SpaceStart,
+	StartPolicy,
+} from './backend-port.ts';
+import {
+	FRAME_GRAPHICS_FILES_FLAG,
+	drawsKittyGraphics,
+	graphicsEnvironmentArgs,
+	isRemoteTerminal,
+	type OuterTerminal,
+} from './companion-graphics-env.ts';
 import {
 	MAIN_PANE,
 	SPLIT_LIST_FORMAT,
 	owningCompanionSession,
 	parseCompanionListing,
 	splitOptionArgs,
-	splitTargets,
+	companionLayout,
+	type CompanionLayout,
+	type SplitPlacement,
 	splitSessionName,
 	splitSignature,
-	type CompanionListing,
+	type SplitSessionListing,
 	type CompanionSplit,
 	type SplitDirection,
 } from './companion-splits.ts';
 import {createLogger} from './logger.ts';
-import {readReportedConfig, reportWhileInvalid} from './config-report.ts';
+import {readReportedConfig} from './config-report.ts';
 import {
 	ControlClientNeverStarted,
 	TmuxControlClient,
@@ -172,14 +192,13 @@ import {
 import {
 	CLIENT_TTY_OPTION,
 	FRAME_COMMAND_OPTION,
+	PANE_FRAME_SIZE,
 	PANE_TITLE_OPTION,
 	frameReadyChannel,
 	frameStartedChannel,
 } from './pane-frame-options.ts';
-import {type AgentScreen, parseAgentScreen} from './agent-screen.ts';
-import {bunIsolationArgs, isStandalone} from './runtime.ts';
+import {internalEntryCommand} from './runtime.ts';
 import {startupTrace} from './startup-trace.ts';
-import type {PaneLayout} from './types.ts';
 import {
 	paneGeometryArgs,
 	parseWindowGeometry,
@@ -188,18 +207,14 @@ import {
 	type WindowGeometry,
 } from './tmux-geometry.ts';
 import {sameFile} from './same-file.ts';
-import {SendLockTimeout, withSendLock} from './send-lock.ts';
 import {tmuxFormatLiteral} from './tmux-format.ts';
 import {shellQuote} from './shell-quote.ts';
-import {buildAgentSessionEnvArgs, buildSessionEnvArgs} from './spawn-env.ts';
-import {
-	listKnownRepos,
-	listOpenSpaces,
-	type SpaceRegistryDao,
-} from './space-registry.ts';
+import {listOpenSpaces, type SpaceRegistryDao} from './space-registry.ts';
+import {listKnownRepos} from './state-db.ts';
 import type {StateDaos} from './state-daos.ts';
 import {QaSimulatorCleanup} from './qa-simulator.ts';
-import type {AgentSessionsDao, SpaceStateDao} from './space-state.ts';
+import type {AgentSessionsDao} from './agent-sessions.ts';
+import type {SpaceStateDao} from './space-state.ts';
 import {
 	legacyAgentSession,
 	sessionPrefix,
@@ -211,39 +226,40 @@ import {
 	type SpaceSessionNames,
 } from './space-identity.ts';
 import {MAIN_WORKTREE_KEY} from './space-utils.ts';
+import type {PaneWidth, PaneWidths} from './layout-sizing.ts';
 import {
-	calculateIdealListHeightForCount,
-	calculateLayoutForSize,
-	MIN_COMPANION_WIDTH,
-	NARROW_SCREEN_THRESHOLD,
-	type LayoutConfig,
-	type PaneWidth,
-	type PaneWidths,
-} from './layout-sizing.ts';
+	DEFAULT_GEOMETRY,
+	planLayout,
+	type LayoutInputs,
+	type PlannedLayout,
+} from './layout-plan.ts';
 import {nextSizeOverride, type WindowSize} from './pane-drag.ts';
 import {
 	statusSocket,
 	statusTmuxArgs,
 	type ProgramStatusDao,
 } from './program-status-monitor.ts';
-
-// Re-export sizing constants and functions for external use
-export {
-	calculateIdealListHeightForCount,
-	calculateLayoutForSize,
-	NARROW_SCREEN_THRESHOLD,
-	MIN_LIST_WIDTH,
-	MIN_CLAUDE_WIDTH,
-	MIN_COMPANION_WIDTH,
-	MIN_RAIL_OVERRIDE_WIDTH,
-	MAX_LIST_HEIGHT,
-	DEFAULT_MIN_LIST_HEIGHT,
-	type LayoutConfig,
-} from './layout-sizing.ts';
+import type {ResumePane} from './program-resume.ts';
+import {
+	expiredFrames,
+	nextExpiry,
+	shareFrames,
+	type ParkedFrame,
+	type SplitFrame,
+} from './split-frame-pool.ts';
+import {
+	launchFiles,
+	type PaneLaunch,
+	type PaneLaunchFiles,
+} from './resume-launch.ts';
+import type {SplitArrangement} from './resume-records-sqlite.ts';
+import {ResumePanes} from './resume-panes.ts';
+import {forgetClosedSpace} from './space-cleanup.ts';
 
 const log = createLogger('tmux');
 
 let stateDaos: StateDaos | undefined;
+let resumePanesState: ResumePanes | undefined;
 
 /**
  * Give this module the stores its functions read. They are free functions
@@ -252,6 +268,17 @@ let stateDaos: StateDaos | undefined;
  */
 export function initTmuxState(daos: StateDaos): void {
 	stateDaos = daos;
+	resumePanesState = new ResumePanes(daos);
+}
+
+/** Undefined until initTmuxState, which a caller that only tidies up may skip. */
+export function resumePanes(): ResumePanes | undefined {
+	return resumePanesState;
+}
+
+function requireResumePanes(): ResumePanes {
+	if (!resumePanesState) throw new Error('initTmuxState() was not called');
+	return resumePanesState;
 }
 
 function registry(): SpaceRegistryDao {
@@ -279,6 +306,64 @@ function programStatus(): ProgramStatusDao {
 	return stateDaos.programStatus;
 }
 
+/**
+ * Replace the program of a running companion pane. respawn-pane keeps the
+ * pane's pipe open, so the old monitor's pipe is closed first and a new one
+ * started with the new program's token. A replaced pane restores nothing,
+ * and its records go once it runs the new program.
+ */
+export function respawnCompanionPane(
+	identity: SpaceIdentity,
+	pane: ResumePane,
+	paneId: string,
+	command: string,
+	runner: OuterTmuxRunner,
+	arrangement?: SplitArrangement,
+): ReturnType<OuterTmuxRunner> {
+	const launch = requireResumePanes().prepare(
+		identity,
+		pane,
+		identity.worktreePath,
+		false,
+	);
+	const respawn = [
+		'respawn-pane',
+		'-k',
+		'-t',
+		paneId,
+		// #{session_path} keeps the command in the worktree even after the user
+		// has cd'd elsewhere in the pane.
+		'-c',
+		'#{session_path}',
+		...companionLaunchArgs(command, launchFiles(launch)),
+	];
+	const result = runner(
+		launch
+			? [
+					'pipe-pane',
+					'-t',
+					paneId,
+					';',
+					...respawn,
+					';',
+					...requireResumePanes().monitorPipeArgs(
+						identity.key,
+						identity.repo,
+						paneId,
+						launch,
+					),
+				]
+			: respawn,
+	);
+	void requireResumePanes().finish(
+		identity,
+		launch,
+		!result.error && result.status === 0,
+		arrangement && {...arrangement, command},
+	);
+	return result;
+}
+
 const reportedUnknown = new Set<string>();
 
 /**
@@ -299,12 +384,6 @@ export function storedIdentity(issueKey: string): SpaceIdentity | null {
 			lookup.error instanceof Error ? lookup.error : undefined,
 		);
 	return null;
-}
-
-function reportHeldBack(issueKey: string): void {
-	reportWhileInvalid(
-		`Sessions of ${issueKey} not started: the config is invalid`,
-	);
 }
 
 function sessionNamesOf(identity: SpaceIdentity): SpaceSessionNames {
@@ -336,6 +415,14 @@ export const INNER_SOCKET = 'pappardelle_inner';
 export function innerTmuxArgs(args: readonly string[]): string[] {
 	return statusTmuxArgs([...args]);
 }
+
+/** The rail's tmux window: its own pane and the two viewer panes split off it. */
+export type PaneLayout = {
+	listPaneId: string;
+	agentViewerPaneId: string;
+	/** Empty in the stacked layout, which has no companion viewer. */
+	companionViewerPaneId: string;
+};
 
 // Track which space is currently being viewed
 let currentlyViewingSpace: string | null = null;
@@ -489,41 +576,6 @@ export function innerSessionExists(sessionName: string): boolean {
 }
 
 /**
- * Argv that runs `command` as a tmux pane's process instead of typing it at a
- * prompt, so it never lands in the user's shell history (pappardelle-2i0).
- *
- * The trailing `:` stops the interactive shell from exec'ing its last command
- * in place, so it hands the terminal back when it exits. Without it, bash 3.2
- * (macOS /bin/sh and /bin/bash) starts the login shell outside the terminal's
- * foreground process group, where it spins at 100% CPU and never reads input.
- */
-export function buildShellLaunchArgs(
-	command: string,
-	reportExit = false,
-): string[] {
-	const shell = process.env['SHELL'] || '/bin/sh';
-	return [
-		'/bin/sh',
-		'-c',
-		reportExit
-			? '"$1" -ic "$2$(printf "\\n:")"; printf "\\033]133;A\\007"; exec "$1" -l'
-			: '"$1" -ic "$2$(printf "\\n:")"; exec "$1" -l',
-		'sh',
-		shell,
-		command,
-	];
-}
-
-function paneFrameEntry(): string[] {
-	if (isStandalone) return [process.execPath, '--internal-pane-frame'];
-	const extension = import.meta.url.endsWith('.ts') ? '.ts' : '.js';
-	const entry = fileURLToPath(
-		new URL(`pane-frame-cli${extension}`, import.meta.url),
-	);
-	return [process.execPath, ...bunIsolationArgs, entry];
-}
-
-/**
  * The `respawn-pane` command for a viewer pane: the frame host running
  * `command`, then a login shell, inside the pane's frame. Starting it as the
  * pane's process rather than typing it keeps it out of the user's shell
@@ -561,7 +613,13 @@ const awaitingFrames = new Set<string>();
  * up, then overlaps everything between pane setup and the first attachment.
  */
 function awaitingFrameCommand(title: string): string {
-	return [...paneFrameEntry(), '--title', title, '--await']
+	return [
+		...internalEntryCommand('--internal-pane-frame', 'pane-frame-cli'),
+		...frameGraphicsFlags(),
+		'--title',
+		title,
+		'--await',
+	]
 		.map(value => shellQuote(value))
 		.join(' ');
 }
@@ -612,7 +670,8 @@ function frameHostCommand(
 	then: 'shell' | 'close' = 'shell',
 ): string {
 	return [
-		...paneFrameEntry(),
+		...internalEntryCommand('--internal-pane-frame', 'pane-frame-cli'),
+		...frameGraphicsFlags(),
 		...(title === undefined ? [] : ['--title', title]),
 		'--',
 		'/bin/sh',
@@ -649,7 +708,7 @@ function viewerNoSessionCommand(
 	return `clear; printf ${shellQuote(format)} ${shellQuote(issueKey)}`;
 }
 
-const AGENT_PANE_TITLE = 'agent';
+const AGENT_PANE_TITLE = AGENT_NAME_FALLBACK;
 const COMPANION_FRAME_TITLE = 'companion';
 
 function paneTitleArgs(paneId: string, title: string): string[] {
@@ -669,16 +728,12 @@ function viewerTitleArgs(
 	return args;
 }
 
-function agentFrameTitle(title: string): string {
-	return `agent · ${title}`;
-}
-
 function agentTitleAndFocusArgs(
 	agentViewerPaneId: string,
-	title: string,
+	frameTitle: string,
 	listPaneId?: string,
 ): string[] {
-	const args = paneTitleArgs(agentViewerPaneId, agentFrameTitle(title));
+	const args = paneTitleArgs(agentViewerPaneId, frameTitle);
 	if (listPaneId) args.push(';', 'select-pane', '-t', listPaneId);
 	return args;
 }
@@ -744,6 +799,170 @@ function windowChromeArgs(listPaneId: string): string[] {
 		// Left behind by builds that drew the titles in the border.
 		...windowOptionArgs(listPaneId, 'pane-border-format', undefined),
 	];
+}
+
+// The rail's status reports reach the terminal through tmux's passthrough.
+// `all` passes them on while another window of the rail's session or a zoomed
+// pane hides the rail. A client switched to another session gets none; the
+// rail hooks resync it when it comes back. Set on the rail pane only, which
+// Pappardelle draws itself.
+export function railPassthroughArgs(listPaneId: string): string[] {
+	return ['set-option', '-p', '-t', listPaneId, 'allow-passthrough', 'all'];
+}
+
+export function clearRailPassthroughArgs(listPaneId: string): string[] {
+	return ['set-option', '-p', '-u', '-t', listPaneId, 'allow-passthrough'];
+}
+
+/** The wait-for channel the rail hooks signal when terminal focus may have changed. */
+export function terminalFocusChannel(listPaneId: string): string {
+	return `pappardelle-focus-${listPaneId}`;
+}
+
+/**
+ * The wait-for channel the rail hooks signal when a client arrives on the
+ * rail's session, attaching or switching back, having missed reports.
+ */
+export function statusResyncChannel(listPaneId: string): string {
+	return `pappardelle-resync-${listPaneId}`;
+}
+
+// An index of its own in the hook arrays for each rail pane, so a hook the user
+// set on the same session, or another TUI's in another pane, is left alone.
+export function focusHookIndex(listPaneId: string): number {
+	return 7_501_000 + Number(listPaneId.slice(1));
+}
+
+function railHooks(listPaneId: string): Array<[hook: string, command: string]> {
+	const focus = `wait-for -S ${terminalFocusChannel(listPaneId)}`;
+	const arrived = `${focus} ; wait-for -S ${statusResyncChannel(listPaneId)}`;
+	// An attach fires client-session-changed as well as client-attached, so only
+	// the first signals an arrival. tmux keeps one signal for a watcher that
+	// isn't waiting yet, and a second signal clears it.
+	return [
+		['client-focus-in', focus],
+		['client-focus-out', focus],
+		['client-session-changed', arrived],
+	];
+}
+
+export function railHookArgs(listPaneId: string): string[] {
+	return railHooks(listPaneId).flatMap(([hook, command], index) => [
+		...(index > 0 ? [';'] : []),
+		'set-hook',
+		'-t',
+		listPaneId,
+		`${hook}[${focusHookIndex(listPaneId)}]`,
+		command,
+	]);
+}
+
+export function clearRailHookArgs(listPaneId: string): string[] {
+	return railHooks(listPaneId).flatMap(([hook], index) => [
+		...(index > 0 ? [';'] : []),
+		'set-hook',
+		'-u',
+		'-t',
+		listPaneId,
+		`${hook}[${focusHookIndex(listPaneId)}]`,
+	]);
+}
+
+/**
+ * Whether some terminal showing the rail's session has focus. Control-mode
+ * clients, such as the one the TUI sends its own commands over, have no
+ * terminal and always carry the focused flag.
+ */
+export async function readTerminalFocus(
+	listPaneId: string,
+	run: AsyncTmuxRunner = runTmux,
+): Promise<boolean> {
+	const flags = await run([
+		'list-clients',
+		'-t',
+		listPaneId,
+		'-F',
+		'#{client_flags}',
+	]);
+	return flags.split('\n').some(line => {
+		const flag = line.split(',');
+		return flag.includes('focused') && !flag.includes('control-mode');
+	});
+}
+
+/**
+ * Calls `onSignal` each time a rail hook signals `channel`. `wait-for`
+ * blocks, so it runs in a process of its own rather than on the control
+ * client every other command shares.
+ */
+function watchChannel(
+	channel: string,
+	onSignal: () => Promise<void> | void,
+): () => void {
+	let stopped = false;
+	let waiter: ReturnType<typeof spawn> | undefined;
+	const waitForSignal = async () =>
+		new Promise<boolean>(resolve => {
+			waiter = spawn('tmux', ['wait-for', channel], {
+				cwd: TMUX_SERVER_CWD,
+				stdio: 'ignore',
+			});
+			waiter.once('error', () => {
+				resolve(false);
+			});
+			waiter.once('exit', code => {
+				resolve(code === 0);
+			});
+		});
+
+	const follow = async (): Promise<void> => {
+		if (stopped) return;
+		if (!(await waitForSignal())) {
+			if (!stopped)
+				log.warn(`Stopped following ${channel}: tmux wait-for failed`);
+			return;
+		}
+
+		if (!stopped) await onSignal();
+		return follow();
+	};
+
+	void follow();
+	return () => {
+		stopped = true;
+		waiter?.kill();
+	};
+}
+
+/** Calls `onChange` with the terminal focus now and whenever it may have changed. */
+export function watchTerminalFocus(
+	listPaneId: string,
+	onChange: (focused: boolean) => void,
+): () => void {
+	let stopped = false;
+	const read = async () => {
+		try {
+			const focused = await readTerminalFocus(listPaneId);
+			if (!stopped) onChange(focused);
+		} catch (error) {
+			log.warn('Could not read terminal focus', error as Error);
+		}
+	};
+
+	void read();
+	const stop = watchChannel(terminalFocusChannel(listPaneId), read);
+	return () => {
+		stopped = true;
+		stop();
+	};
+}
+
+/** Calls `onArrival` when a client attaches or switches back to the rail's session. */
+export function watchStatusResync(
+	listPaneId: string,
+	onArrival: () => void,
+): () => void {
+	return watchChannel(statusResyncChannel(listPaneId), onArrival);
 }
 
 // tmux's dividers become a blank gap between frames. A command of its own,
@@ -842,61 +1061,6 @@ export async function installSousChefKey(
 			error instanceof Error ? error : undefined,
 		);
 	}
-}
-
-/**
- * Build the shell command for starting the agent pane's agent with a
- * resume-then-launch fallback. Tries to resume the space's own conversation
- * (see bindResumeArgs), falling back to a fresh launch if that fails.
- * The ANSI escape clears the "No conversation found" error line on failure.
- *
- * Claude agent profiles (the default when `agentProfile` is omitted) get the
- * claude-specific injections: `--name <issueKey>` on both branches so the
- * session shows up under the issue key in `/resume` and the terminal title,
- * plus the skip-permissions flag. Model/effort flags come from the agent
- * profile's templates, for any CLI that has them. Without `resumeArgs` there
- * is no resume attempt at all (a made-up resume flag would error confusingly
- * on unknown CLIs).
- *
- * The model/effort flags sit before `--name` and the resume args, so a
- * subcommand like codex's `resume` still comes after every flag. Flag order
- * (`--dangerously-skip-permissions`, args, model, effort, `--name`) and the
- * agent composition rule are mirrored by start-agent-session.sh and the
- * open-*-agent.sh launchers; keep them in sync so a session created by the TUI
- * and one created by idow are indistinguishable.
- */
-export function buildAgentResumeCommand(
-	issueKey: string,
-	skipPermissions = false,
-	agentProfile: ResolvedAgentProfile = DEFAULT_RESOLVED_AGENT_PROFILE,
-	sessionId?: string,
-	launch?: AgentLaunch,
-): string {
-	let base: string;
-	let prompt = '';
-	const launchFlags = `${renderAgentLaunchFlags(agentProfile)}${launch?.rules ? agentRulesFlags(agentProfile.rulesArgs) : ''}`;
-	if (agentProfile.isClaude) {
-		const safeKey = quoteLaunchValue(launch?.name ?? issueKey);
-		if (launch?.prompt) prompt = ` ${quoteLaunchValue(launch.prompt)}`;
-		const withDsp = skipPermissions
-			? `${agentProfile.command} --dangerously-skip-permissions`
-			: agentProfile.command;
-		const withArgs = agentProfile.args
-			? `${withDsp} ${agentProfile.args}`
-			: withDsp;
-		base = `${withArgs}${launchFlags} --name ${safeKey}`;
-	} else {
-		const withArgs = agentProfile.args
-			? `${agentProfile.command} ${agentProfile.args}`
-			: agentProfile.command;
-		base = `${withArgs}${launchFlags}`;
-	}
-
-	const resumeArgs = bindResumeArgs(agentProfile, sessionId);
-	if (!resumeArgs) {
-		return `${base}${prompt}`;
-	}
-	return `${base} ${resumeArgs}${prompt} || { printf '\\033[A\\033[2K'; false; } || ${base}${prompt}`;
 }
 
 const CLIENT_TTY_WAIT_MS = 3000;
@@ -1050,7 +1214,7 @@ export function killSession(sessionName: string): boolean {
 	]);
 	if (result.error || result.status !== 0) {
 		log.error(
-			`Failed to kill session ${sessionName}: ${result.stderr?.trim() ?? ''}`,
+			`Failed to kill session ${sessionName}: ${tmuxFailure(result)}`,
 			result.error,
 		);
 		return false;
@@ -1062,38 +1226,40 @@ export function killSession(sessionName: string): boolean {
 
 /**
  * Kill a tmux session by name on the inner socket. Used for per-issue
- * claude/companion sessions.
+ * claude/companion sessions. A session that is already gone counts as killed.
  */
 export async function innerKillSession(
 	sessionName: string,
 	run: AsyncTmuxRunner = runTmux,
-): Promise<boolean> {
+): Promise<KillOutcome> {
 	try {
 		await run(
 			innerTmuxArgs(['kill-session', '-t', exactSessionTarget(sessionName)]),
 		);
 		log.info(`Killed inner session: ${sessionName}`);
-		return true;
+		return {kind: 'killed'};
 	} catch (err) {
 		const error = err as NodeJS.ErrnoException & {
 			stderr?: string;
 			signal?: string;
 			killed?: boolean;
 		};
+		const answered =
+			typeof error.code === 'number' && !error.signal && !error.killed;
 		// Only tmux's explicit missing-target/server errors mean the session is gone.
 		if (
-			typeof error.code === 'number' &&
-			!error.signal &&
-			!error.killed &&
+			answered &&
 			(SERVER_GONE.test(error.stderr ?? '') ||
 				/^(?:can't find session:|no current target)/m.test(error.stderr ?? ''))
 		)
-			return true;
+			return {kind: 'killed'};
 		log.error(
 			`Failed to kill inner session ${sessionName}`,
 			err instanceof Error ? err : undefined,
 		);
-		return false;
+		const reason = `tmux kill-session ${sessionName}: ${error.stderr?.trim() || error.message}`;
+		// tmux that never ran or never answered could not be asked.
+		return answered ? {kind: 'failed', reason} : {kind: 'unavailable', reason};
 	}
 }
 
@@ -1111,6 +1277,14 @@ export type OuterTmuxRunner = (
 	stdout: string;
 	stderr?: string;
 };
+
+export function tmuxFailure(result: ReturnType<OuterTmuxRunner>): string {
+	return (
+		result.stderr?.trim() ||
+		result.error?.message ||
+		`tmux exited ${result.status ?? 'without a status'}`
+	);
+}
 
 function spawnTmuxRunner(
 	toArgv: (args: readonly string[]) => string[],
@@ -1161,6 +1335,8 @@ export function newOuterSessionArgs(
 		...sessionEnvArgs,
 		command,
 		';',
+		...outerDetachOnDestroyArgs(sessionName),
+		';',
 		'set-option',
 		'-t',
 		target,
@@ -1179,6 +1355,26 @@ export function newOuterSessionArgs(
 		'set-titles-string',
 		tmuxFormatLiteral(`🍝 ${repoName}`),
 	];
+}
+
+// With the user's `detach-on-destroy off`, quitting one repo's TUI would move
+// the terminal into another repo's outer session instead of back to the shell.
+export function outerDetachOnDestroyArgs(sessionName: string): string[] {
+	return [
+		'set-option',
+		'-t',
+		exactSessionTarget(sessionName),
+		'detach-on-destroy',
+		'on',
+	];
+}
+
+export function attachOuterSession(sessionName: string) {
+	return spawnSync(
+		'tmux',
+		['attach-session', '-t', exactSessionTarget(sessionName)],
+		{stdio: 'inherit'},
+	);
 }
 
 // Bare tmux talks to whichever server $TMUX names. From a claude pane that is
@@ -1212,6 +1408,11 @@ export function isOnInnerServer(env: NodeJS.ProcessEnv): boolean {
 	return envSocketIs(env, statusSocket(env));
 }
 
+// True inside a pane of the user's default tmux server.
+export function isOnDefaultServer(env: NodeJS.ProcessEnv): boolean {
+	return envSocketIs(env, 'default');
+}
+
 // The default-server session this process runs in, or null when it runs
 // outside tmux or on another server (an inner claude pane, where killing an
 // outer session only detaches the client and leaves this process alive).
@@ -1238,7 +1439,14 @@ function currentSession(
 ): string | null {
 	const pane = env['TMUX_PANE'];
 	if (!pane || !envSocketIs(env, socketName)) return null;
+	return paneSession(pane, runner);
+}
 
+/** The session `pane` is in, on the server `runner` reaches. */
+export function paneSession(
+	pane: string,
+	runner: OuterTmuxRunner,
+): string | null {
 	const result = runner([
 		'display-message',
 		'-p',
@@ -1317,6 +1525,13 @@ export function cleanupOrphanedOuterSessions(
  */
 export const defaultInnerTmuxRunner = spawnTmuxRunner(innerTmuxArgs);
 
+export function socketTmuxRunner(socket: string): OuterTmuxRunner {
+	return spawnTmuxRunner(
+		args => statusTmuxArgs([...args], socket),
+		() => defaultServerTmuxEnv(process.env),
+	);
+}
+
 const ENDING_VERBS = new Set(['kill-server', 'kill-session', 'kill-pane']);
 
 /**
@@ -1392,6 +1607,33 @@ export async function enableInnerSynchronizedOutput(
 	} catch {
 		// Purely a rendering nicety — never let it break layout setup.
 		log.debug('Could not enable synchronized output on inner socket');
+	}
+}
+
+// A session created while nobody views it, by the TUI or by idow, starts at
+// the inner server's default-size, tmux's 80x24 unless set, and Claude Code
+// hard-wraps its output to the width it started at. Setting it never resizes
+// windows that already exist.
+async function setInnerDefaultSize(
+	geometry: WindowGeometry,
+	agentViewerPaneId: string,
+	run: AsyncTmuxRunner,
+): Promise<void> {
+	try {
+		const {cols, rows} = paneGeometry(geometry, agentViewerPaneId);
+		await run(
+			innerTmuxArgs([
+				'set-option',
+				'-g',
+				'default-size',
+				`${cols - PANE_FRAME_SIZE}x${rows - PANE_FRAME_SIZE}`,
+			]),
+		);
+	} catch (error) {
+		log.warn(
+			'Could not set the default size on the inner socket',
+			error instanceof Error ? error : undefined,
+		);
 	}
 }
 
@@ -1506,7 +1748,14 @@ export function cleanupOrphanedInnerSessions(
 		// status it reports is the space's own.
 		for (const key of reapedKeys)
 			if (!failedKeys.has(key) && !owned.keys.has(key))
-				void programStatus().remove(key);
+				forgetClosedSpace(stateDaos!, repoName ?? getRepoName(), key).catch(
+					(error: unknown) => {
+						log.warn(
+							`Could not forget the state of closed space ${key}`,
+							error instanceof Error ? error : undefined,
+						);
+					},
+				);
 		return killed;
 	} catch {
 		return 0;
@@ -1545,21 +1794,24 @@ export async function killSpaceSessions(
 	options?: {
 		run?: AsyncTmuxRunner;
 	},
-): Promise<boolean> {
+): Promise<KillOutcome> {
 	const lookup = spaceIdentities().get(issueKey);
 	if (lookup.kind === 'unreadable') {
 		log.warn(
 			`Could not read the stored identity of ${issueKey}`,
 			lookup.error instanceof Error ? lookup.error : undefined,
 		);
-		return false;
+		return {
+			kind: 'failed',
+			reason: `could not read the stored identity of ${issueKey}`,
+		};
 	}
 
 	if (lookup.kind === 'unknown') {
 		// Any sessions it has are owned by no stored space, so the reaper
 		// removes them at the next start.
 		log.warn(`${issueKey} has no stored session names; no sessions to end`);
-		return true;
+		return {kind: 'killed'};
 	}
 
 	const sessions = sessionNamesOf(lookup.identity);
@@ -1567,23 +1819,24 @@ export async function killSpaceSessions(
 	// after a companion failure must not recreate Claude with --continue.
 	const run = options?.run ?? runTmux;
 	const {splits} = await listCompanion(sessions.companion, run);
-	for (const split of splits)
-		if (!(await innerKillSession(split.session, run))) return false;
-	if (!(await innerKillSession(sessions.companion, options?.run))) return false;
+	for (const session of [
+		...splits.map(split => split.session),
+		sessions.companion,
+	]) {
+		const killed = await innerKillSession(session, run);
+		if (killed.kind !== 'killed') return killed;
+	}
+
 	const killed = await innerKillSession(sessions.agent, options?.run);
 	// Also address the legacy name: a space whose session hasn't been
 	// migrated yet would otherwise survive its own teardown (innerKillSession
-	// returns true for missing sessions, so the agent-name kill "succeeds").
+	// finds nothing to kill for a missing session, so the agent-name kill
+	// "succeeds").
 	const legacyKilled = await innerKillSession(
 		legacyAgentSession(sessions.agent),
 		options?.run,
 	);
-	if (currentlyViewingSpace === issueKey) {
-		currentlyViewingSpace = null;
-		agentViewerHasClient = false;
-		companionViewerHasClient = false;
-	}
-	return killed && legacyKilled;
+	return killed.kind === 'killed' ? legacyKilled : killed;
 }
 
 /**
@@ -1653,10 +1906,10 @@ export function sharedSessionListingRunner(
 
 /**
  * Rename live legacy `claude-{repo}-{key}` sessions on the inner socket to
- * their `agent-{repo}-{key}` names. cli.tsx runs it when the TUI starts,
- * before the orphan reap, and before `pappardelle send`, which can run before
- * the TUI restarts. start-agent-session.sh does the same for the one space
- * idow opens.
+ * their `agent-{repo}-{key}` names. The tmux runtime runs it when the TUI
+ * starts, before the orphan reap, and before it first reads or types into an
+ * agent, which a CLI verb can do before the TUI restarts.
+ * start-agent-session.sh does the same for the one space idow opens.
  *
  * A legacy session whose `agent-` name is already taken (an old and a new
  * build both launched the space during the upgrade) is killed: pappardelle
@@ -1704,388 +1957,6 @@ export function migrateLegacyAgentSessions(
 	} catch {
 		return 0;
 	}
-}
-
-type TmuxResult = ReturnType<OuterTmuxRunner>;
-
-/** Same shape as `OuterTmuxRunner`, without blocking the TUI's input and rendering. */
-export type SendTmuxRunner = (
-	args: readonly string[],
-	input?: string,
-) => TmuxResult | Promise<TmuxResult>;
-
-function spawnTmuxRunnerAsync(
-	toArgv: (args: readonly string[]) => string[],
-): SendTmuxRunner {
-	return async (args, input) =>
-		new Promise(resolve => {
-			let stdout = '';
-			let stderr = '';
-			const child = spawn('tmux', toArgv(args), {
-				cwd: TMUX_SERVER_CWD,
-				stdio: ['pipe', 'pipe', 'pipe'],
-				timeout: 5000,
-			});
-			child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-				stdout += chunk;
-			});
-			child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-				stderr += chunk;
-			});
-			child.on('error', error => {
-				resolve({error, status: null, stdout, stderr});
-			});
-			child.on('close', status => {
-				resolve({status, stdout, stderr});
-			});
-			// tmux exiting early (a bad target) closes stdin under a large paste.
-			child.stdin.on('error', () => {});
-			child.stdin.end(input);
-		});
-}
-
-const defaultInnerSendRunner = spawnTmuxRunnerAsync(innerTmuxArgs);
-
-// Claude Code, Codex and agy have no key that empties the whole composer, and
-// C-u alone clears only from the cursor to the start of its line, so a draft
-// left behind (say after an agent rejected a command) was submitted with the
-// prompt. Each round empties one line wherever the cursor is: C-e and C-k pull
-// the next line up, C-u clears it, and BSpace joins it to the line above. A
-// round on an empty composer does nothing. Rounds bound the draft that can be
-// cleared; 200 lines send in a few milliseconds, and Claude Code collapses a
-// longer paste into one placeholder that a single round removes.
-//
-// The rounds go out in many small calls, not one. Claude Code reads a large
-// chunk of input as a paste: C-k then becomes a newline before the prompt, and
-// the prompt does not submit (STA-3087). 8 rounds in one write submitted and 16
-// failed, so 4 rounds per call keeps a margin. Each call is a separate write,
-// and the chunks stayed apart also while the agent streamed output.
-export const CLEAR_COMPOSER_ROUNDS = 200;
-export const CLEAR_COMPOSER_ROUNDS_PER_CALL = 4;
-const CLEAR_COMPOSER_CHUNK = Array.from(
-	{length: CLEAR_COMPOSER_ROUNDS_PER_CALL},
-	() => ['C-e', 'C-k', 'C-u', 'BSpace'],
-).flat();
-const CLEAR_COMPOSER_CALLS =
-	CLEAR_COMPOSER_ROUNDS / CLEAR_COMPOSER_ROUNDS_PER_CALL;
-
-/** An agent's tmux pane, and how a send waits between reads of it. */
-type AgentPane = {
-	runner: SendTmuxRunner;
-	target: string;
-	sleep: (ms: number) => Promise<void>;
-};
-
-/** Runs tmux calls in order and stops at the first that fails. */
-async function runSteps(
-	{runner}: AgentPane,
-	steps: Array<{args: string[]; input?: string}>,
-): Promise<boolean> {
-	for (const {args, input} of steps) {
-		const r = await runner(args, input);
-		if (r.error || r.status !== 0) return false;
-	}
-
-	return true;
-}
-
-/**
- * Leave any pane mode, so a viewer scrolled back in copy-mode doesn't swallow
- * the Enter while the paste still reaches the agent, then empty the composer
- * when it may hold something. In Claude, the clear also leaves shell mode.
- */
-async function prepareComposer(
-	pane: AgentPane,
-	{clear}: {clear: boolean},
-): Promise<boolean> {
-	const {target} = pane;
-	return runSteps(pane, [
-		{args: ['copy-mode', '-q', '-t', target]},
-		...(clear
-			? Array.from({length: CLEAR_COMPOSER_CALLS}, () => ({
-					args: ['send-keys', '-t', target, ...CLEAR_COMPOSER_CHUNK],
-				}))
-			: []),
-	]);
-}
-
-/**
- * Agents detect a fast burst of keystrokes as a paste and turn an Enter that
- * arrives inside it into a newline: Codex does this even when Enter is its own
- * `send-keys` call, and drops the newlines of text typed key by key. A
- * bracketed paste marks where the text ends, so the Enter after it submits.
- * `-r` keeps newlines as LF, so an app without bracketed paste mode does not
- * receive each line as a separate submit. The text goes through stdin because
- * tmux rejects a command line over ~16KB.
- *
- * `-d` only deletes the buffer when the paste succeeds, so a failed paste
- * deletes it explicitly rather than leave the prompt on the server.
- */
-async function pasteText(pane: AgentPane, text: string): Promise<boolean> {
-	const {runner, target} = pane;
-	const buffer = `pappardelle-send-${process.pid}`;
-	if (
-		!(await runSteps(pane, [
-			{args: ['load-buffer', '-b', buffer, '-'], input: text},
-		]))
-	)
-		return false;
-	const r = await runner([
-		'paste-buffer',
-		'-p',
-		'-d',
-		'-r',
-		'-b',
-		buffer,
-		'-t',
-		target,
-	]);
-	if (r.error || r.status !== 0) {
-		await runner(['delete-buffer', '-b', buffer]);
-		return false;
-	}
-
-	return true;
-}
-
-async function pressEnter({runner, target}: AgentPane): Promise<boolean> {
-	const r = await runner(['send-keys', '-t', target, 'Enter']);
-	return !r.error && r.status === 0;
-}
-
-async function readAgentScreen({
-	runner,
-	target,
-}: AgentPane): Promise<AgentScreen | null> {
-	const r = await runner(['capture-pane', '-p', '-e', '-J', '-t', target]);
-	if (r.error || r.status !== 0) return null;
-	return parseAgentScreen(r.stdout, new Date());
-}
-
-// A send reads the agent's screen every 50 ms. A Codex session that has taken
-// no prompt yet works through the clear keys at about 100 a second, 7.5-9 s
-// for a forced send (pappardelle-hrdr), so up to 12 s for a box to read empty
-// after them. A paste into an empty box showed within 100 ms; 3 s is margin.
-// Then up to 2 s after each Enter for the text to leave. With the tmux calls
-// between reads that keeps a send's hold on the send lock near 20 s, under the
-// 30 s after which another sender takes the lock over.
-const SCREEN_POLL_MS = 50;
-const CLEARED_POLLS = 240;
-const PASTE_SHOWN_POLLS = 60;
-const ENTER_TAKEN_POLLS = 40;
-// The bead's report was that the key after a lost Enter submitted the text.
-const ENTER_ATTEMPTS = 2;
-
-/**
- * Read the agent's screen until `done` holds for it, at most `polls` times.
- * Counting reads rather than reading the clock keeps a test's instant sleep
- * from spinning.
- */
-async function waitForScreen(
-	pane: AgentPane,
-	polls: number,
-	done: (screen: AgentScreen) => boolean,
-): Promise<AgentScreen | undefined> {
-	for (let poll = 0; poll < polls; poll++) {
-		if (poll > 0) await pane.sleep(SCREEN_POLL_MS);
-		const screen = await readAgentScreen(pane);
-		if (screen && done(screen)) return screen;
-	}
-
-	return undefined;
-}
-
-/**
- * Paste `text` and press Enter. When the agent's input box can be read, a box
- * that needed clearing must read empty, out of shell mode, before the paste;
- * the pasted text must show there, the same over two reads, before Enter is
- * pressed; and it must leave after. If it stays, Enter is pressed once more.
- *
- * Enter is pressed again only when the read just before it shows the pasted
- * text still in the box, so a dialog the submit opened has had to appear
- * within one tmux round trip to take that Enter.
- */
-async function submit(
-	pane: AgentPane,
-	text: string,
-	before: AgentScreen,
-): Promise<'sent' | 'unsubmitted' | 'failed'> {
-	const watched = before.composer !== null;
-	const clear = before.composer !== '' || before.shellMode;
-	if (!(await prepareComposer(pane, {clear}))) return 'failed';
-	if (watched && clear) {
-		const cleared = await waitForScreen(
-			pane,
-			CLEARED_POLLS,
-			screen => screen.composer === '' && !screen.shellMode,
-		);
-		if (!cleared) return 'failed';
-	}
-
-	if (!(await pasteText(pane, text))) return 'failed';
-	if (!watched) return (await pressEnter(pane)) ? 'sent' : 'failed';
-	// A long paste can be drawn over several reads.
-	let previous: string | null = null;
-	const shown = await waitForScreen(pane, PASTE_SHOWN_POLLS, ({composer}) => {
-		const settled = Boolean(composer) && composer === previous;
-		previous = composer;
-		return settled;
-	});
-	// Unseen, the text may not be in the box at all, and Enter could land on
-	// whatever took its place.
-	if (!shown) return 'failed';
-	for (let attempt = 0; attempt < ENTER_ATTEMPTS; attempt++) {
-		if (!(await pressEnter(pane))) return 'failed';
-		const taken = await waitForScreen(
-			pane,
-			ENTER_TAKEN_POLLS,
-			({composer}) => composer !== shown.composer,
-		);
-		if (taken) return 'sent';
-	}
-
-	return 'unsubmitted';
-}
-
-/**
- * Resolve a per-issue session name to a `send-keys` target on the inner socket.
- * `=` forces an exact match, so `STA-1` never falls through to `STA-12` by prefix.
- */
-export async function resolveInnerSessionTarget(
-	sessionName: string,
-	runner: SendTmuxRunner = defaultInnerSendRunner,
-): Promise<string | null> {
-	const result = await runner(['list-sessions', '-F', '#{session_name}']);
-	if (result.error || result.status !== 0) return null;
-	const live = result.stdout.trim().split('\n');
-	return live.includes(sessionName) ? exactSessionTarget(sessionName) : null;
-}
-
-/** `resolveInnerSessionTarget` for the CLI verbs, which run tmux synchronously. */
-export function resolveInnerSessionTargetSync(
-	sessionName: string,
-	runner: OuterTmuxRunner = defaultInnerTmuxRunner,
-): string | null {
-	const result = runner(['list-sessions', '-F', '#{session_name}']);
-	if (result.error || result.status !== 0) return null;
-	const live = result.stdout.trim().split('\n');
-	return live.includes(sessionName) ? exactSessionTarget(sessionName) : null;
-}
-
-export type SendToSpaceAgentResult =
-	| 'sent'
-	| 'draft'
-	| 'prompt'
-	| 'no-session'
-	| 'busy'
-	/** The text showed in the input box and was still there after two Enters. */
-	| 'unsubmitted'
-	| 'failed';
-
-/**
- * Why the agent's screen stops a send. A permission prompt or question takes
- * the keys as an answer, which must go through `pappardelle answer` and its
- * policy. Text typed into the agent's input box would be cleared by the send.
- */
-function sendBlocker(
-	screen: AgentScreen,
-	force: boolean,
-): 'draft' | 'prompt' | null {
-	if (screen.permission || screen.question || screen.codexDialog)
-		return 'prompt';
-	return screen.composer && !force ? 'draft' : null;
-}
-
-/**
- * Submit `text` as a prompt to the agent session of a space.
- * Backs `pappardelle send`, which the sous-chef skill relays through.
- */
-export async function sendToSpaceAgent(
-	issueKey: string,
-	text: string,
-	options: {
-		runner?: SendTmuxRunner;
-		lockDir?: string;
-		lockTimeoutMs?: number;
-		/** Send over a draft in the input box. Never over a prompt. */
-		force?: boolean;
-		sleep?: (ms: number) => Promise<void>;
-	} = {},
-): Promise<SendToSpaceAgentResult> {
-	const runner = options.runner ?? defaultInnerSendRunner;
-	const session = spaceSessionNames(issueKey)?.agent;
-	if (!session) return 'no-session';
-	const target = await resolveInnerSessionTarget(session, runner);
-	if (!target) return 'no-session';
-	try {
-		return await withSendLock(
-			session,
-			async () => {
-				// Checked under the lock, so no other send changes the screen
-				// between the check and the paste.
-				const pane = {runner, target, sleep: options.sleep ?? delay};
-				const screen = await readAgentScreen(pane);
-				// Unread, the screen may hold a prompt the keys would answer.
-				if (!screen) return 'failed';
-				const blocker = sendBlocker(screen, options.force ?? false);
-				if (blocker) return blocker;
-				return submit(pane, text, screen);
-			},
-			{dir: options.lockDir, timeoutMs: options.lockTimeoutMs},
-		);
-	} catch (error) {
-		if (error instanceof SendLockTimeout) return 'busy';
-		log.error(`Send to ${session} failed`, error as Error);
-		return 'failed';
-	}
-}
-
-/**
- * Press tmux key names such as Escape or S-Tab in a space's agent session,
- * in order. Nothing is cleared or submitted around them, so a keybinding
- * reaches the TUI exactly as if the user pressed it.
- */
-export function sendKeysToSpaceAgent(
-	issueKey: string,
-	keys: readonly string[],
-	options: {
-		runner?: OuterTmuxRunner;
-		/** Set by `pappardelle answer`, which has already checked the prompt. */
-		answering?: boolean;
-		/** Type each entry as text rather than as a key name such as Enter. */
-		literal?: boolean;
-	} = {},
-): SendToSpaceAgentResult {
-	const runner = options.runner ?? defaultInnerTmuxRunner;
-	const session = spaceSessionNames(issueKey)?.agent;
-	const target = session && resolveInnerSessionTargetSync(session, runner);
-	if (!target) return 'no-session';
-	// A key such as 1 or Enter answers a prompt, which only `answer` may do
-	// under its policy. Escape declines a Claude prompt, so it stays open to
-	// anyone, but on a Codex dialog such as folder trust it quits Codex.
-	if (!options.answering) {
-		const screen = runner(['capture-pane', '-p', '-e', '-J', '-t', target]);
-		if (screen.error || screen.status !== 0) return 'failed';
-		const parsed = parseAgentScreen(screen.stdout ?? '', new Date());
-		if (parsed.codexDialog) return 'prompt';
-		const answers = keys.some(key => key !== 'Escape');
-		if (answers && (parsed.permission || parsed.question)) return 'prompt';
-	}
-
-	for (const key of keys) {
-		const r = runner([
-			'send-keys',
-			...(options.literal ? ['-l'] : []),
-			'-t',
-			target,
-			// Typed text can start with a dash.
-			'--',
-			key,
-		]);
-		if (r.error || r.status !== 0) return 'failed';
-	}
-
-	return 'sent';
 }
 
 /**
@@ -2156,67 +2027,56 @@ export function getActiveSpaceCount(): number {
 	return listOpenSpaces(registry()).length;
 }
 
-// ============================================================================
-// Internal Wrapper Functions (use persisted space registry for counts)
-// ============================================================================
-
 /**
- * Number of items the list pane renders in addition to each registered space:
- * the always-pinned main-worktree row that app.tsx prepends to the list. Layout
- * sizing must include this row or the bottom of the list gets clipped on
- * narrow screens.
+ * What the layout depends on, read from the repo's config and the space
+ * registry: for a layout no host passed its inputs to.
  */
-const PINNED_LIST_ROWS = 1;
-
-/**
- * Calculate the ideal list pane height based on current space count.
- * Reads from the persisted space registry and adds the pinned main-worktree row.
- */
-export function calculateIdealListHeight(): number {
-	return calculateIdealListHeightForCount(
-		getActiveSpaceCount(),
-		getConfiguredListLines(),
-		PINNED_LIST_ROWS,
-	);
-}
-
-/**
- * Calculate pane layout based on terminal dimensions.
- * Reads space count from the persisted registry and reserves a line for the
- * pinned main-worktree row.
- */
-export function calculateLayout(
-	totalWidth: number,
-	totalHeight: number,
-): LayoutConfig {
-	return calculateLayoutForSize(
-		totalWidth,
-		totalHeight,
-		getActiveSpaceCount(),
-		currentPaneWidths(),
-		getConfiguredListLines(),
-		PINNED_LIST_ROWS,
-	);
-}
-
-/**
- * A dragged width replaces the configured one for that pane. Once either side
- * has been dragged, claude takes whatever is left, the same as under the mouse.
- */
-function currentPaneWidths(): PaneWidths {
-	const configured = getConfiguredPaneWidths();
-	const dragged =
-		railWidthOverride !== null ||
-		companionWidthOverride !== null ||
-		spaceCompanionWidth !== null;
+function storedLayoutInputs(): LayoutInputs {
 	return {
-		rail: railWidthOverride ?? configured.rail,
-		companion:
-			spaceCompanionWidth?.width ??
-			companionWidthOverride ??
-			configured.companion,
-		claude: dragged ? null : configured.claude,
+		spaceCount: getActiveSpaceCount(),
+		paneWidths: getConfiguredPaneWidths(),
+		spaceCompanionWidth: null,
+		listLines: getConfiguredListLines(),
 	};
+}
+
+/**
+ * The plan for a window of `geometry` cells, with the user's drags and the
+ * shown space's own companion width. A dragged width replaces the configured
+ * one for that pane. Once either side has been dragged, claude takes whatever
+ * is left, the same as under the mouse.
+ */
+function planWindow(
+	geometry: {cols: number; rows: number},
+	inputs: LayoutInputs,
+): PlannedLayout {
+	const dragged = railWidthOverride !== null || companionWidthOverride !== null;
+	return planLayout(geometry, {
+		...inputs,
+		paneWidths: {
+			rail: railWidthOverride ?? inputs.paneWidths.rail,
+			companion: companionWidthOverride ?? inputs.paneWidths.companion,
+			claude: dragged ? null : inputs.paneWidths.claude,
+		},
+		spaceCompanionWidth: spaceCompanionWidth?.width ?? null,
+	});
+}
+
+/**
+ * The viewer panes a plan splits off the rail, each taking its cells from the
+ * rail's pane. The rightmost is made first, so no split needs another's id:
+ * rail on top and the agent below, or rail, agent and companion from left to
+ * right.
+ */
+export function viewerSplits(
+	plan: PlannedLayout,
+): Array<{role: 'agent' | 'companion'; flag: '-h' | '-v'; cells: number}> {
+	if (plan.stacked)
+		return [{role: 'agent', flag: '-v', cells: plan.agentHeight}];
+	const agent = {role: 'agent', flag: '-h', cells: plan.agentWidth} as const;
+	return plan.companionWidth === null
+		? [agent]
+		: [{role: 'companion', flag: '-h', cells: plan.companionWidth}, agent];
 }
 
 /**
@@ -2229,10 +2089,11 @@ function currentPaneWidths(): PaneWidths {
  *
  * Asynchronous so the caller can load the renderer while tmux works.
  */
-export async function setupPappardellLayout(): Promise<PaneLayout | null> {
+export async function setupPappardellLayout(
+	inputs?: LayoutInputs,
+): Promise<PaneLayout | null> {
 	const done = startupTrace.current?.begin('layout-setup');
 	try {
-		// Get current pane from TMUX_PANE env var
 		const listPaneId = process.env['TMUX_PANE'];
 		if (!listPaneId) {
 			log.error('TMUX_PANE environment variable not set');
@@ -2248,66 +2109,43 @@ export async function setupPappardellLayout(): Promise<PaneLayout | null> {
 			columns && rows
 				? {cols: columns, rows}
 				: readGeometrySync(listPaneId)?.panes.get(listPaneId);
-		const totalWidth = initial?.cols ?? 120;
-		const totalHeight = initial?.rows ?? 40;
-		const layout = calculateLayout(totalWidth, totalHeight);
+		const size = initial ?? DEFAULT_GEOMETRY;
+		const layout = planWindow(size, inputs ?? storedLayoutInputs());
 
 		log.info(
-			`Terminal size: ${totalWidth}x${totalHeight}, layout: ${layout.direction}`,
+			`Terminal size: ${size.cols}x${size.rows}, layout: ${layout.direction}`,
 		);
 
 		// A split makes its new pane the target of an untargeted command that
 		// follows it in the same list, which is how each pane gets its title
 		// before its id is known.
-		const split = (
-			direction: '-h' | '-v',
-			size: number | undefined,
-			title: string,
-		) => [
-			'split-window',
-			direction,
-			'-t',
-			listPaneId,
-			'-c',
-			tmuxFormatLiteral(cwd),
-			'-l',
-			String(size),
-			'-P',
-			'-F',
-			'#{pane_id}',
-			awaitingFrameCommand(title),
-			';',
-			'set-option',
-			'-p',
-			PANE_TITLE_OPTION,
-			title,
-		];
-		const hasCompanion =
-			layout.direction !== 'vertical' &&
-			(layout.companionWidth ?? 0) >= MIN_COMPANION_WIDTH;
-		const agentWidth = layout.agentWidth ?? 40;
-		let splits: string[];
-		if (layout.direction === 'vertical') {
-			// List on top, agent below, no companion.
-			splits = split('-v', layout.agentHeight, AGENT_PANE_TITLE);
-		} else if (hasCompanion) {
-			// Both splits take their columns from the list pane, so the rightmost
-			// pane is made first and neither needs the other's id.
-			splits = [
-				...split('-h', layout.companionWidth, COMPANION_FRAME_TITLE),
-				';',
-				...split('-h', agentWidth, AGENT_PANE_TITLE),
-			];
-		} else {
-			log.info(
-				`Not enough space for companion pane (need ${MIN_COMPANION_WIDTH}, have ${layout.companionWidth})`,
-			);
-			splits = split(
-				'-h',
-				agentWidth + (layout.companionWidth ?? 0) + 1,
-				AGENT_PANE_TITLE,
-			);
-		}
+		const splits = viewerSplits(layout).flatMap(
+			({role, flag, cells}, index) => {
+				const title =
+					role === 'agent' ? AGENT_PANE_TITLE : COMPANION_FRAME_TITLE;
+				return [
+					...(index === 0 ? [] : [';']),
+					'split-window',
+					flag,
+					'-t',
+					listPaneId,
+					'-c',
+					tmuxFormatLiteral(cwd),
+					'-l',
+					String(cells),
+					'-P',
+					'-F',
+					'#{pane_id}',
+					awaitingFrameCommand(title),
+					';',
+					'set-option',
+					'-p',
+					PANE_TITLE_OPTION,
+					title,
+				];
+			},
+		);
+		const {hasCompanion} = layout;
 
 		// Ordered so the measurements are taken before the two server options,
 		// the likeliest to be refused.
@@ -2321,6 +2159,10 @@ export async function setupPappardellLayout(): Promise<PaneLayout | null> {
 			listPaneId,
 			';',
 			...paneGeometryArgs(listPaneId),
+			';',
+			...railPassthroughArgs(listPaneId),
+			';',
+			...railHookArgs(listPaneId),
 			';',
 			...FOCUS_EVENTS_ARGS,
 			';',
@@ -2362,7 +2204,7 @@ export async function setupPappardellLayout(): Promise<PaneLayout | null> {
 
 		panesDone?.();
 		log.info(
-			layout.direction === 'vertical'
+			layout.stacked
 				? `Vertical layout: list=${layout.listHeight} rows, agent=${layout.agentHeight} rows`
 				: `Horizontal layout: list=${layout.listWidth}, agent=${layout.agentWidth}, companion=${layout.companionWidth}`,
 		);
@@ -2373,11 +2215,13 @@ export async function setupPappardellLayout(): Promise<PaneLayout | null> {
 		);
 
 		try {
-			recordGeometry(parseWindowGeometry(geometry), {
+			const snapshot = parseWindowGeometry(geometry);
+			recordGeometry(snapshot, {
 				listPaneId,
 				agentViewerPaneId,
 				companionViewerPaneId,
 			});
+			await setInnerDefaultSize(snapshot, agentViewerPaneId, runTmux);
 		} catch {
 			lastWindowSize = null;
 			lastRailWidth = null;
@@ -2465,16 +2309,15 @@ async function closeOrphanedViewerPanes(
 
 // A command list that stops part-way has still printed what its earlier
 // commands had to say, which the caller needs.
+//
+// It goes over the control client: tmux 3.4 crashes when a command from
+// another client notifies a control client that is still being set up, and
+// the layout's splits are sent while the control client starts.
 async function runSetup(
 	args: string[],
 ): Promise<{ok: boolean; stdout: string; stderr: string}> {
 	try {
-		const {stdout, stderr} = await execFileAsync('tmux', args, {
-			cwd: TMUX_SERVER_CWD,
-			encoding: 'utf-8',
-			timeout: 10_000,
-		});
-		return {ok: true, stdout, stderr};
+		return {ok: true, stdout: await runTmux(args), stderr: ''};
 	} catch (error) {
 		const failed = error as {stdout?: string; stderr?: string};
 		return {
@@ -2508,28 +2351,45 @@ function savedSpaceProfile(issueKey: string): string | undefined {
 
 /**
  * The agent profile running in a space: the one its agent session was last
- * started with, which covers a one-launch picker override, else the one its
- * profile selects. A stored name the config no longer defines falls back too.
+ * started with, else the one its profile selects. A stored name the config no
+ * longer defines falls back too.
  */
 export function runningAgentProfile(
 	config: PappardelleConfig,
 	issueKey: string,
 	issueTitle?: string,
 ): ResolvedAgentProfile {
-	const profileName = savedSpaceProfile(issueKey);
-	const launched = spaceState().read(issueKey)?.agentProfile?.name;
-	const name =
-		launched && isDefinedAgentProfile(config, launched)
-			? launched
-			: resolveAgentProfileName(config, issueTitle, profileName);
-	return getNamedAgentProfile(config, name, issueTitle, profileName);
+	return getSpaceAgentProfile(config, issueKey, {
+		agentProfile: spaceState().read(issueKey)?.agentProfile,
+		issueTitle,
+		profile: savedSpaceProfile(issueKey),
+	});
 }
 
-function isDefinedAgentProfile(
-	config: PappardelleConfig,
-	name: string,
-): boolean {
-	return name === 'claude' || config.agent_profiles?.[name] !== undefined;
+/**
+ * The name the agent viewer's frame gives a space's agent. Without a config
+ * the built-in claude profile runs; an invalid one holds the agent back.
+ */
+export function spaceAgentName(
+	load: ConfigLoad,
+	issueKey: string,
+	issueTitle?: string,
+): string {
+	switch (load.kind) {
+		case 'valid': {
+			return agentDisplayName(
+				runningAgentProfile(load.config, issueKey, issueTitle),
+			);
+		}
+
+		case 'missing': {
+			return agentDisplayName(DEFAULT_RESOLVED_AGENT_PROFILE);
+		}
+
+		case 'invalid': {
+			return AGENT_NAME_FALLBACK;
+		}
+	}
 }
 
 /**
@@ -2546,18 +2406,36 @@ export async function storeLaunchedAgentProfiles(
 	for (const key of sessions.keys()) {
 		if (states.read(key)?.agentProfile) continue;
 		const name = sessions.latestProfile(key);
-		if (!name || !isDefinedAgentProfile(config, name)) continue;
+		if (!name || checkAgentProfile(config, name).kind !== 'known') continue;
 		const {isClaude} = getNamedAgentProfile(config, name);
 		await states.write(key, {agentProfile: {name, isClaude}});
 	}
 }
 
-type AttachOptions = {
+/** What showing a space needs from the TUI. */
+export type ViewerRequest = {
 	signal?: AbortSignal;
 	run?: AsyncTmuxRunner;
-	/** Titles the agent frame in place of the key. */
-	label?: string;
+	/** The agent frame's title on a switch that starts nothing. */
+	title: string;
+	start: () => Promise<SpaceStart>;
 };
+
+// What tmux says of a pane that no longer exists; the wording depends on the
+// command.
+const PANE_GONE = /^(?:can't find pane|no such pane):/m;
+
+/** Companion viewer panes that have closed: the shell left in one after its
+ * program ends can be exited. The layout still names the pane until it is
+ * rebuilt, and a workspace then has only its agent to show. */
+const closedCompanionPanes = new Set<string>();
+
+function notShown(
+	signal: AbortSignal | undefined,
+	reason: string,
+): ShowOutcome {
+	return signal?.aborted ? {kind: 'cancelled'} : {kind: 'failed', reason};
+}
 
 /**
  * Attach viewer panes to a space's sessions
@@ -2566,56 +2444,29 @@ type AttachOptions = {
  * client already exists in the viewer pane. Falls back to respawning the pane
  * with an attach command for the initial attachment.
  */
-export async function attachToSpace(
-	agentViewerPaneId: string,
-	companionViewerPaneId: string,
-	...rest: [
-		issueKey: string,
-		listPaneId?: string,
-		mainWorktreePath?: string,
-		issueTitle?: string,
-		options?: AttachOptions,
-	]
-): Promise<boolean> {
-	return attachViewers(
-		agentViewerPaneId,
-		closedCompanionPanes.has(companionViewerPaneId)
-			? ''
-			: companionViewerPaneId,
-		...rest,
-	);
-}
-
-// What tmux says of a pane that no longer exists; the wording depends on the
-// command.
-const PANE_GONE = /^(?:can't find pane|no such pane):/m;
-
-// Companion viewer panes that have closed: the shell left in one after its
-// program ends can be exited. The layout still names the pane until it is
-// rebuilt, and a workspace then has only its agent to show.
-const closedCompanionPanes = new Set<string>();
-
-async function attachViewers(
-	agentViewerPaneId: string,
-	companionViewerPaneId: string,
+export async function showInViewers(
+	layout: PaneLayout,
 	issueKey: string,
-	listPaneId?: string,
-	mainWorktreePath?: string,
-	issueTitle?: string,
-	options: AttachOptions = {},
-): Promise<boolean> {
+	request: ViewerRequest,
+): Promise<ShowOutcome> {
+	const {agentViewerPaneId, listPaneId} = layout;
+	const companionViewerPaneId = closedCompanionPanes.has(
+		layout.companionViewerPaneId,
+	)
+		? ''
+		: layout.companionViewerPaneId;
 	const traceDone = startupTrace.current?.begin('attachment');
-	const {signal} = options;
-	const name = options.label ?? issueKey;
+	const {signal} = request;
+
 	const run: AsyncTmuxRunner = async args => {
 		signal?.throwIfAborted();
-		const output = await (options.run ?? runTmux)(args);
+		const output = await (request.run ?? runTmux)(args);
 		signal?.throwIfAborted();
 		return output;
 	};
 	if (signal?.aborted) {
 		traceDone?.('cancelled');
-		return false;
+		return {kind: 'cancelled'};
 	}
 	const paneIds = JSON.stringify([agentViewerPaneId, companionViewerPaneId]);
 	if (viewerPaneIds !== paneIds) {
@@ -2624,7 +2475,7 @@ async function attachViewers(
 	}
 	if (currentlyViewingSpace === issueKey) {
 		traceDone?.();
-		return true;
+		return {kind: 'shown'};
 	}
 	// An interrupted switch may have moved only one pane. Never let the
 	// previous space's cache short-circuit the next request in that case.
@@ -2632,14 +2483,15 @@ async function attachViewers(
 	const sessions = spaceSessionNames(issueKey);
 	if (!sessions) {
 		traceDone?.('failed');
-		return false;
+		return {kind: 'failed', reason: `${issueKey} has no stored session names`};
 	}
 
-	let configuredSplits: ResolvedCompanionSplit[] | undefined;
 	// A split that fails to show leaves the agent and companion attached.
 	// `listing` is the session listing the attach asked for along with its own
 	// commands, which saves this a tmux call of its own.
-	const syncSplitsAfterAttach = async (listing?: string): Promise<boolean> => {
+	const syncSplitsAfterAttach = async (
+		listing?: string,
+	): Promise<ShowOutcome> => {
 		try {
 			await syncCompanionSplits(
 				{agentViewerPaneId, companionViewerPaneId},
@@ -2647,38 +2499,26 @@ async function attachViewers(
 				{
 					// Not cut short by a newer selection: half-made split panes would
 					// stay on screen. The next attach's sync waits for this one.
-					run: options.run ?? runTmux,
+					run: request.run ?? runTmux,
 					listing,
-					seed() {
-						if (configuredSplits) return configuredSplits;
-						const load = readConfig();
-						// Without a config there are no splits to seed, and an
-						// invalid one is seeded once it is fixed.
-						return load.kind === 'valid'
-							? getCompanionSplits(
-									load.config,
-									issueTitle,
-									savedSpaceProfile(issueKey),
-								)
-							: undefined;
-					},
 				},
 			);
 		} catch (err) {
-			if (signal?.aborted) return false;
+			if (signal?.aborted) return {kind: 'cancelled'};
 			log.warn(
 				`Failed to show the companion splits of ${issueKey}`,
 				err instanceof Error ? err : undefined,
 			);
 		}
 
-		return true;
+		return {kind: 'shown'};
 	};
 	if (
 		agentViewerHasClient &&
 		agentViewerTty &&
 		(!companionViewerPaneId || (companionViewerHasClient && companionViewerTty))
 	) {
+		const fastAgentTitle = request.title;
 		try {
 			const commands = [
 				'switch-client',
@@ -2687,40 +2527,77 @@ async function attachViewers(
 				'-t',
 				exactSessionTarget(sessions.agent),
 			];
-			if (companionViewerPaneId) {
-				commands.push(
-					';',
-					'switch-client',
-					'-c',
-					companionViewerTty!,
-					'-t',
-					exactSessionTarget(sessions.companion),
-				);
-			}
-			// After the switches, so a session not created yet still fails as a
-			// missing session.
-			commands.push(
-				';',
-				...viewerSessionArgs(sessions.agent, agentFrameTitle(name)),
-			);
 			if (companionViewerPaneId)
 				commands.push(
 					';',
-					...viewerSessionArgs(sessions.companion, COMPANION_FRAME_TITLE),
+					'has-session',
+					'-t',
+					exactSessionTarget(sessions.companion),
 				);
-			commands.push(';', ...SPLIT_LIST_ARGS);
+			// After the switch, so a session not created yet still fails as a
+			// missing session.
+			commands.push(
+				';',
+				...viewerSessionArgs(sessions.agent, fastAgentTitle),
+				';',
+				...SPLIT_LIST_ARGS,
+			);
 			// Existing clients can switch directly. tmux validates both targets;
 			// an exited client or missing session falls back to setup below.
 			const listing = await run(innerTmuxArgs(commands));
-			await run(agentTitleAndFocusArgs(agentViewerPaneId, name, listPaneId));
+			await run(
+				agentTitleAndFocusArgs(agentViewerPaneId, fastAgentTitle, listPaneId),
+			);
+			// Not cut short by a newer selection once the companion has left for
+			// the placeholder: it would stay there, blank, under this space.
+			const switchCompanion = async () => {
+				if (!companionViewerPaneId) return;
+				await (request.run ?? runTmux)(
+					innerTmuxArgs([
+						'switch-client',
+						'-c',
+						companionViewerTty!,
+						'-t',
+						exactSessionTarget(sessions.companion),
+						';',
+						...viewerSessionArgs(sessions.companion, COMPANION_FRAME_TITLE),
+					]),
+				);
+			};
+			// Splits on either side change main's size. Its client waits on a
+			// placeholder meanwhile, so neither space's program is resized twice.
+			const rearranged =
+				companionViewerPaneId &&
+				(shownSplits.length > 0 ||
+					parseCompanionListing(listing, sessions.companion).splits.length > 0);
+			if (!rearranged) await switchCompanion();
+			else {
+				await ensureParking(run);
+				await run(
+					innerTmuxArgs([
+						'switch-client',
+						'-c',
+						companionViewerTty!,
+						'-t',
+						exactSessionTarget(COMPANION_PLACEHOLDER_SESSION),
+					]),
+				);
+			}
+
 			currentlyViewingSpace = issueKey;
-			const shown = await syncSplitsAfterAttach(listing);
-			traceDone?.(shown ? undefined : 'cancelled');
+			let shown: ShowOutcome;
+			try {
+				shown = await syncSplitsAfterAttach(listing);
+			} finally {
+				if (rearranged) await switchCompanion();
+			}
+
+			traceDone?.(shown.kind === 'shown' ? undefined : 'cancelled');
 			return shown;
 		} catch (err) {
 			if (signal?.aborted) {
 				traceDone?.('cancelled');
-				return false;
+				return {kind: 'cancelled'};
 			}
 			// Sessions are created on first visit, so a workspace that hasn't been
 			// opened yet always misses here, as does a viewer whose client left
@@ -2732,68 +2609,22 @@ async function attachViewers(
 			viewerPaneIds = paneIds;
 		}
 	}
-	// The profile persisted in the space-state file (the one actually picked at
-	// creation) wins over issue-title keyword matching, which remains the
-	// fallback for spaces that predate profile persistence. Without it,
-	// recreating a dead session could launch a different agent or model than
-	// the space was created with.
-	let skipPermissions = false;
-	let companionCommand = DEFAULT_COMPANION_COMMAND;
-	let agentProfile: ResolvedAgentProfile | undefined;
-	let sessionId: string | undefined;
-	let launch: AgentLaunch = {rules: false};
 	let splitListing: string | undefined;
-	const profileName = savedSpaceProfile(issueKey);
-	// Without a config there is no agent profile to lose, so the built-in one
-	// is right. A broken config would replace the space's own.
-	const load = readReportedConfig();
-	const invalidConfig = load.kind === 'invalid';
-	if (load.kind === 'valid') {
-		const {config} = load;
-		launch = {
-			rules: workspaceAwareAgents(config),
-			...(issueKey === MAIN_WORKTREE_KEY ? sousChefLaunch(config) : {}),
-		};
-		skipPermissions = getDangerouslySkipPermissions(config);
-		companionCommand = getCompanionCommand(config, issueTitle, profileName);
-		configuredSplits = getCompanionSplits(config, issueTitle, profileName);
-		agentProfile = getAgentProfile(config, issueTitle, profileName);
-	}
-
-	if (agentProfile)
-		sessionId = agentSessions().read(issueKey, agentProfile.name);
-
 	try {
+		const policies = await request.start();
 		// Complete session creation and command launch together so a superseded
 		// selection can't leave an existing session with no agent running.
 		// A broken config would start the space's programs with the wrong
 		// commands, and they keep running after the config is fixed.
 		const prepared = await Promise.allSettled([
-			invalidConfig
-				? resumeHeldBackAgent(issueKey, sessions.agent, options.run ?? runTmux)
-				: ensureAgentSession(
+			ensureAgentSession(issueKey, policies.agent, request.run ?? runTmux),
+			companionViewerPaneId && policies.companion
+				? ensureCompanionSession(
 						issueKey,
-						mainWorktreePath,
-						skipPermissions,
-						options.run ?? runTmux,
-						agentProfile,
-						sessionId,
-						launch,
-					),
-			companionViewerPaneId
-				? invalidConfig
-					? resumeHeldBackCompanion(
-							issueKey,
-							sessions.companion,
-							options.run ?? runTmux,
-						)
-					: ensureCompanionSession(
-							issueKey,
-							mainWorktreePath,
-							companionCommand,
-							options.run ?? runTmux,
-						)
-				: Promise.resolve(false),
+						policies.companion,
+						request.run ?? runTmux,
+					)
+				: Promise.resolve(null),
 		]);
 		signal?.throwIfAborted();
 		const [agent, companion] = prepared;
@@ -2803,8 +2634,11 @@ async function attachViewers(
 			throw new Error('Companion preparation failed', {
 				cause: companion.reason,
 			});
-		const hasAgentSession = agent.value;
-		const hasCompanionSession = companion.value;
+		const hasAgentSession = ensuredRunning(agent.value);
+		const hasCompanionSession =
+			companion.value !== null && ensuredRunning(companion.value);
+		// After the launch, which records the profile it started.
+		const agentTitle = policies.title();
 
 		const viewersDone = startupTrace.current?.begin('viewer-attachment');
 		try {
@@ -2832,7 +2666,7 @@ async function attachViewers(
 					? [frameTerminalFeaturesArgs(), FRAME_ESCAPE_TIME_ARGS]
 					: []),
 				...(hasAgentSession
-					? [viewerSessionArgs(sessions.agent, agentFrameTitle(name))]
+					? [viewerSessionArgs(sessions.agent, agentTitle)]
 					: []),
 				...(hasCompanionSession
 					? [viewerSessionArgs(sessions.companion, COMPANION_FRAME_TITLE)]
@@ -2841,11 +2675,7 @@ async function attachViewers(
 			// Listed with the setup only when there is a session, and so a server.
 			if (sessionSetup.length > 0)
 				splitListing = await run(
-					innerTmuxArgs(
-						[...sessionSetup, SPLIT_LIST_ARGS].flatMap((args, index) =>
-							index === 0 ? args : [';', ...args],
-						),
-					),
+					innerTmuxArgs(joinCommands([...sessionSetup, SPLIT_LIST_ARGS])),
 				);
 
 			const attach = async (
@@ -2876,7 +2706,7 @@ async function attachViewers(
 					agentTty,
 					sessions.agent,
 					hasAgentSession,
-					agentFrameTitle(name),
+					agentTitle,
 					'agent',
 				),
 				companionViewerPaneId
@@ -2908,7 +2738,9 @@ async function attachViewers(
 				);
 			}
 
-			await run(agentTitleAndFocusArgs(agentViewerPaneId, name, listPaneId));
+			await run(
+				agentTitleAndFocusArgs(agentViewerPaneId, agentTitle, listPaneId),
+			);
 			({attached: agentViewerHasClient, tty: agentViewerTty} =
 				agentAttachment.value);
 			if (
@@ -2925,7 +2757,7 @@ async function attachViewers(
 		}
 		currentlyViewingSpace = issueKey;
 		const shown = await syncSplitsAfterAttach(splitListing);
-		traceDone?.(shown ? undefined : 'cancelled');
+		traceDone?.(shown.kind === 'shown' ? undefined : 'cancelled');
 		return shown;
 	} catch (err) {
 		// A respawn can recycle a pty even when its sibling attachment fails.
@@ -2937,7 +2769,7 @@ async function attachViewers(
 			);
 		}
 		traceDone?.(signal?.aborted ? 'cancelled' : 'failed');
-		return false;
+		return notShown(signal, `could not attach the viewers to ${issueKey}`);
 	}
 }
 
@@ -2954,6 +2786,7 @@ type ShownSplit = {
 	name: string;
 	session: string;
 	split: SplitDirection;
+	order: number;
 	paneId: string;
 	tty: string;
 	/** Its size along its axis when the TUI last moved the panes. */
@@ -2964,6 +2797,8 @@ type ShownSplit = {
 
 const shownSplits: ShownSplit[] = [];
 let shownSplitSignature: string | null = null;
+/** How many cells across the grid on screen is. */
+let shownGridColumns: number | null = null;
 /** The space whose splits are shown. */
 let shownSplitsSpace: string | null = null;
 let splitSizesWindow: WindowSize | null = null;
@@ -2985,7 +2820,7 @@ export function takePendingSplitSync(): boolean {
  * The companion column is everything right of the agent pane, so a split
  * beside main counts toward `companion width` as main does.
  */
-function companionColumnWidth(
+export function companionColumnWidth(
 	geometry: WindowGeometry,
 	layout: Pick<PaneLayout, 'agentViewerPaneId' | 'companionViewerPaneId'>,
 ): number | null {
@@ -3026,6 +2861,8 @@ async function rememberSplitDrags(
 	// A split that closed gave its cells to a neighbour; that's no drag.
 	if (shownSplits.some(split => !measured.panes.has(split.paneId))) return;
 	for (const split of shownSplits) {
+		// A grid cell evens out again at the next layout, so its drag is not kept.
+		if (split.stored === null) continue;
 		// A new column width moves every split beside main with it; that is
 		// `companion width` or the agent pane's border, not this split's.
 		if (split.split === 'right' && column !== splitSizesColumn) continue;
@@ -3045,6 +2882,10 @@ async function rememberSplitDrags(
 		split.stored = dragged;
 		if (listed) listed.size = dragged;
 		log.info(`Companion split ${split.session} resized by hand: ${dragged}`);
+		// The splits listed may be another space's, the one being switched to,
+		// so the arrangement kept is the shown split's own.
+		if (shownSplitsSpace)
+			resumePanes()?.keepArrangement(shownSplitsSpace, split);
 		try {
 			await run(innerTmuxArgs(splitOptionArgs(split.session, 'size', dragged)));
 		} catch (err) {
@@ -3098,6 +2939,7 @@ export async function closeCompanionSplitPanes(
 	run: AsyncTmuxRunner = runTmux,
 ): Promise<void> {
 	shownSplitSignature = null;
+	shownGridColumns = null;
 	while (shownSplits.length > 0) {
 		await killPane(shownSplits[0]!.paneId, run);
 		shownSplits.shift();
@@ -3118,52 +2960,11 @@ async function listCompanionSessions(run: AsyncTmuxRunner): Promise<string> {
 async function listCompanion(
 	companionSession: string,
 	run: AsyncTmuxRunner,
-): Promise<CompanionListing> {
+): Promise<SplitSessionListing> {
 	return parseCompanionListing(
 		await listCompanionSessions(run),
 		companionSession,
 	);
-}
-
-/**
- * Start the configured splits once per companion session, so a split the
- * user closes stays closed. They're ordered as listed. One that fails to
- * start is tried again at the next attach. Returns whether it started any.
- */
-async function seedCompanionSplits(
-	identity: SpaceIdentity,
-	splits: CompanionSplit[],
-	configured: ResolvedCompanionSplit[],
-	run: AsyncTmuxRunner,
-): Promise<boolean> {
-	const order = Date.now();
-	let failed = false;
-	let started = false;
-	for (const [index, split] of configured.entries()) {
-		if (splits.some(existing => existing.name === split.name)) continue;
-		const result = createCompanionSplit(identity, {
-			...split,
-			order: order + index,
-		});
-		if (result.ok) {
-			started = true;
-		} else {
-			failed = true;
-			log.warn(
-				`Failed to start companion split ${split.name} for ${identity.key}: ${result.reason}`,
-			);
-		}
-	}
-
-	if (!failed) {
-		await run(
-			innerTmuxArgs(
-				splitOptionArgs(identity.tmux.companionSession, 'seeded', 1),
-			),
-		);
-	}
-
-	return started;
 }
 
 export type SplitSyncOutcome = 'applied' | 'deferred' | 'no-pane';
@@ -3181,8 +2982,6 @@ export async function syncCompanionSplits(
 	issueKey: string,
 	options: {
 		run?: AsyncTmuxRunner;
-		/** The splits to start with, or undefined to leave the companion unseeded for now. */
-		seed?: () => ResolvedCompanionSplit[] | undefined;
 		/** The inner sessions in SPLIT_LIST_FORMAT, when the caller just listed them. */
 		listing?: string;
 	} = {},
@@ -3191,22 +2990,15 @@ export async function syncCompanionSplits(
 	const identity = storedIdentity(issueKey);
 	if (!identity) return 'no-pane';
 	const {companionSession} = identity.tmux;
-	const listing = parseCompanionListing(
+	const {splits: listed} = parseCompanionListing(
 		options.listing ?? (await listCompanionSessions(run)),
 		companionSession,
 	);
-	let {splits} = listing;
-	const seed =
-		listing.companion && !listing.companion.seeded
-			? options.seed?.()
-			: undefined;
-	if (seed && (await seedCompanionSplits(identity, splits, seed, run)))
-		({splits} = await listCompanion(companionSession, run));
 
 	// rebuildLayout takes the split panes down with the companion pane.
 	if (!layout.companionViewerPaneId && shownSplits.length === 0)
 		return 'no-pane';
-	if (splits.length === 0 && shownSplits.length === 0) return 'applied';
+	if (listed.length === 0 && shownSplits.length === 0) return 'applied';
 
 	const measure = async () =>
 		parseWindowGeometry(await run(paneGeometryArgs(layout.agentViewerPaneId)));
@@ -3224,33 +3016,52 @@ export async function syncCompanionSplits(
 	}
 
 	let column = companionColumnWidth(measured, layout);
-	await rememberSplitDrags(measured, column, splits, run);
-	const targets = splitTargets(splits, {
-		width: column ?? 0,
-		height: measured.window.height,
-	});
+	await rememberSplitDrags(measured, column, listed, run);
+	const area = {width: column ?? 0, height: measured.window.height};
+	const fitting = companionLayout(listed, area);
+	const splits = listed.filter(
+		(_, index) => fitting.placements[index]!.kind !== 'hidden',
+	);
+	if (splits.length < listed.length)
+		log.info(
+			`Companion of ${issueKey} has room for ${splits.length} of its ${listed.length} splits`,
+		);
+	const plan =
+		splits.length < listed.length ? companionLayout(splits, area) : fitting;
+	// Panes resize but can't move between rows, so a grid on screen keeps its
+	// panes only while it keeps its number of columns.
+	const sameShape =
+		splitSignature(splits) === shownSplitSignature &&
+		plan.grid[0]!.widths.length === shownGridColumns &&
+		shownSplits.every(split => split.tty && measured.panes.has(split.paneId));
 	const fit = (panes: WindowGeometry) =>
 		shownSplits.every((split, index) => {
 			const pane = panes.panes.get(split.paneId);
-			return pane && alongSplit(pane, split.split) === targets[index];
+			return pane && fitsPlacement(pane, split, plan.placements[index]!);
 		});
-	const sameShape =
-		splitSignature(splits) === shownSplitSignature &&
-		shownSplits.every(split => split.tty && measured.panes.has(split.paneId));
 	// tmux takes a resized pane's cells from whichever neighbour it picks, not
 	// always from main. When the panes don't come out at their sizes, they
-	// are made again at those sizes.
+	// are arranged again at those sizes.
 	if (sameShape && !fit(measured)) {
-		await resizeSplitPanes(targets, run);
+		await resizeSplitPanes(layout.companionViewerPaneId, plan, run);
 		measured = await measure();
 	}
 
 	const reuse =
 		sameShape && fit(measured) && (await switchSplitClients(splits, run));
 	if (!reuse) {
-		await closeCompanionSplitPanes(run);
-		await showSplits(layout.companionViewerPaneId, splits, targets, run);
+		const {frames, leaving} = await setAsideFrames(
+			splits,
+			issueKey,
+			measured,
+			run,
+		);
+		await showSplits(layout.companionViewerPaneId, splits, plan, run, {
+			frames,
+			leaving,
+		});
 		shownSplitSignature = splitSignature(splits);
+		shownGridColumns = plan.grid[0]!.widths.length;
 	}
 
 	shownSplitsSpace = issueKey;
@@ -3260,22 +3071,45 @@ export async function syncCompanionSplits(
 	return 'applied';
 }
 
+function fitsPlacement(
+	pane: PaneGeometry,
+	split: ShownSplit,
+	placement: SplitPlacement,
+): boolean {
+	if (placement.kind === 'hidden') return false;
+	return placement.kind === 'side'
+		? alongSplit(pane, split.split) === placement.cells
+		: pane.cols === placement.width && pane.rows === placement.height;
+}
+
+// Sized splits first, then the grid: its rows top to bottom, then each row's
+// cells left to right. A resize moves the border after the pane, so the last
+// row and the last cell of each take what is left.
 async function resizeSplitPanes(
-	targets: number[],
+	companionViewerPaneId: string,
+	plan: CompanionLayout,
 	run: AsyncTmuxRunner,
 ): Promise<void> {
+	const resize = async (paneId: string, flag: '-x' | '-y', cells: number) =>
+		runLayoutCommand(['resize-pane', '-t', paneId, flag, String(cells)], run);
+	const cellPanes = new Map<string, string>([['0:0', companionViewerPaneId]]);
 	for (const [index, split] of shownSplits.entries()) {
-		await runLayoutCommand(
-			[
-				'resize-pane',
-				'-t',
+		const placement = plan.placements[index]!;
+		if (placement.kind === 'side')
+			await resize(
 				split.paneId,
 				split.split === 'right' ? '-x' : '-y',
-				String(targets[index]),
-			],
-			run,
-		);
+				placement.cells,
+			);
+		else if (placement.kind === 'grid')
+			cellPanes.set(`${placement.row}:${placement.column}`, split.paneId);
 	}
+
+	for (const [row, {height}] of plan.grid.slice(0, -1).entries())
+		await resize(cellPanes.get(`${row}:0`)!, '-y', height);
+	for (const [row, {widths}] of plan.grid.entries())
+		for (const [column, width] of widths.slice(0, -1).entries())
+			await resize(cellPanes.get(`${row}:${column}`)!, '-x', width);
 }
 
 // Each split's client moves on its own call, after the agent and main ones,
@@ -3297,8 +3131,12 @@ async function switchSplitClients(
 			';',
 			...viewerSessionArgs(split.session, split.name),
 		);
-		shown.session = split.session;
-		shown.stored = split.size;
+		Object.assign(shown, {
+			name: split.name,
+			session: split.session,
+			order: split.order,
+			stored: split.size,
+		});
 	}
 
 	try {
@@ -3311,14 +3149,512 @@ async function switchSplitClients(
 	}
 }
 
+// Frames no split is using wait in a detached session of their own, each
+// client on an idle placeholder session, so the next space with splits moves
+// them in instead of starting new ones.
+// Not `pappardelle-`, which every TUI's own session starts with, whatever its
+// repo is called.
+const PARKING_SESSION_PREFIX = 'pappardelle_parked-';
+const PARKING_PLACEHOLDER_SESSION = 'pappardelle-parked';
+// Where the companion viewer waits while the column is arranged around it,
+// still titled as the companion.
+const COMPANION_PLACEHOLDER_SESSION = `${PARKING_PLACEHOLDER_SESSION}-companion`;
+
+/** The outer session this TUI parks its unused frames in. */
+export const parkingSession = `${PARKING_SESSION_PREFIX}${process.pid}`;
+
+/** Most recently parked first. */
+const parkedFrames: ParkedFrame[] = [];
+let parkedExpiry: ReturnType<typeof setTimeout> | undefined;
+
+export function parkedFramePaneIds(): string[] {
+	return parkedFrames.map(frame => frame.paneId);
+}
+
+async function ensureParking(run: AsyncTmuxRunner): Promise<void> {
+	const quiet = async (args: string[]) => runLayoutCommand(args, run);
+	await quiet(['new-session', '-d', '-s', parkingSession, 'tail -f /dev/null']);
+	// A frame waiting here has no title, rather than its last split's.
+	for (const [session, title] of [
+		[PARKING_PLACEHOLDER_SESSION, ''],
+		[COMPANION_PLACEHOLDER_SESSION, COMPANION_FRAME_TITLE],
+	] as const)
+		await quiet(
+			innerTmuxArgs([
+				'new-session',
+				'-d',
+				'-s',
+				session,
+				'tail -f /dev/null',
+				...hideStatusBarArgs(session),
+				';',
+				...viewerSessionArgs(session, title),
+			]),
+		);
+}
+
+/**
+ * Picks a frame for each of `splits`: the ones on screen first, then the
+ * most recently parked, then new ones. The rest are parked. A frame takes
+ * about 150ms to start, and a dozen starting at once well over a second,
+ * while moving one is a tmux call. Every frame's client is on the
+ * placeholder session, so moving it resizes no program. `leaving` are the
+ * frames still in the column, which `showSplits` takes out.
+ */
+async function setAsideFrames(
+	splits: CompanionSplit[],
+	issueKey: string,
+	measured: WindowGeometry,
+	run: AsyncTmuxRunner,
+): Promise<{frames: SplitFrame[]; leaving: SplitFrame[]}> {
+	// A frame whose split just closed is on its way out.
+	const closed = (split: ShownSplit) =>
+		shownSplitsSpace === issueKey &&
+		!splits.some(each => each.name === split.name);
+	const live = shownSplits.filter(
+		split => split.tty && measured.panes.has(split.paneId) && !closed(split),
+	);
+	const closing = shownSplits.filter(split => !live.includes(split));
+	shownSplits.length = 0;
+	shownSplitSignature = null;
+	shownGridColumns = null;
+	for (const split of closing) await killPane(split.paneId, run);
+	await ensureParking(run);
+	const {using, toPark, stillParked} = shareFrames(
+		live.map(({paneId, tty}) => ({paneId, tty})),
+		await liveParkedFrames(run),
+		splits.length,
+	);
+	// New frames start while the old arrangement is still on screen.
+	const started = await startFrames(splits.length - using.length, run);
+	const onScreen = new Set(live.map(split => split.paneId));
+	const leaving = [...using, ...toPark].filter(frame =>
+		onScreen.has(frame.paneId),
+	);
+	const placed = await runEach(
+		leaving.map(frame => placeholderClientArgs(frame.tty)),
+		run,
+		innerTmuxArgs,
+	);
+	for (const [index, frame] of leaving.entries())
+		if (!placed[index]) await killPane(frame.paneId, run);
+	const ready = (frame: SplitFrame) =>
+		!onScreen.has(frame.paneId) || placed[leaving.indexOf(frame)]!;
+	const frames = [...using.filter(frame => ready(frame)), ...started];
+	if (frames.length < splits.length)
+		frames.push(...(await startFrames(splits.length - frames.length, run)));
+	if (frames.length < splits.length)
+		throw new Error('Companion split frames did not start');
+
+	const now = Date.now();
+	parkedFrames.push(
+		...toPark
+			.filter(frame => ready(frame))
+			.map(frame => ({...frame, parkedAt: now})),
+		...stillParked,
+	);
+	scheduleParkedExpiry(run);
+	return {frames, leaving: leaving.filter(frame => ready(frame))};
+}
+
+/**
+ * Takes the parked frames still running out of the parked list. A frame that
+ * exited is dropped: the system hands its tty name to the next terminal that
+ * opens, so switching that tty's client would move someone else's.
+ */
+async function liveParkedFrames(run: AsyncTmuxRunner): Promise<ParkedFrame[]> {
+	const parked = parkedFrames.splice(0);
+	if (parked.length === 0) return parked;
+	const result = await runLayoutCommand(
+		[
+			'list-panes',
+			'-s',
+			'-t',
+			exactSessionTarget(parkingSession),
+			'-F',
+			`#{pane_id} ${CLIENT_TTY_FORMAT}`,
+		],
+		run,
+	);
+	const ttys = new Map(
+		result.stdout.split('\n').map(line => {
+			const [paneId = '', tty = ''] = line.split(' ');
+			return [paneId, tty] as const;
+		}),
+	);
+	return parked.filter(frame => ttys.get(frame.paneId) === frame.tty);
+}
+
+function placeholderClientArgs(tty: string): string[] {
+	return [
+		'switch-client',
+		'-c',
+		tty,
+		'-t',
+		exactSessionTarget(PARKING_PLACEHOLDER_SESSION),
+	];
+}
+
+/**
+ * Takes `leaving` out of the column one call at a time, and closes those that
+ * can't be, which exited on the way.
+ */
+async function takeOut(
+	leaving: SplitFrame[],
+	run: AsyncTmuxRunner,
+): Promise<void> {
+	const moved = await breakOutFrames(leaving, run);
+	const out = new Set(moved.map(frame => frame.paneId));
+	for (const frame of leaving) {
+		if (out.has(frame.paneId)) continue;
+		await killPane(frame.paneId, run);
+		const parked = parkedFrames.findIndex(each => each.paneId === frame.paneId);
+		if (parked !== -1) parkedFrames.splice(parked, 1);
+	}
+}
+
+function breakOutArgs({paneId}: SplitFrame): string[] {
+	return [
+		'break-pane',
+		'-d',
+		'-s',
+		paneId,
+		'-t',
+		exactSessionTarget(parkingSession),
+	];
+}
+
+/**
+ * Takes `frames` out of the companion column into the parking session in one
+ * tmux call, which tmux draws as one change. A frame whose split just closed
+ * is on its way out and stops the call there, so the rest go one at a time.
+ */
+async function breakOutFrames(
+	frames: SplitFrame[],
+	run: AsyncTmuxRunner,
+): Promise<SplitFrame[]> {
+	if (frames.length === 0) return [];
+	const batch = await runLayoutCommand(
+		joinCommands(frames.map(frame => breakOutArgs(frame))),
+		run,
+	);
+	if (!batch.error && batch.status === 0) return frames;
+	const parked = await paneIdsIn(
+		['-s', '-t', exactSessionTarget(parkingSession)],
+		run,
+	);
+	const moved: SplitFrame[] = [];
+	for (const frame of frames) {
+		if (parked.has(frame.paneId)) {
+			moved.push(frame);
+			continue;
+		}
+
+		const result = await runLayoutCommand(breakOutArgs(frame), run);
+		if (!result.error && result.status === 0) moved.push(frame);
+	}
+
+	return moved;
+}
+
+function joinCommands(commands: string[][]): string[] {
+	return commands.flatMap((command, index) =>
+		index === 0 ? command : [';', ...command],
+	);
+}
+
+/**
+ * Runs `commands` in one tmux call, or each on its own when that fails, so
+ * one that can't run doesn't hold up the others. Each must be safe to run
+ * twice. Returns whether each one ran.
+ */
+async function runEach(
+	commands: string[][],
+	run: AsyncTmuxRunner,
+	server: (args: string[]) => string[],
+): Promise<boolean[]> {
+	if (commands.length === 0) return [];
+	const batch = await runLayoutCommand(server(joinCommands(commands)), run);
+	if (!batch.error && batch.status === 0) return commands.map(() => true);
+	const ran: boolean[] = [];
+	for (const command of commands) {
+		const result = await runLayoutCommand(server(command), run);
+		ran.push(!result.error && result.status === 0);
+	}
+
+	return ran;
+}
+
+function scheduleParkedExpiry(run: AsyncTmuxRunner): void {
+	clearTimeout(parkedExpiry);
+	parkedExpiry = undefined;
+	const due = nextExpiry(parkedFrames);
+	if (due === null) return;
+	parkedExpiry = setTimeout(
+		() => {
+			void expireParkedFrames(run);
+		},
+		Math.max(0, due - Date.now()),
+	);
+	parkedExpiry.unref?.();
+}
+
+async function expireParkedFrames(run: AsyncTmuxRunner): Promise<void> {
+	for (const frame of expiredFrames(parkedFrames, Date.now())) {
+		parkedFrames.splice(parkedFrames.indexOf(frame), 1);
+		await killPane(frame.paneId, run);
+	}
+
+	scheduleParkedExpiry(run);
+}
+
+/**
+ * Removes the parking sessions of TUIs that are gone, which a restart or a
+ * crash leaves behind.
+ */
+export async function removeStaleParking(
+	run: AsyncTmuxRunner = runTmux,
+): Promise<void> {
+	const sessions = await runLayoutCommand(
+		['list-sessions', '-F', '#{session_name}'],
+		run,
+	);
+	for (const name of sessions.stdout.split('\n')) {
+		if (!name.startsWith(PARKING_SESSION_PREFIX)) continue;
+		const pid = Number(name.slice(PARKING_SESSION_PREFIX.length));
+		if (!Number.isInteger(pid) || pid === process.pid || isPidAlive(pid))
+			continue;
+		await runLayoutCommand(
+			['kill-session', '-t', exactSessionTarget(name)],
+			run,
+		);
+	}
+}
+
+/** Where a split's pane joins the column: `cells` after the cut, below or right of `target`. */
+type SplitJoin = {
+	index: number;
+	across: boolean;
+	cells: number;
+	/** The split whose pane it is cut from, or null for the companion pane. */
+	target: number | null;
+};
+
+// The splits with a size come off the companion pane in the order they were
+// made, which rebuilds the arrangement they were asked for. The companion pane
+// is the grid's first cell. Each row comes off the one above it, then each
+// cell off the one left of it, the new pane taking the rest of the grid or of
+// the row.
+function splitJoins(
+	splits: CompanionSplit[],
+	plan: CompanionLayout,
+): SplitJoin[] {
+	const joins: SplitJoin[] = [];
+	const inGrid = new Map<string, number>();
+	for (const [index, placement] of plan.placements.entries()) {
+		if (placement.kind === 'grid')
+			inGrid.set(`${placement.row}:${placement.column}`, index);
+		else if (placement.kind === 'side')
+			joins.push({
+				index,
+				across: splits[index]!.split === 'right',
+				cells: placement.cells,
+				target: null,
+			});
+	}
+
+	const after = (lengths: number[]) =>
+		lengths.reduce((sum, length) => sum + length + 1, -1);
+	const cell = (row: number, column: number) =>
+		row === 0 && column === 0 ? null : inGrid.get(`${row}:${column}`)!;
+	for (let row = 1; row < plan.grid.length; row++)
+		joins.push({
+			index: cell(row, 0)!,
+			across: false,
+			cells: after(plan.grid.slice(row).map(each => each.height)),
+			target: cell(row - 1, 0),
+		});
+	for (const [row, {widths}] of plan.grid.entries())
+		for (let column = 1; column < widths.length; column++)
+			joins.push({
+				index: cell(row, column)!,
+				across: true,
+				cells: after(widths.slice(column)),
+				target: cell(row, column - 1),
+			});
+	return joins;
+}
+
+/**
+ * Shows `splits` laid out by `plan` in `frames`, one each, out of sight with
+ * their clients on the placeholder session. Every pane joins the column in one
+ * tmux call, which tmux draws as one change, and only then does each client
+ * move to its split's session, so each program is resized once, to its pane.
+ */
 async function showSplits(
 	companionViewerPaneId: string,
 	splits: CompanionSplit[],
-	targets: number[],
+	plan: CompanionLayout,
+	run: AsyncTmuxRunner,
+	{frames, leaving}: {frames: SplitFrame[]; leaving: SplitFrame[]},
+): Promise<void> {
+	if (splits.length === 0) {
+		await takeOut(leaving, run);
+		return;
+	}
+	const shown: ShownSplit[] = splits.map((split, index) => ({
+		name: split.name,
+		session: split.session,
+		split: split.split,
+		order: split.order,
+		paneId: frames[index]!.paneId,
+		tty: frames[index]!.tty,
+		size: null,
+		stored: split.size,
+	}));
+	const joinArgs = ({index, across, cells, target}: SplitJoin) => [
+		'join-pane',
+		'-d',
+		across ? '-h' : '-v',
+		'-l',
+		String(cells),
+		'-t',
+		target === null ? companionViewerPaneId : shown[target]!.paneId,
+		'-s',
+		shown[index]!.paneId,
+	];
+	const joins = splitJoins(splits, plan);
+	// The frames leave and join in one call, so main never fills the column.
+	const batch = await runLayoutCommand(
+		joinCommands([
+			...leaving.map(frame => breakOutArgs(frame)),
+			...joins.map(join => joinArgs(join)),
+		]),
+		run,
+	);
+	if (batch.error || batch.status !== 0) {
+		// A frame that exited stops the call where it stood. The ones after it
+		// go one at a time, and a split whose frame can't join gets a new one.
+		await takeOut(leaving, run);
+		const inColumn = await paneIdsIn(['-t', companionViewerPaneId], run);
+		for (const join of joins) {
+			const split = shown[join.index]!;
+			if (inColumn.has(split.paneId)) continue;
+			const result = await runLayoutCommand(joinArgs(join), run);
+			if (!result.error && result.status === 0) continue;
+			await killPane(split.paneId, run);
+			const [frame] = await startFrames(1, run);
+			if (!frame) throw new Error(`No frame for companion split ${split.name}`);
+			Object.assign(split, frame);
+			await run(joinArgs(join));
+		}
+	}
+
+	await clientsSized(companionViewerPaneId, shown, run);
+	const switched = await runEach(
+		[
+			...splits.map(split => viewerSessionArgs(split.session, split.name)),
+			...shown.map(split => [
+				'switch-client',
+				'-c',
+				split.tty,
+				'-t',
+				exactSessionTarget(split.session),
+			]),
+		],
+		run,
+		innerTmuxArgs,
+	);
+	for (const [index, split] of shown.entries()) {
+		if (switched[splits.length + index]) continue;
+		// Its client is gone: the frame starts again on the split's session.
+		await run([
+			'respawn-pane',
+			'-k',
+			'-t',
+			split.paneId,
+			frameHostCommand(nestedAttachCommand(split.session), split.name, 'close'),
+		]);
+		split.tty = '';
+	}
+
+	shownSplits.push(...shown);
+	await Promise.all(
+		shownSplits
+			.filter(split => !split.tty)
+			.map(async split => {
+				split.tty = await awaitViewerClientTty(split.paneId, run);
+			}),
+	);
+}
+
+// A frame resizes its nested client a moment after its pane is resized. A
+// client moved to its split before then would resize the split's program
+// to the frame's old size first.
+const CLIENT_RESIZE_WAIT_MS = 500;
+const CLIENT_RESIZE_POLL_MS = 15;
+
+/** Waits until each split's client is its pane's size inside the frame. */
+async function clientsSized(
+	companionViewerPaneId: string,
+	splits: ShownSplit[],
 	run: AsyncTmuxRunner,
 ): Promise<void> {
-	if (splits.length === 0) return;
-	// Features apply when a client attaches, so before the panes start.
+	const panes = await runLayoutCommand(
+		[
+			'list-panes',
+			'-t',
+			companionViewerPaneId,
+			'-F',
+			'#{pane_id} #{pane_width} #{pane_height}',
+		],
+		run,
+	);
+	const wanted = new Map<string, string>();
+	for (const line of panes.stdout.split('\n')) {
+		const [paneId, cols, rows] = line.split(' ');
+		const split = splits.find(each => each.paneId === paneId);
+		if (split)
+			wanted.set(
+				split.tty,
+				`${Number(cols) - PANE_FRAME_SIZE}x${Number(rows) - PANE_FRAME_SIZE}`,
+			);
+	}
+
+	const deadline = Date.now() + CLIENT_RESIZE_WAIT_MS;
+	while (Date.now() < deadline) {
+		const clients = await runLayoutCommand(
+			innerTmuxArgs([
+				'list-clients',
+				'-F',
+				'#{client_tty} #{client_width}x#{client_height}',
+			]),
+			run,
+		);
+		const sizes = new Map(
+			clients.stdout.split('\n').map(line => {
+				const [tty = '', size = ''] = line.split(' ');
+				return [tty, size] as const;
+			}),
+		);
+		if ([...wanted].every(([tty, size]) => sizes.get(tty) === size)) return;
+		await delay(CLIENT_RESIZE_POLL_MS);
+	}
+
+	log.debug('Companion split clients did not take their sizes in time');
+}
+
+/**
+ * Starts `count` frames in the parking session, each client on the
+ * placeholder session, and waits until each has its client. A frame resized
+ * before its renderer is up keeps its first size, so none is moved earlier.
+ */
+async function startFrames(
+	count: number,
+	run: AsyncTmuxRunner,
+): Promise<SplitFrame[]> {
+	if (count <= 0) return [];
+	// Features apply when a client attaches, so before the frames start.
 	await run(
 		innerTmuxArgs([
 			...frameTerminalFeaturesArgs(),
@@ -3326,41 +3662,46 @@ async function showSplits(
 			...FRAME_ESCAPE_TIME_ARGS,
 		]),
 	);
-	// Each split comes off the companion pane in the order it was made, which
-	// rebuilds the arrangement the splits were asked for.
-	for (const [index, split] of splits.entries()) {
-		await run(innerTmuxArgs(viewerSessionArgs(split.session, split.name)));
-		const output = await run([
-			'split-window',
-			'-d',
-			split.split === 'right' ? '-h' : '-v',
-			'-l',
-			String(targets[index]),
-			'-t',
-			companionViewerPaneId,
-			'-P',
-			'-F',
-			'#{pane_id}',
-			frameHostCommand(nestedAttachCommand(split.session), split.name, 'close'),
-		]);
-		const paneId = output.trim();
-		shownSplits.push({
-			name: split.name,
-			session: split.session,
-			split: split.split,
-			paneId,
-			tty: '',
-			size: null,
-			stored: split.size,
-		});
-	}
-
-	// The tty waits overlap, so several splits open as fast as one.
-	await Promise.all(
-		shownSplits.map(async split => {
-			split.tty = await awaitViewerClientTty(split.paneId, run);
-		}),
+	const command = frameHostCommand(
+		nestedAttachCommand(PARKING_PLACEHOLDER_SESSION),
+		'',
+		'close',
 	);
+	const output = await run(
+		joinCommands(
+			Array.from({length: count}, () => [
+				'new-window',
+				'-d',
+				'-t',
+				exactSessionTarget(parkingSession),
+				'-P',
+				'-F',
+				'#{pane_id}',
+				command,
+			]),
+		),
+	);
+	const paneIds = output.split('\n').filter(Boolean);
+	const frames = await Promise.all(
+		paneIds.map(async paneId => ({
+			paneId,
+			tty: await awaitViewerClientTty(paneId, run),
+		})),
+	);
+	for (const frame of frames) if (!frame.tty) await killPane(frame.paneId, run);
+	return frames.filter(frame => frame.tty);
+}
+
+/** The panes in `target`: a window's, or with `-s` a whole session's. */
+async function paneIdsIn(
+	target: string[],
+	run: AsyncTmuxRunner,
+): Promise<Set<string>> {
+	const result = await runLayoutCommand(
+		['list-panes', ...target, '-F', '#{pane_id}'],
+		run,
+	);
+	return new Set(result.stdout.split('\n').filter(Boolean));
 }
 
 async function innerSessionExistsAsync(
@@ -3378,25 +3719,7 @@ async function innerSessionExistsAsync(
 	}
 }
 
-/**
- * Display a message in a pane (for empty state)
- */
-export function displayMessageInPane(paneId: string, message: string): boolean {
-	// The companion viewer does not exist in the vertical layout.
-	if (!paneId) return false;
-	forgetViewerClient(paneId);
-	const result = spawnSync(
-		'tmux',
-		viewerStartArgs(paneId, viewerMessageCommand(message)),
-		{encoding: 'utf-8', timeout: 5000},
-	);
-	if (result.error || result.status !== 0) {
-		log.error(`Failed to display message in pane ${paneId}: ${result.stderr}`);
-		return false;
-	}
-	return true;
-}
-
+/** Show `message` in a viewer pane in place of a space. */
 export async function displayMessageInPaneAsync(
 	paneId: string,
 	message: string,
@@ -3404,6 +3727,7 @@ export async function displayMessageInPaneAsync(
 ): Promise<void> {
 	if (!paneId) return;
 	forgetViewerClient(paneId);
+
 	try {
 		await run(viewerStartArgs(paneId, viewerMessageCommand(message)));
 	} catch (err) {
@@ -3427,6 +3751,14 @@ function forgetViewerClient(paneId: string): void {
  */
 export function getCurrentlyViewingSpace(): string | null {
 	return currentlyViewingSpace;
+}
+
+/** After `issueKey`'s sessions were killed, so showing it again re-attaches. */
+export function forgetViewedSpace(issueKey: string): void {
+	if (currentlyViewingSpace !== issueKey) return;
+	currentlyViewingSpace = null;
+	agentViewerHasClient = false;
+	companionViewerHasClient = false;
 }
 
 /**
@@ -3480,7 +3812,12 @@ export async function rebuildLayout(
 	oldCompanionViewerPaneId: string,
 	run: AsyncTmuxRunner = runTmux,
 	snapshot?: WindowGeometry,
-): Promise<{layout: PaneLayout; geometry: WindowGeometry} | null> {
+	inputs?: LayoutInputs,
+): Promise<{
+	layout: PaneLayout;
+	geometry: WindowGeometry;
+	plan: PlannedLayout;
+} | null> {
 	try {
 		const before =
 			snapshot ?? parseWindowGeometry(await run(paneGeometryArgs(listPaneId)));
@@ -3520,7 +3857,10 @@ export async function rebuildLayout(
 		const cwd = process.cwd();
 
 		const {width: totalWidth, height: totalHeight} = windowDims;
-		const layout = calculateLayout(totalWidth, totalHeight);
+		const layout = planWindow(
+			{cols: totalWidth, rows: totalHeight},
+			inputs ?? storedLayoutInputs(),
+		);
 
 		log.info(
 			`Rebuilding layout: ${totalWidth}x${totalHeight}, mode=${layout.direction}`,
@@ -3529,7 +3869,7 @@ export async function rebuildLayout(
 		let agentViewerPaneId: string;
 		let companionViewerPaneId = '';
 
-		if (layout.direction === 'vertical') {
+		if (layout.stacked) {
 			// VERTICAL: list on top, agent below
 			const agentResult = await runLayoutCommand(
 				[
@@ -3562,7 +3902,8 @@ export async function rebuildLayout(
 		} else {
 			// HORIZONTAL: list | claude | companion
 			const rightPortionWidth =
-				(layout.agentWidth ?? 40) + (layout.companionWidth ?? 0) + 1;
+				layout.agentWidth +
+				(layout.companionWidth === null ? 0 : layout.companionWidth + 1);
 
 			const agentResult = await runLayoutCommand(
 				[
@@ -3589,7 +3930,7 @@ export async function rebuildLayout(
 			}
 			agentViewerPaneId = agentResult.stdout.trim();
 
-			if ((layout.companionWidth ?? 0) >= MIN_COMPANION_WIDTH) {
+			if (layout.companionWidth !== null) {
 				const companionResult = await runLayoutCommand(
 					[
 						'split-window',
@@ -3634,6 +3975,7 @@ export async function rebuildLayout(
 		return {
 			layout: layoutPanes,
 			geometry: await recordPaneSampleAsync(layoutPanes, run),
+			plan: layout,
 		};
 	} catch (err) {
 		log.error(
@@ -3649,7 +3991,8 @@ async function relayoutGeometry(
 	run: AsyncTmuxRunner,
 	geometry: WindowGeometry,
 	spaceWidth: typeof spaceCompanionWidth,
-): Promise<WindowGeometry | null> {
+	inputs: LayoutInputs,
+): Promise<{geometry: WindowGeometry; plan: PlannedLayout} | null> {
 	const {listPaneId, agentViewerPaneId} = layout;
 	try {
 		const windowDims = geometry.window;
@@ -3695,7 +4038,7 @@ async function relayoutGeometry(
 		// that width is dropped once anything is dragged or a space sets its own
 		// companion width. Pinning the other side keeps it where it was instead
 		// of jumping to its derived width.
-		if (getConfiguredPaneWidths().claude !== undefined) {
+		if (inputs.paneWidths.claude !== undefined) {
 			if (railWidthOverride !== previousRail)
 				companionWidthOverride ??= measuredCompanionWidth;
 			if (companionWidthOverride !== previousCompanion || spaceWidth)
@@ -3714,7 +4057,7 @@ async function relayoutGeometry(
 			);
 		}
 
-		const sizes = calculateLayout(totalWidth, totalHeight);
+		const sizes = planWindow({cols: totalWidth, rows: totalHeight}, inputs);
 
 		log.info(
 			`Relayout: ${totalWidth}x${totalHeight}, mode=${sizes.direction}` +
@@ -3724,12 +4067,9 @@ async function relayoutGeometry(
 					: `, companion=${companionWidthOverride}`),
 		);
 
-		if (sizes.direction === 'vertical') {
+		if (sizes.stacked) {
 			// Vertical: resize list pane height, claude gets remainder
-			if (
-				sizes.listHeight !== undefined &&
-				sizes.listHeight !== measuredRail.rows
-			) {
+			if (sizes.listHeight !== measuredRail.rows) {
 				resizeAttempted = true;
 				const result = await runLayoutCommand(
 					['resize-pane', '-t', listPaneId, '-y', String(sizes.listHeight)],
@@ -3742,8 +4082,7 @@ async function relayoutGeometry(
 			}
 		} else {
 			// Horizontal: resize list width and companion width, claude gets remainder
-			const resizeRail =
-				sizes.listWidth !== undefined && sizes.listWidth !== measuredRailWidth;
+			const resizeRail = sizes.listWidth !== measuredRailWidth;
 			if (resizeRail) {
 				resizeAttempted = true;
 				const result = await runLayoutCommand(
@@ -3760,7 +4099,6 @@ async function relayoutGeometry(
 			// may hold splits beside main, and it takes what the agent leaves.
 			if (
 				measuredCompanionWidth !== null &&
-				sizes.agentWidth !== undefined &&
 				(resizeRail ||
 					sizes.agentWidth !== paneGeometry(geometry, agentViewerPaneId).cols)
 			) {
@@ -3792,7 +4130,7 @@ async function relayoutGeometry(
 			await syncCompanionSplits(layout, shownSplitsSpace, {run});
 
 		log.info('Relayout completed successfully');
-		return measured;
+		return {geometry: measured, plan: sizes};
 	} catch (err) {
 		log.error(
 			'Failed to relayout panes',
@@ -3806,11 +4144,14 @@ export async function reconcilePaneLayout(
 	layout: PaneLayout,
 	zoomed: boolean,
 	run: AsyncTmuxRunner = runTmux,
+	given?: LayoutInputs,
 ): Promise<{
 	layout: PaneLayout;
 	dimensions: {rows: number; cols: number};
-	/** The narrow layout: rail across the top, agent below, no companion. */
-	stacked: boolean;
+	/** What the layout was built to, or what it would be once unzoomed. */
+	plan: PlannedLayout;
+	/** The window as the layout left it. */
+	geometry: WindowGeometry;
 }> {
 	// Captured before any await: the selection can change while this waits on
 	// tmux, and a drag belongs to the space that was showing.
@@ -3824,33 +4165,41 @@ export async function reconcilePaneLayout(
 			await run(paneGeometryArgs(layout.listPaneId)),
 		);
 	}
-	const stacked = geometry.window.width < NARROW_SCREEN_THRESHOLD;
+	const inputs = given ?? storedLayoutInputs();
+	let plan = planWindow(
+		{cols: geometry.window.width, rows: geometry.window.height},
+		inputs,
+	);
 	if (!zoomed) {
 		const vertical =
 			paneGeometry(geometry, layout.listPaneId).cols === geometry.window.width;
-		if (vertical !== stacked) {
+		if (vertical !== plan.stacked) {
 			const rebuilt = await rebuildLayout(
 				layout.listPaneId,
 				layout.agentViewerPaneId,
 				layout.companionViewerPaneId,
 				run,
 				geometry,
+				inputs,
 			);
 			if (!rebuilt) throw new Error('Failed to rebuild pane layout');
-			({layout, geometry} = rebuilt);
+			({layout, geometry, plan} = rebuilt);
 		} else {
-			const measured = await relayoutGeometry(
+			const relaid = await relayoutGeometry(
 				layout,
 				run,
 				geometry,
 				spaceWidth,
+				inputs,
 			);
-			if (!measured) throw new Error('Failed to resize pane layout');
-			geometry = measured;
+			if (!relaid) throw new Error('Failed to resize pane layout');
+			({geometry, plan} = relaid);
 		}
+
+		await setInnerDefaultSize(geometry, layout.agentViewerPaneId, run);
 	}
 	const {cols, rows} = paneGeometry(geometry, layout.listPaneId);
-	return {layout, dimensions: {cols, rows}, stacked};
+	return {layout, dimensions: {cols, rows}, plan, geometry};
 }
 
 function existingDirectory(identity: SpaceIdentity): string | null {
@@ -3904,10 +4253,14 @@ export async function getMainWorktreeInfo(): Promise<{
 		//   branch refs/heads/master
 		//
 		// The first block is always the main worktree.
-		const {stdout} = await execAsync('git worktree list --porcelain', {
-			encoding: 'utf-8',
-			timeout: 5000,
-		});
+		const {stdout} = await execFileAsync(
+			'git',
+			['worktree', 'list', '--porcelain'],
+			{
+				encoding: 'utf-8',
+				timeout: 5000,
+			},
+		);
 
 		const lines = stdout.split('\n');
 		let path: string | null = null;
@@ -3937,71 +4290,58 @@ export async function getMainWorktreeInfo(): Promise<{
 	}
 }
 
-/**
- * Pre-trust a directory for Claude Code by writing hasTrustDialogAccepted
- * to ~/.claude.json. Without this, every new worktree directory triggers
- * a "do you trust this folder?" prompt that blocks the interactive session.
- *
- * This trust dialog was introduced in Claude Code v2.1.53 for directories
- * with risky project settings (e.g. .claude/commands/ with Bash tool access).
- */
-export function pretrustDirectoryForClaude(
-	worktreePath: string,
-	configPath?: string,
-): void {
-	const resolvedConfigPath =
-		configPath ??
-		process.env['PAPPARDELLE_CLAUDE_CONFIG_PATH'] ??
-		join(homedir(), '.claude.json');
-	try {
-		let config: Record<string, unknown> = {};
-		try {
-			config = JSON.parse(readFileSync(resolvedConfigPath, 'utf-8'));
-		} catch {
-			// File doesn't exist or is invalid JSON - start fresh
-		}
-
-		const projects = (config['projects'] ?? {}) as Record<
-			string,
-			Record<string, unknown>
-		>;
-		if (!projects[worktreePath]) {
-			projects[worktreePath] = {};
-		}
-		if (!projects[worktreePath]!['hasTrustDialogAccepted']) {
-			projects[worktreePath]!['hasTrustDialogAccepted'] = true;
-			config['projects'] = projects;
-			writeFileSync(
-				resolvedConfigPath,
-				JSON.stringify(config, null, 2),
-				'utf-8',
-			);
-			log.info(`Pre-trusted directory for Claude: ${worktreePath}`);
-		}
-	} catch (err) {
-		log.warn(
-			`Failed to pre-trust directory for Claude: ${worktreePath}`,
-			err instanceof Error ? err : undefined,
-		);
-	}
+function launchContext(): LaunchContext {
+	return {
+		backend: 'tmux',
+		mainRepoRoot: mainRepoRootIfKnown,
+		worktreePath: getWorktreePath,
+	};
 }
 
-/**
- * The session environment for a space the TUI makes itself. A failure to find
- * the main checkout must not stop the session: the hook can still work it out.
- */
-function spaceSessionEnvArgs(
-	issueKey: string,
-	repoName = getRepoName(),
-): string[] {
-	let mainRepoRoot: string | undefined;
-	try {
-		mainRepoRoot = getMainRepoRoot();
-	} catch {
-		// Leave it unset
-	}
+function spaceRef(issueKey: string): SpaceRef {
+	return {repo: getRepoName(), key: issueKey};
+}
 
-	return buildSessionEnvArgs(issueKey, repoName, mainRepoRoot);
+/** Starts a space's agent as `inputs` say, preparing it only when it must start. */
+export function agentStartPolicy(
+	issueKey: string,
+	inputs: AgentLaunchInputs,
+): StartPolicy {
+	return {
+		kind: 'start',
+		prepare: async () =>
+			prepareAgentLaunch(spaceRef(issueKey), inputs, {
+				...launchContext(),
+				states: spaceState(),
+			}),
+	};
+}
+
+export function companionStartPolicy(
+	issueKey: string,
+	inputs: CompanionLaunchInputs,
+): StartPolicy {
+	return {
+		kind: 'start',
+		prepare: async () =>
+			prepareCompanionLaunch(spaceRef(issueKey), inputs, launchContext()),
+	};
+}
+
+/** What the stores this process was bound to remember of `issueKey`'s launches. */
+export function storedLaunch(issueKey: string): StoredLaunch {
+	return storedLaunchOf(issueKey, {
+		spaceState: spaceState(),
+		agentSessions: agentSessions(),
+	});
+}
+
+/** `new-session`'s `-e` flags for a launch's env. */
+export function envFlags(env: Readonly<Record<string, string>>): string[] {
+	return Object.entries(env).flatMap(([name, value]) => [
+		'-e',
+		`${name}=${value}`,
+	]);
 }
 
 const STARTUP_GATE_OPTION = '@pappardelle_startup_gate';
@@ -4048,6 +4388,7 @@ async function attachStartupMonitor(
 	issueKey: string,
 	session: string,
 	run: AsyncTmuxRunner,
+	launch?: PaneLaunch,
 ): Promise<void> {
 	const done = startupTrace.current?.begin('monitor-ready');
 	try {
@@ -4056,6 +4397,7 @@ async function attachStartupMonitor(
 			session,
 			statusSocket(),
 			run,
+			launch?.monitorTokenFile,
 		);
 		done?.(pane && !pane.dead ? 'ok' : 'unavailable');
 	} catch (error) {
@@ -4127,112 +4469,57 @@ async function resumeAgentSession(
 	}
 }
 
-async function resumeHeldBackAgent(
-	issueKey: string,
-	sessionName: string,
-	run: AsyncTmuxRunner,
-): Promise<boolean> {
-	const resumed = await resumeAgentSession(issueKey, sessionName, run);
-	if (resumed === 'absent') reportHeldBack(issueKey);
-	return resumed === 'resumed';
-}
-
-async function resumeHeldBackCompanion(
-	issueKey: string,
-	sessionName: string,
-	run: AsyncTmuxRunner,
-): Promise<boolean> {
-	const exists = await innerSessionExistsAsync(sessionName, run);
-	if (!exists) reportHeldBack(issueKey);
-	return exists;
-}
-
 /**
- * Create an agent session for an issue if it doesn't exist
- * Returns true if session exists or was created successfully
+ * Start a space's agent session unless one is already there.
  *
  * The session outlives the agent: a login shell takes over the pane when the
  * agent exits (see buildShellLaunchArgs).
  */
 export async function ensureAgentSession(
 	issueKey: string,
-	explicitWorktreePath?: string,
-	skipPermissions = false,
+	policy: StartPolicy,
 	run: AsyncTmuxRunner = runTmux,
-	agentProfile: ResolvedAgentProfile = DEFAULT_RESOLVED_AGENT_PROFILE,
-	sessionId?: string,
-	launch?: AgentLaunch,
-): Promise<boolean> {
-	const traceDone = startupTrace.current?.begin('agent-session');
+): Promise<EnsureOutcome> {
+	// A held-back space only picks up what is already running.
+	const traceDone =
+		policy.kind === 'start'
+			? startupTrace.current?.begin('agent-session')
+			: undefined;
 	const identity = storedIdentity(issueKey);
 	if (!identity) {
 		traceDone?.('failed');
-		return false;
+		return {kind: 'failed', reason: `${issueKey} has no stored session names`};
 	}
 
 	const sessionName = identity.tmux.agentSession;
 	const resumed = await resumeAgentSession(issueKey, sessionName, run);
 	if (resumed !== 'absent') {
 		traceDone?.(resumed === 'failed' ? 'failed' : undefined);
-		return resumed === 'resumed';
+		return resumed === 'resumed'
+			? {kind: 'running'}
+			: {kind: 'failed', reason: `could not resume ${sessionName}`};
 	}
 
-	const worktreePath = explicitWorktreePath ?? existingDirectory(identity);
-	if (!worktreePath) {
-		log.warn(`Cannot create agent session for ${issueKey}: no worktree found`);
+	if (policy.kind === 'existing-only') {
+		reportHeldBack(issueKey, policy.because);
+		return {kind: 'held-back'};
+	}
+
+	const prepared = await policy.prepare();
+	if (prepared.kind === 'failed') {
+		log.warn(`Cannot create agent session for ${issueKey}: ${prepared.reason}`);
 		traceDone?.('failed');
-		return false;
+		return prepared;
 	}
 
-	// Pre-trust the worktree directory so Claude doesn't ask "do you trust this
-	// folder?" — a Claude Code behavior, skipped for other agents.
-	if (agentProfile.isClaude) {
-		pretrustDirectoryForClaude(worktreePath);
-	}
-
-	if (launch?.rules) {
-		try {
-			await installAgentRules(agentProfile.command, worktreePath);
-		} catch (err) {
-			log.warn(
-				`Could not write the companion rules for ${issueKey}: ${err instanceof Error ? err.message : String(err)}`,
-			);
-		}
-	}
-
+	const {launch} = prepared;
 	// Native agents report at startup, before an ungated monitor could attach.
 	const gate = `pappardelle-status-${randomUUID()}`;
-	const launchArgs = [
-		'/bin/sh',
-		'-c',
-		'tmux "$1" "$2" wait-for "$3"; shift 3; exec "$@"',
-		'sh',
-		...innerTmuxArgs([]),
-		gate,
-		...buildShellLaunchArgs(
-			buildAgentResumeCommand(
-				issueKey,
-				skipPermissions,
-				agentProfile,
-				sessionId,
-				launch,
-			),
-			true,
-		),
-	];
-
-	// Without it the agent's hook records no session ids, which costs less
-	// than not starting the agent.
-	await spaceState()
-		.write(issueKey, {
-			agentProfile: {name: agentProfile.name, isClaude: agentProfile.isClaude},
-		})
-		.catch((error: unknown) => {
-			log.warn(
-				`Could not record the agent profile of ${issueKey}`,
-				error instanceof Error ? error : undefined,
-			);
-		});
+	const resume = requireResumePanes().prepare(
+		identity,
+		{kind: 'agent'},
+		launch.cwd,
+	);
 	try {
 		await run(
 			innerTmuxArgs([
@@ -4241,10 +4528,15 @@ export async function ensureAgentSession(
 				'-s',
 				sessionName,
 				'-c',
-				tmuxFormatLiteral(worktreePath),
-				...spaceSessionEnvArgs(issueKey),
-				...buildAgentSessionEnvArgs(agentProfile.env),
-				...launchArgs,
+				tmuxFormatLiteral(launch.cwd),
+				...envFlags(launch.env),
+				'/bin/sh',
+				'-c',
+				'tmux "$1" "$2" wait-for "$3"; shift 3; exec "$@"',
+				'sh',
+				...innerTmuxArgs([]),
+				gate,
+				...launchArgv(launch, launchFiles(resume)),
 				';',
 				'set-option',
 				'-t',
@@ -4254,41 +4546,45 @@ export async function ensureAgentSession(
 				...hideStatusBarArgs(sessionName),
 				...INNER_SERVER_KEEP_ALIVE_ARGS,
 			]),
-		);
+		).catch(async (error: unknown) => {
+			await requireResumePanes().finish(identity, resume, false);
+			throw error;
+		});
+		// Before the gate opens, so the monitor's first save finds its token.
+		await requireResumePanes().finish(identity, resume, true);
 		try {
-			await attachStartupMonitor(issueKey, sessionName, run);
+			await attachStartupMonitor(issueKey, sessionName, run, resume);
 		} finally {
 			await releaseStartupGate(sessionName, run, gate);
 		}
 
 		log.info(
-			`Created agent session: ${sessionName} (agent profile: ${agentProfile.name})`,
+			`Created agent session: ${sessionName} (agent profile: ${spaceState().read(issueKey)?.agentProfile?.name})`,
 		);
 		traceDone?.();
-		return true;
+		return {kind: 'started'};
 	} catch (err) {
 		log.error(
 			`Failed to create agent session for ${issueKey}`,
 			err instanceof Error ? err : undefined,
 		);
 		traceDone?.('failed');
-		return false;
+		return {kind: 'failed', reason: String(err)};
 	}
 }
 
 /**
- * `new-session` for a space's companion or one of its splits. An empty command
- * means "leave a plain shell". The default command carries
- * GIT_OPTIONAL_LOCKS=0, which keeps the git UI from acquiring locks for
- * read-only ops like `git status`, avoiding contention with Claude's
- * concurrent git calls. Custom commands run verbatim.
+ * `new-session` for a space's companion or one of its splits. An empty argv
+ * leaves a plain shell. The default command carries GIT_OPTIONAL_LOCKS=0,
+ * which keeps the git UI from acquiring locks for read-only ops like
+ * `git status`, avoiding contention with Claude's concurrent git calls. Custom
+ * commands run verbatim.
  */
 function companionSessionArgs(
-	issueKey: string,
 	sessionName: string,
-	cwd: string,
-	command: string,
-	repoName?: string,
+	identity: SpaceIdentity,
+	launch: PreparedLaunch,
+	resume: PaneLaunch | undefined,
 ): string[] {
 	return [
 		'new-session',
@@ -4296,12 +4592,103 @@ function companionSessionArgs(
 		'-s',
 		sessionName,
 		'-c',
-		tmuxFormatLiteral(cwd),
-		...spaceSessionEnvArgs(issueKey, repoName),
-		...(command.trim() === '' ? [] : buildShellLaunchArgs(command)),
+		tmuxFormatLiteral(launch.cwd),
+		...envFlags(launch.env),
+		...companionLaunchArgs(launch.command, launchFiles(resume)),
+		...(resume
+			? [
+					';',
+					...requireResumePanes().monitorPipeArgs(
+						identity.key,
+						identity.repo,
+						exactSessionTarget(sessionName),
+						resume,
+					),
+				]
+			: []),
 		...hideStatusBarArgs(sessionName),
 		...INNER_SERVER_KEEP_ALIVE_ARGS,
 	];
+}
+
+// terminal-browser sends its frames as files itself, and finds its own tmux
+// pane by the tty it runs on, which under the proxy would be the proxy's.
+const UNPROXIED_PROGRAMS = new Set(['terminal-browser']);
+
+function programOf(command: string): string {
+	const words = command.trim().split(/\s+/);
+	const program = words.find(word => !/^[A-Za-z_]\w*=/.test(word)) ?? '';
+	return program.split('/').at(-1) ?? '';
+}
+
+/**
+ * How a companion pane runs `command`: under the graphics proxy, which turns
+ * the images a program draws into file uploads before the inner tmux parses
+ * them. An empty command leaves a login shell, under the proxy too.
+ */
+export function companionLaunchArgs(
+	command: string,
+	files: PaneLaunchFiles = {},
+): string[] {
+	const launch = buildShellLaunchArgs(command, false, files);
+	if (UNPROXIED_PROGRAMS.has(programOf(command))) return launch;
+	return [
+		...internalEntryCommand('--internal-graphics-proxy', 'graphics-proxy-cli'),
+		'--',
+		...launch,
+	];
+}
+
+// Whether this TUI's terminal reads image uploads from files. Each frame is
+// told on its command line, as asking tmux from twelve frames starting at
+// once took them seconds.
+let terminalReadsFiles = false;
+
+export function frameGraphicsFlags(): string[] {
+	return terminalReadsFiles ? [FRAME_GRAPHICS_FILES_FLAG] : [];
+}
+
+/** Tells companion programs whether the user's terminal draws Kitty graphics. */
+export async function prepareCompanionGraphics(
+	run: AsyncTmuxRunner = runTmux,
+): Promise<void> {
+	try {
+		const terminal = await outerTerminal(run);
+		terminalReadsFiles =
+			drawsKittyGraphics(terminal) && !isRemoteTerminal(process.env);
+		// After a reboot no space has started the inner server yet, and the
+		// sessions they start must find the environment already there.
+		await run(
+			innerTmuxArgs([
+				'start-server',
+				...INNER_SERVER_KEEP_ALIVE_ARGS,
+				';',
+				...joinCommands(graphicsEnvironmentArgs(terminal, process.env)),
+			]),
+		);
+	} catch (error) {
+		log.warn(`Cannot prepare companion graphics: ${String(error)}`);
+	}
+}
+
+/**
+ * The terminal a user's tmux client on this TUI's session runs in. This
+ * process's own control client is a client too, with no terminal.
+ */
+async function outerTerminal(run: AsyncTmuxRunner): Promise<OuterTerminal> {
+	const pane = process.env['TMUX_PANE'];
+	const clients = await run([
+		'list-clients',
+		...(pane ? ['-t', pane] : []),
+		'-F',
+		'#{client_control_mode}\t#{client_termtype}\t#{client_termname}',
+	]);
+	const [, type = '', name = ''] =
+		clients
+			.split('\n')
+			.map(line => line.split('\t'))
+			.find(([control]) => control === '0') ?? [];
+	return {type, name};
 }
 
 export type CreateSplitResult =
@@ -4322,11 +4709,19 @@ export function createCompanionSplit(
 		size?: PaneWidth;
 		order?: number;
 	},
-	options: {runner?: OuterTmuxRunner} = {},
+	options: {
+		runner?: OuterTmuxRunner;
+		restore?: boolean;
+		/**
+		 * Keep the command for a restart. A configured split comes back from
+		 * the config instead, so one removed from it stays gone.
+		 */
+		remember?: boolean;
+	} = {},
 ): CreateSplitResult {
 	const runner = options.runner ?? defaultInnerTmuxRunner;
 	const failure = (args: string[], result: ReturnType<OuterTmuxRunner>) =>
-		`tmux ${args[0]} failed: ${result.stderr?.trim() || result.error?.message || `exit ${result.status}`}`;
+		`tmux ${args[0]} failed: ${tmuxFailure(result)}`;
 	const main = identity.tmux.companionSession;
 	const pathArgs = [
 		'display-message',
@@ -4339,80 +4734,103 @@ export function createCompanionSplit(
 	if (cwd.error || cwd.status !== 0)
 		return {ok: false, reason: failure(pathArgs, cwd)};
 	const session = splitSessionName(main, split.name);
+	const startDir = cwd.stdout.trim();
+	const pane = {kind: 'split', name: split.name} as const;
+	const resume = requireResumePanes().prepare(
+		identity,
+		pane,
+		startDir,
+		options.restore,
+	);
+	const order = split.order ?? Date.now();
 	const createArgs = [
 		...companionSessionArgs(
-			identity.key,
 			session,
-			cwd.stdout.trim(),
-			split.command,
-			identity.repo,
+			identity,
+			companionLaunch(
+				{repo: identity.repo, key: identity.key},
+				startDir,
+				split.command,
+				launchContext(),
+			),
+			resume,
 		),
 		';',
 		...splitOptionArgs(session, 'split', split.split),
 		';',
-		...splitOptionArgs(session, 'order', split.order ?? Date.now()),
+		...splitOptionArgs(session, 'order', order),
 		...(split.size === undefined
 			? []
 			: [';', ...splitOptionArgs(session, 'size', split.size)]),
 	];
 	const created = runner(createArgs);
-	if (created.error || created.status !== 0)
-		return {ok: false, reason: failure(createArgs, created)};
+	const ok = !created.error && created.status === 0;
+	void requireResumePanes().finish(identity, resume, ok, {
+		split: split.split,
+		size: split.size ?? null,
+		order,
+		command: options.remember === false ? null : split.command,
+	});
+	if (!ok) return {ok: false, reason: failure(createArgs, created)};
 	return {ok: true, session};
 }
 
 /**
- * Create a companion session for an issue if it doesn't exist
- * Returns true if session exists or was created successfully
+ * Start a space's companion session unless one is already there.
  *
- * Like claude sessions, a login shell takes over the pane when the command
- * exits.
- *
- * `companionCommand` is the shell command run in the pane — defaults to gitui
- * (see DEFAULT_COMPANION_COMMAND) and is overridable via the `companion_command`
- * config field. An empty/whitespace-only command leaves a plain shell.
+ * Like the agent's, a login shell takes over the pane when the command exits.
  */
 export async function ensureCompanionSession(
 	issueKey: string,
-	explicitWorktreePath?: string,
-	companionCommand: string = DEFAULT_COMPANION_COMMAND,
+	policy: StartPolicy,
 	run: AsyncTmuxRunner = runTmux,
-): Promise<boolean> {
-	const traceDone = startupTrace.current?.begin('companion-session');
+): Promise<EnsureOutcome> {
+	// A held-back space only picks up what is already running.
+	const traceDone =
+		policy.kind === 'start'
+			? startupTrace.current?.begin('companion-session')
+			: undefined;
 	const identity = storedIdentity(issueKey);
 	if (!identity) {
 		traceDone?.('failed');
-		return false;
+		return {kind: 'failed', reason: `${issueKey} has no stored session names`};
 	}
 
 	const sessionName = identity.tmux.companionSession;
-
-	// Already exists on the inner socket?
 	if (await innerSessionExistsAsync(sessionName, run)) {
 		traceDone?.();
-		return true;
+		return {kind: 'running'};
 	}
 
-	const worktreePath = explicitWorktreePath ?? existingDirectory(identity);
-	if (!worktreePath) {
+	if (policy.kind === 'existing-only') {
+		reportHeldBack(issueKey, policy.because);
+		return {kind: 'held-back'};
+	}
+
+	const prepared = await policy.prepare();
+	if (prepared.kind === 'failed') {
 		log.warn(
-			`Cannot create companion session for ${issueKey}: no worktree found`,
+			`Cannot create companion session for ${issueKey}: ${prepared.reason}`,
 		);
 		traceDone?.('failed');
-		return false;
+		return prepared;
 	}
 
+	const resume = requireResumePanes().prepare(
+		identity,
+		{kind: 'main'},
+		prepared.launch.cwd,
+	);
 	try {
 		await run(
 			innerTmuxArgs(
-				companionSessionArgs(
-					issueKey,
-					sessionName,
-					worktreePath,
-					companionCommand,
-				),
+				companionSessionArgs(sessionName, identity, prepared.launch, resume),
 			),
-		);
+		).catch(async (error: unknown) => {
+			await requireResumePanes().finish(identity, resume, false);
+			throw error;
+		});
+		await requireResumePanes().finish(identity, resume, true);
 
 		// `pappardelle companion` addresses panes by name; the first one is main.
 		// It names main itself when this fails, so the failure doesn't matter.
@@ -4428,13 +4846,13 @@ export async function ensureCompanionSession(
 		).catch(() => undefined);
 		log.info(`Created companion session: ${sessionName}`);
 		traceDone?.();
-		return true;
+		return {kind: 'started'};
 	} catch (err) {
 		log.error(
 			`Failed to create companion session for ${issueKey}`,
 			err instanceof Error ? err : undefined,
 		);
 		traceDone?.('failed');
-		return false;
+		return {kind: 'failed', reason: String(err)};
 	}
 }

@@ -1,17 +1,26 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {teardown} from './teardown.ts';
 
-/** The part of an ava test context the test helpers use. */
-export type Teardown = {teardown(fn: () => void | Promise<void>): unknown};
+/**
+ * Names the test file, so a directory the run's leak check finds left behind
+ * says which file made it, even when late work made it again after removal.
+ * Cut short, as the status socket inside must stay under the unix socket
+ * path limit.
+ */
+export function stateDirPrefix(): string {
+	const file = path.basename(Bun.main, '.test.ts').slice(0, 24);
+	return path.join(os.tmpdir(), `papp-test-state-${file}-`);
+}
 
 /**
  * Resolved through symlinks, since on macOS the temp dir is reached through
  * one and paths a subprocess reports back come out resolved.
  */
-export function tempDir(t: Teardown, prefix: string): string {
+export function tempDir(prefix: string): string {
 	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-	t.teardown(() => {
+	teardown(() => {
 		// A daemon or child a test started can still be writing as it ends.
 		fs.rmSync(dir, {
 			recursive: true,

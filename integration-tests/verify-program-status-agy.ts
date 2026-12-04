@@ -4,8 +4,9 @@ import {existsSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {shellQuoteStatus} from '../source/program-status-monitor.ts';
-import {buildAgentSessionEnvArgs} from '../source/spawn-env.ts';
-import {StatusHarness, until} from './program-status-harness.ts';
+import {agentSessionEnv} from '../source/spawn-env.ts';
+import {envFlags} from '../source/tmux.ts';
+import {StatusHarness, untilSeen} from './program-status-harness.ts';
 
 assert.ok(
 	process.argv.includes('--live'),
@@ -20,7 +21,10 @@ const session = `${agent}-status-live`;
 const reply = `${agent.toUpperCase()}_VERIFIED`;
 const task = `Return only the two parts ${agent.toUpperCase()}_ and VERIFIED joined together with no spaces. Do not use tools or inspect any files.`;
 const shellStartup = path.join(harness.root, 'shell-startup');
-writeFileSync(shellStartup, "PS1='PAPPARDELLE_FIXTURE_PROMPT> '\n");
+writeFileSync(
+	shellStartup,
+	String.raw`PS1='\[\033]133;A\007\]PAPPARDELLE_FIXTURE_PROMPT> '` + '\n',
+);
 
 function reports() {
 	const dir = path.join(harness.root, 'trace');
@@ -57,7 +61,7 @@ try {
 		harness.root,
 		'-e',
 		`HISTFILE=${path.join(harness.root, 'shell-history')}`,
-		...buildAgentSessionEnvArgs(),
+		...envFlags(agentSessionEnv()),
 		'/bin/bash',
 		'--noprofile',
 		'--rcfile',
@@ -72,7 +76,7 @@ try {
 		session,
 		args.map(value => shellQuoteStatus(value)).join(' '),
 	);
-	await until(
+	await untilSeen(
 		async () => {
 			const screen = await harness.screen(session);
 			if (
@@ -102,7 +106,7 @@ try {
 		undefined,
 		60000,
 	);
-	await until(
+	await untilSeen(
 		async () => {
 			const screen = await harness.screen(session);
 			if (
@@ -141,17 +145,17 @@ try {
 	await harness.tmux(['send-keys', '-t', `=${session}:`, '-l', '/exit']);
 	await delay(250);
 	await harness.tmux(['send-keys', '-t', `=${session}:`, 'Enter']);
-	await until(
+	await untilSeen(
 		async () => harness.screen(session),
 		screen => screen.trimEnd().endsWith('PAPPARDELLE_FIXTURE_PROMPT>'),
 		`${agent} returned to its fixture shell`,
 		30000,
 	);
 	await harness.expect(
-		'idle',
-		'CLI exit leaves idle status and responsive shell',
-		{source: 'osc', app: 'antigravity'},
-		'●',
+		'unknown',
+		'CLI exit clears native status and leaves responsive shell',
+		{source: 'osc'},
+		'?',
 	);
 	writeFileSync(
 		path.join(harness.root, `${agent}-verification.json`),

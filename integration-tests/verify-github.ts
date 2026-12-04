@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Local verification script for GitHubProvider against a real GitHub repo.
- * NOT an ava test — run manually with `bun integration-tests/verify-github.ts`
+ * NOT a unit test — run manually with `bun integration-tests/verify-github.ts`
  *
  * Must be run from inside a git repo with a GitHub remote.
  *
@@ -138,7 +138,7 @@ async function verifyOrderingForBranch(provider: GitHubProvider) {
 		return;
 	}
 
-	let expected = allPrs[0];
+	let expected = allPrs[0]!;
 	for (const current of allPrs) {
 		if (current.updatedAt > expected.updatedAt) {
 			expected = current;

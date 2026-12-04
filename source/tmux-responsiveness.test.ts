@@ -3,11 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {promisify} from 'node:util';
-import test from 'ava';
+import {test, expect} from 'bun:test';
+import {teardown} from '../test/helpers/teardown.ts';
 
-test('the subprocess runner keeps UI timers running while tmux is slow', async t => {
+test('the subprocess runner keeps UI timers running while tmux is slow', async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pappardelle-slow-tmux-'));
-	t.teardown(() => fs.rmSync(dir, {recursive: true, force: true}));
+	teardown(() => fs.rmSync(dir, {recursive: true, force: true}));
 	fs.writeFileSync(
 		path.join(dir, 'tmux'),
 		`#!/bin/sh
@@ -21,14 +22,20 @@ esac
 		{mode: 0o755},
 	);
 	const moduleUrl = new URL('tmux.ts', import.meta.url).href;
+	const attachUrl = new URL('../test/helpers/tmux-attach.ts', import.meta.url)
+		.href;
 	const script = `
-import {attachToSpace, initTmuxState} from ${JSON.stringify(moduleUrl)};
+import {initTmuxState} from ${JSON.stringify(moduleUrl)};
+import {attachToSpace} from ${JSON.stringify(attachUrl)};
 import {getRepoName} from ${JSON.stringify(new URL('config.ts', import.meta.url).href)};
+import {newSpaceIdentity} from ${JSON.stringify(new URL('space-identity.ts', import.meta.url).href)};
 import {createStateDaos} from ${JSON.stringify(new URL('state-daos.ts', import.meta.url).href)};
-initTmuxState(createStateDaos({repo: getRepoName(), stateDir: ${JSON.stringify(path.join(dir, 'state'))}, sqlite: false}));
+const daos = createStateDaos({repo: getRepoName(), stateDir: ${JSON.stringify(path.join(dir, 'state'))}});
+initTmuxState(daos);
+await daos.spaceIdentities.record(newSpaceIdentity({repo: getRepoName(), key: 'TEST-SLOW', worktreePath: '/w/TEST-SLOW', socket: 'pappardelle_inner'}));
 let ticks = 0;
 const timer = setInterval(() => ticks++, 10);
-const success = await attachToSpace('%1', '%2', 'TEST-SLOW', '%0');
+const success = await attachToSpace('%1', '%2', 'TEST-SLOW', '%0', undefined, undefined, {configLoad: {kind: 'missing'}});
 clearInterval(timer);
 console.log(JSON.stringify({success, ticks}));
 `;
@@ -44,9 +51,9 @@ console.log(JSON.stringify({success, ticks}));
 		},
 	);
 	const result = JSON.parse(stdout) as {success: boolean; ticks: number};
-	t.true(result.success);
-	t.true(
+	expect(result.success).toBe(true);
+	expect(
 		result.ticks >= 10,
 		`only ${result.ticks} UI ticks during slow tmux calls`,
-	);
+	).toBe(true);
 });

@@ -1,4 +1,4 @@
-// `pappardelle spaces`: every open space with its Claude status, cached rail
+// `pappardelle spaces`: every open space with its agent status, cached rail
 // state and recap, issue title, PR link and branch summary. The JSON keeps
 // the shape of the sous-chef's old gather-spaces.sh, which the board reads,
 // and adds title, prUrl and git.
@@ -7,12 +7,26 @@ import {execFile} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {promisify} from 'node:util';
-import type {ClaudeStatusDao} from './claude-status.ts';
+import {
+	statusInfo,
+	type ClaudeStatus,
+	type ClaudeStatusDao,
+	type StoredClaudeStatus,
+} from './claude-status.ts';
+import type {PappardelleConfig} from './config.ts';
+import type {AgentFacts, TerminalRuntime, TmuxDetails} from './backend-port.ts';
 import type {IssueMetaDao} from './issue-meta.ts';
+import type {ProgramStatusInfo} from './program-status.ts';
 import type {SpaceRegistryDao} from './space-registry.ts';
-import {claudeProjectDir, type SpaceStateDao} from './space-state.ts';
+import {
+	findSpaceTranscript,
+	resolveSpaceAgentKind,
+	type SpaceStateDao,
+} from './space-state.ts';
+import type {AgentSessionsDao} from './agent-sessions.ts';
 import type {SpaceIdentity, SpaceIdentityDao} from './space-identity.ts';
 import {getIssues} from './tracker.ts';
+import {mergeProgramStatus} from './workspace-status.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -51,7 +65,16 @@ export type SpaceEntry = {
 };
 
 export type SpacesReport =
-	| {totalSpaces: number; spaces: SpaceEntry[]; timestamp: number}
+	| {
+			totalSpaces: number;
+			spaces: SpaceEntry[];
+			timestamp: number;
+			/**
+			 * Why the terminal runtime could not be asked which agents run; each
+			 * status is then the hook's last record. Absent when it answered.
+			 */
+			runtimeUnavailable?: string;
+	  }
 	| {error: string; spaces: []};
 
 export interface SpacesDeps {
@@ -59,8 +82,12 @@ export interface SpacesDeps {
 	registry: Pick<SpaceRegistryDao, 'openSpaces'>;
 	spaceIdentities: Pick<SpaceIdentityDao, 'get'>;
 	claudeStatus: Pick<ClaudeStatusDao, 'readableKey' | 'readState'>;
+	runtime: Pick<TerminalRuntime, 'agents'>;
+	tmuxDetails: TmuxDetails | null;
 	spaceState: Pick<SpaceStateDao, 'read'>;
 	issueMeta: Pick<IssueMetaDao, 'read'>;
+	agentSessions?: Pick<AgentSessionsDao, 'read'>;
+	config?: PappardelleConfig | null;
 	home: string;
 	now?: number;
 	fetchTitles: (keys: string[]) => Promise<Map<string, string | null>>;
@@ -132,29 +159,65 @@ function spaceHolding(
 	return found?.key;
 }
 
-function newestJsonl(
-	projectDir: string,
-): {file: string; mtimeMs: number} | null {
-	let newest: {file: string; mtimeMs: number} | null = null;
-	let entries: string[];
-	try {
-		entries = fs.readdirSync(projectDir);
-	} catch {
-		return null;
-	}
+function oscStatusLabel(info: ProgramStatusInfo): ClaudeStatus {
+	switch (info.status) {
+		case 'blocked': {
+			return 'waiting_for_approval';
+		}
 
-	for (const name of entries) {
-		if (!name.endsWith('.jsonl')) continue;
-		const file = path.join(projectDir, name);
-		try {
-			const {mtimeMs} = fs.statSync(file);
-			if (!newest || mtimeMs > newest.mtimeMs) newest = {file, mtimeMs};
-		} catch {
-			// Removed between readdir and stat
+		case 'done':
+		case 'idle': {
+			return 'waiting_for_input';
+		}
+
+		case 'working': {
+			return info.tool ? 'running_tool' : 'processing';
+		}
+
+		case 'error':
+		case 'unknown': {
+			return info.status;
 		}
 	}
+}
 
-	return newest;
+function spaceStatusFields(
+	stored: StoredClaudeStatus,
+	facts: AgentFacts | null,
+): Pick<SpaceEntry, 'status' | 'currentTool' | 'lastUpdate' | 'sessionId'> {
+	const hook = stored.kind === 'state' ? stored.state : null;
+	if (facts?.reported?.authoritative) {
+		const {reported} = facts;
+		const merged = mergeProgramStatus(
+			hook ? statusInfo(hook) : null,
+			reported,
+		)!;
+		const status: ClaudeStatus =
+			reported.exited || facts.exited
+				? 'ended'
+				: hook?.status === 'ended' || hook?.status === 'compacting'
+					? hook.status
+					: oscStatusLabel(merged);
+		return {
+			status,
+			currentTool: status === 'ended' ? null : (merged.tool ?? null),
+			lastUpdate: hook
+				? Math.max(reported.updatedAt, hook.lastUpdate)
+				: reported.updatedAt,
+			...(hook ? {sessionId: hook.sessionId} : {}),
+		};
+	}
+
+	if (hook) {
+		return {
+			status: hook.status,
+			currentTool: hook.currentTool ?? null,
+			lastUpdate: hook.lastUpdate,
+			sessionId: hook.sessionId,
+		};
+	}
+
+	return {status: 'no_status'};
 }
 
 async function withTimeout<T>(
@@ -180,7 +243,7 @@ async function withTimeout<T>(
 export async function gatherSpaces(deps: SpacesDeps): Promise<SpacesReport> {
 	const {repoName, home} = deps;
 	const now = deps.now ?? Date.now();
-	let keys: string[] | null;
+	let keys: string[];
 	try {
 		keys = deps.registry.openSpaces();
 	} catch (error) {
@@ -191,8 +254,6 @@ export async function gatherSpaces(deps: SpacesDeps): Promise<SpacesReport> {
 			spaces: [],
 		};
 	}
-
-	if (!keys) return {error: 'No open spaces file found', spaces: []};
 
 	const identities = new Map<string, SpaceIdentity>();
 	for (const key of keys) {
@@ -214,24 +275,26 @@ export async function gatherSpaces(deps: SpacesDeps): Promise<SpacesReport> {
 		new Map<string, string | null>(),
 	);
 
+	const listed = await deps.runtime.agents(repoName);
+	const agents =
+		listed.kind === 'agents' ? listed.facts : new Map<string, AgentFacts>();
+
 	const entries = await Promise.all(
 		keys.map(async (name): Promise<SpaceEntry> => {
 			const entry: Partial<SpaceEntry> & {name: string} = {name};
+			const identity = identities.get(name);
+			const state = deps.spaceState.read(name);
+			const {kind} = resolveSpaceAgentKind(name, state, deps.config);
+			const stored =
+				kind === 'claude'
+					? await deps.claudeStatus.readState(
+							await deps.claudeStatus.readableKey(repoName, name),
+						)
+					: ({kind: 'none'} as const);
+			Object.assign(entry, spaceStatusFields(stored, agents.get(name) ?? null));
 
-			const stored = await deps.claudeStatus.readState(
-				await deps.claudeStatus.readableKey(repoName, name),
-			);
-			if (stored.kind === 'state') {
-				const {state} = stored;
-				entry.status = state.status;
-				entry.currentTool = state.currentTool ?? null;
-				entry.lastUpdate = state.lastUpdate;
-				if (entry.lastUpdate)
-					entry.minutesAgo = roundTenth((now - entry.lastUpdate) / 60_000);
-				entry.sessionId = state.sessionId;
-			} else {
-				entry.status = stored.kind === 'unreadable' ? 'unknown' : 'no_status';
-			}
+			if (entry.lastUpdate)
+				entry.minutesAgo = roundTenth((now - entry.lastUpdate) / 60_000);
 
 			const meta = deps.issueMeta.read(name);
 			if (meta) {
@@ -241,7 +304,6 @@ export async function gatherSpaces(deps: SpacesDeps): Promise<SpacesReport> {
 				};
 			}
 
-			const state = deps.spaceState.read(name);
 			if (state) {
 				for (const field of [
 					'pipeline',
@@ -257,26 +319,32 @@ export async function gatherSpaces(deps: SpacesDeps): Promise<SpacesReport> {
 
 			const prUrl = state?.prLinks?.at(-1)?.url ?? null;
 
-			const session = sessions.get(name);
-			if (session) {
-				entry.pid = session['pid'];
-				entry.worktreePath = session['cwd'];
+			if (kind === 'claude') {
+				const session = sessions.get(name);
+				if (session) {
+					entry.pid = session['pid'];
+					entry.worktreePath = session['cwd'];
+				}
 			}
 
-			const identity = identities.get(name);
 			const worktree = identity?.worktreePath ?? null;
-			const log =
-				worktree &&
-				newestJsonl(
-					claudeProjectDir(worktree, path.join(home, '.claude', 'projects')),
-				);
+			const log = await findSpaceTranscript({
+				issueKey: name,
+				worktreePath: worktree,
+				state,
+				agentSessions: deps.agentSessions,
+				config: deps.config,
+				home,
+			});
 			if (log) {
 				entry.conversationLog = log.file;
 				entry.logModified = log.mtimeMs / 1000;
 				entry.logMinutesAgo = roundTenth((now - log.mtimeMs) / 60_000);
 			}
 
-			entry.tmuxSession = identity?.tmux.agentSession ?? null;
+			entry.tmuxSession =
+				deps.tmuxDetails?.sessions({repo: repoName, key: name})?.agentSession ??
+				null;
 			entry.prUrl = prUrl;
 			entry.git =
 				worktree && fs.existsSync(worktree)
@@ -289,7 +357,14 @@ export async function gatherSpaces(deps: SpacesDeps): Promise<SpacesReport> {
 	);
 
 	entries.sort((a, b) => (b.lastUpdate ?? 0) - (a.lastUpdate ?? 0));
-	return {totalSpaces: keys.length, spaces: entries, timestamp: now};
+	return {
+		totalSpaces: keys.length,
+		spaces: entries,
+		timestamp: now,
+		...(listed.kind === 'unavailable'
+			? {runtimeUnavailable: listed.reason}
+			: {}),
+	};
 }
 
 async function git(cwd: string, args: string[]): Promise<string> {
@@ -365,50 +440,49 @@ function age(minutes: number | undefined): string {
 
 export function formatSpaces(report: SpacesReport): string {
 	if ('error' in report) return report.error;
-	if (report.spaces.length === 0) return 'No open spaces';
-	return report.spaces
-		.map(space => {
-			const recap = isRecord(space.recap) ? space.recap : {};
-			const title =
-				space.title ??
-				(typeof recap['customTitle'] === 'string' ? recap['customTitle'] : '');
-			const flags = [
-				space.git && space.git.ahead > 0 ? `+${space.git.ahead} commits` : '',
-				space.git && space.git.untracked > 0
-					? `+${space.git.untracked} new files`
-					: '',
-				space.pipeline === 'failing' ? '[pipeline red]' : '',
-				typeof space.unresolvedCommentCount === 'number' &&
-				space.unresolvedCommentCount > 0
-					? `[${space.unresolvedCommentCount} unresolved]`
-					: '',
-			];
-			return [space.name, space.status, age(space.minutesAgo), title, ...flags]
-				.filter(Boolean)
-				.join('  ');
-		})
-		.join('\n');
+	const notice =
+		report.runtimeUnavailable === undefined
+			? []
+			: [
+					`Could not ask the terminal runtime about the agents (${report.runtimeUnavailable}); each status is the hook's last record`,
+				];
+	if (report.spaces.length === 0)
+		return [...notice, 'No open spaces'].join('\n');
+	const lines = report.spaces.map(space => {
+		const recap = isRecord(space.recap) ? space.recap : {};
+		const title =
+			space.title ??
+			(typeof recap['customTitle'] === 'string' ? recap['customTitle'] : '');
+		const flags = [
+			space.git && space.git.ahead > 0 ? `+${space.git.ahead} commits` : '',
+			space.git && space.git.untracked > 0
+				? `+${space.git.untracked} new files`
+				: '',
+			space.pipeline === 'failing' ? '[pipeline red]' : '',
+			typeof space.unresolvedCommentCount === 'number' &&
+			space.unresolvedCommentCount > 0
+				? `[${space.unresolvedCommentCount} unresolved]`
+				: '',
+		];
+		return [space.name, space.status, age(space.minutesAgo), title, ...flags]
+			.filter(Boolean)
+			.join('  ');
+	});
+	return [...notice, ...lines].join('\n');
 }
 
-export async function runSpacesCommand(options: {
-	repoName: string;
-	registry: SpacesDeps['registry'];
-	spaceIdentities: SpacesDeps['spaceIdentities'];
-	claudeStatus: SpacesDeps['claudeStatus'];
-	spaceState: SpacesDeps['spaceState'];
-	issueMeta: SpacesDeps['issueMeta'];
-	home: string;
-	json: boolean;
-	out: (text: string) => void;
-}): Promise<number> {
+export async function runSpacesCommand(
+	options: Omit<
+		SpacesDeps,
+		'fetchTitles' | 'gitSummary' | 'now' | 'titleTimeoutMs'
+	> & {
+		json: boolean;
+		out: (text: string) => void;
+	},
+): Promise<number> {
+	const {json, out, ...deps} = options;
 	const report = await gatherSpaces({
-		repoName: options.repoName,
-		registry: options.registry,
-		spaceIdentities: options.spaceIdentities,
-		claudeStatus: options.claudeStatus,
-		spaceState: options.spaceState,
-		issueMeta: options.issueMeta,
-		home: options.home,
+		...deps,
 		async fetchTitles(keys) {
 			const issues = await getIssues(keys);
 			return new Map(
@@ -417,8 +491,6 @@ export async function runSpacesCommand(options: {
 		},
 		gitSummary: worktreeGitSummary,
 	});
-	options.out(
-		options.json ? JSON.stringify(report, null, 2) : formatSpaces(report),
-	);
-	return 0;
+	out(json ? JSON.stringify(report, null, 2) : formatSpaces(report));
+	return 'runtimeUnavailable' in report ? 1 : 0;
 }

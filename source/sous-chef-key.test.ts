@@ -1,28 +1,29 @@
+import {stateDbPath} from './state-db.ts';
 import {execFile, spawn} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {setTimeout as delay} from 'node:timers/promises';
 import {promisify} from 'node:util';
-import test, {type ExecutionContext} from 'ava';
+import {test, expect} from 'bun:test';
+import {teardown} from '../test/helpers/teardown.ts';
+import {testState} from '../test/helpers/state.ts';
+import {until, untilValue, watcherReady} from '../test/helpers/wait.ts';
 import {installSousChefKey} from './tmux.ts';
-import {
-	getHighlightFilePath,
-	highlightWriteCommand,
-	parseHighlightTarget,
-} from './highlight.ts';
+import {highlightShellCommand, type HighlightRequest} from './highlight.ts';
 
 const exec = promisify(execFile);
 
 // Each case runs its own tmux server with an attached control client, so keys
-// are pressed through the client's key tables the way a user's would be.
-// `send-keys -K` arrived in tmux 3.4; older servers skip these cases.
-async function fixture(t: ExecutionContext) {
+// are pressed through the client's key tables the way a user's would be. The
+// server's HOME is the case's directory, so the request the key makes lands
+// in a state directory of the case's own.
+async function fixture() {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'papp-sous-chef-'));
 	const socket = path.join(dir, 'outer');
+	const env = {...process.env, TMUX: '', HOME: dir};
 	const run = async (args: string[]) => {
 		const {stdout} = await exec('tmux', ['-S', socket, ...args], {
-			env: {...process.env, TMUX: ''},
+			env,
 			timeout: 5000,
 		});
 		return stdout.trim();
@@ -51,11 +52,11 @@ async function fixture(t: ExecutionContext) {
 		'tmux',
 		['-S', socket, '-C', 'attach', '-t', 'fixture'],
 		{
-			env: {...process.env, TMUX: ''},
+			env,
 			stdio: ['pipe', 'ignore', 'ignore'],
 		},
 	);
-	t.teardown(async () => {
+	teardown(async () => {
 		client.kill();
 		try {
 			await exec('tmux', ['-S', socket, 'kill-server']);
@@ -64,11 +65,11 @@ async function fixture(t: ExecutionContext) {
 		fs.rmSync(dir, {recursive: true, force: true});
 	});
 
-	let clientName = '';
-	for (let i = 0; i < 50 && !clientName; i++) {
-		clientName = await run(['list-clients', '-F', '#{client_name}']);
-		if (!clientName) await delay(20);
-	}
+	const clientName = await untilValue(
+		async () => run(['list-clients', '-F', '#{client_name}']),
+		name => name !== '',
+		{what: 'the control client to attach', intervalMs: 20},
+	);
 
 	const pappardellePane = await run([
 		'display-message',
@@ -87,13 +88,19 @@ async function fixture(t: ExecutionContext) {
 
 	const repoName = 'fixture-repo';
 	const request = {issueKey: 'main', focus: true};
-	const target = getHighlightFilePath(repoName, dir);
-	const command = highlightWriteCommand(target, request);
-	fs.mkdirSync(path.dirname(target), {recursive: true});
-	const jumped = () =>
-		fs.existsSync(target)
-			? parseHighlightTarget(fs.readFileSync(target, 'utf8'))
-			: null;
+	const state = testState({
+		repo: repoName,
+		stateDir: path.join(dir, '.pappardelle'),
+	});
+	const command = highlightShellCommand(
+		repoName,
+		stateDbPath(state.stateDir),
+		request,
+	);
+	const requests: HighlightRequest[] = [];
+	teardown(state.daos.highlight.watch(made => requests.push(made)));
+	await watcherReady();
+	const jumped = () => requests.at(-1) ?? null;
 
 	const press = async (window: number, key: string) => {
 		await run(['select-window', '-t', `fixture:${window}`]);
@@ -105,15 +112,6 @@ async function fixture(t: ExecutionContext) {
 		return screen.includes(text);
 	};
 
-	const waitFor = async (check: () => Promise<boolean>) => {
-		for (let i = 0; i < 100; i++) {
-			if (await check()) return true;
-			await delay(20);
-		}
-
-		return false;
-	};
-
 	const install = async (key: string | null) =>
 		installSousChefKey(pappardellePane, key, command, run);
 
@@ -121,7 +119,6 @@ async function fixture(t: ExecutionContext) {
 		run,
 		press,
 		echoed,
-		waitFor,
 		install,
 		jumped,
 		request,
@@ -130,92 +127,62 @@ async function fixture(t: ExecutionContext) {
 	};
 }
 
-async function supportsKeyPresses(): Promise<boolean> {
-	try {
-		const {stdout} = await exec('tmux', ['-V']);
-		const match = /(\d+)\.(\d+)/.exec(stdout);
-		if (!match) return false;
-		const [major, minor] = [Number(match[1]), Number(match[2])];
-		return major > 3 || (major === 3 && minor >= 4);
-	} catch {
-		return false;
-	}
-}
+test('the key runs the jump in its own window without disturbing the pane', async () => {
+	const f = await fixture();
+	await f.install('M-s');
+	await f.press(0, 'M-s');
 
-test.serial(
-	'the key runs the jump in its own window without disturbing the pane',
-	async t => {
-		if (!(await supportsKeyPresses())) {
-			t.pass('tmux without send-keys -K');
-			return;
-		}
+	await until(() => f.jumped() !== null, {what: 'the jump request'});
+	expect(f.jumped()).toStrictEqual(f.request);
+	expect(
+		await f.run([
+			'display-message',
+			'-p',
+			'-t',
+			f.pappardellePane,
+			'#{pane_in_mode}',
+		]),
+	).toBe('0');
+	expect(await f.echoed(f.pappardellePane, '^[s')).toBe(false);
+});
 
-		const f = await fixture(t);
-		await f.install('M-s');
-		await f.press(0, 'M-s');
-
-		t.true(await f.waitFor(async () => f.jumped() !== null));
-		t.deepEqual(f.jumped(), f.request);
-		t.is(
-			await f.run([
-				'display-message',
-				'-p',
-				'-t',
-				f.pappardellePane,
-				'#{pane_in_mode}',
-			]),
-			'0',
-		);
-		t.false(await f.echoed(f.pappardellePane, '^[s'));
-	},
-);
-
-test.serial('the key reaches the program in any other window', async t => {
-	if (!(await supportsKeyPresses())) {
-		t.pass('tmux without send-keys -K');
-		return;
-	}
-
-	const f = await fixture(t);
+test('the key reaches the program in any other window', async () => {
+	const f = await fixture();
 	await f.install('M-s');
 	await f.press(1, 'M-s');
 
-	t.true(await f.waitFor(async () => f.echoed(f.userPane, '^[s')));
-	t.is(f.jumped(), null);
+	await until(async () => f.echoed(f.userPane, '^[s'), {
+		what: 'the key to reach the user pane',
+		intervalMs: 20,
+	});
+	expect(f.jumped()).toBe(null);
 });
 
-test.serial(
-	'a changed key stops the old one from acting in the window',
-	async t => {
-		if (!(await supportsKeyPresses())) {
-			t.pass('tmux without send-keys -K');
-			return;
-		}
+test('a changed key stops the old one from acting in the window', async () => {
+	const f = await fixture();
+	await f.install('M-s');
+	await f.install('M-j');
 
-		const f = await fixture(t);
-		await f.install('M-s');
-		await f.install('M-j');
+	await f.press(0, 'M-s');
+	await until(async () => f.echoed(f.pappardellePane, '^[s'), {
+		what: 'the old key to reach the pane',
+		intervalMs: 20,
+	});
+	expect(f.jumped()).toBe(null);
 
-		await f.press(0, 'M-s');
-		t.true(await f.waitFor(async () => f.echoed(f.pappardellePane, '^[s')));
-		t.is(f.jumped(), null);
+	await f.press(0, 'M-j');
+	await until(() => f.jumped() !== null, {what: 'the jump request'});
+});
 
-		await f.press(0, 'M-j');
-		t.true(await f.waitFor(async () => f.jumped() !== null));
-	},
-);
-
-test.serial('a key turned off passes through in the window', async t => {
-	if (!(await supportsKeyPresses())) {
-		t.pass('tmux without send-keys -K');
-		return;
-	}
-
-	const f = await fixture(t);
+test('a key turned off passes through in the window', async () => {
+	const f = await fixture();
 	await f.install('M-s');
 	await f.install(null);
 	await f.press(0, 'M-s');
 
-	t.true(await f.waitFor(async () => f.echoed(f.pappardellePane, '^[s')));
-	t.is(f.jumped(), null);
+	await until(async () => f.echoed(f.pappardellePane, '^[s'), {
+		what: 'the key to reach the pane',
+		intervalMs: 20,
+	});
+	expect(f.jumped()).toBe(null);
 });

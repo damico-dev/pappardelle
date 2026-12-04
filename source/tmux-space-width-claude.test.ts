@@ -1,11 +1,14 @@
 // With claude and companion widths configured, the claude width sizes the rail. Selecting a space with its own
 // companion width drops the claude width, so the rail must stay where it was.
 // Runs in its own file: the configured widths are module state in tmux.ts.
+import {tmpdir} from 'node:os';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
-import test from 'ava';
+import {expect} from 'bun:test';
+import {tmuxTest} from '../test/helpers/tmux-test.ts';
+import {teardown} from '../test/helpers/teardown.ts';
 import {
 	rebuildLayout,
 	reconcilePaneLayout,
@@ -22,17 +25,10 @@ const paneWidth = async (
 ) =>
 	Number(await run(['display-message', '-p', '-t', paneId, '#{pane_width}']));
 
-test.serial(
+tmuxTest(
 	'a space width keeps the rail that a configured claude width gave it',
-	async t => {
-		try {
-			await exec('tmux', ['-V']);
-		} catch {
-			t.pass('tmux unavailable');
-			return;
-		}
-
-		const dir = fs.mkdtempSync('/tmp/psc-');
+	async () => {
+		const dir = fs.mkdtempSync(`${tmpdir()}/psc-`);
 		setConfiguredPaneWidthsForTests({claude: 90, companion: 50});
 		const socket = path.join(dir, 's');
 		const run = async (args: string[]) => {
@@ -43,8 +39,8 @@ test.serial(
 			return stdout;
 		};
 
-		testTmuxState(t);
-		t.teardown(async () => {
+		testTmuxState();
+		teardown(async () => {
 			setSpaceCompanionWidth(null);
 			try {
 				await exec('tmux', ['-S', socket, 'kill-server']);
@@ -71,7 +67,7 @@ test.serial(
 		const rebuilt = await rebuildLayout(pane, '', '', run);
 		const layout = rebuilt?.layout;
 		if (!layout) {
-			t.fail('layout');
+			expect.unreachable('layout');
 			return;
 		}
 
@@ -82,7 +78,7 @@ test.serial(
 
 		setSpaceCompanionWidth({key: 'A', width: 30});
 		await reconcilePaneLayout(layout, false, run);
-		t.is(await cols(layout.companionViewerPaneId), 30);
-		t.is(await cols(pane), rail);
+		expect(await cols(layout.companionViewerPaneId)).toBe(30);
+		expect(await cols(pane)).toBe(rail);
 	},
 );

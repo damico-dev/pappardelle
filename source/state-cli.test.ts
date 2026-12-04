@@ -1,17 +1,24 @@
-import test from 'ava';
+import {test, expect} from 'bun:test';
 import {Database} from 'bun:sqlite';
 import {spawnSync} from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {testState} from '../test/helpers/state.ts';
+import {teardown} from '../test/helpers/teardown.ts';
+import {tempDir} from '../test/helpers/temp-dir.ts';
+import {until} from '../test/helpers/wait.ts';
+import type {HighlightRequest} from './highlight.ts';
 
 const helper = fileURLToPath(
 	new URL('../scripts/state-cli.sh', import.meta.url),
 );
 
-function pappardelleState(args: string[], home: string) {
+function pappardelleState(
+	args: string[],
+	home: string,
+	env: Record<string, string> = {},
+) {
 	return spawnSync(
 		'bash',
 		['-c', 'source "$0"; pappardelle_state "$@"', helper, ...args],
@@ -19,51 +26,101 @@ function pappardelleState(args: string[], home: string) {
 			encoding: 'utf8',
 			// No PAPPARDELLE_EXECUTABLE: the helper has to find the binary itself,
 			// as it does when idow is run by hand.
-			env: {PATH: process.env['PATH'], HOME: home},
+			env: {
+				PATH: process.env['PATH'],
+				TMUX_TMPDIR: process.env['TMUX_TMPDIR'],
+				HOME: home,
+				...env,
+			},
 		},
 	);
 }
 
-test('a script can ask the binary to create the database', t => {
-	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'papp-state-cli-'));
-	t.teardown(() => fs.rmSync(home, {recursive: true, force: true}));
+test('a script can ask the binary to create the database', () => {
+	const home = tempDir('papp-state-cli-');
 	const dbPath = path.join(home, 'state.db');
 	const result = pappardelleState(['migrate', dbPath], home);
-	t.is(result.status, 0, `stderr: ${result.stderr}`);
+	expect(result.status, `stderr: ${result.stderr}`).toBe(0);
 	const db = new Database(dbPath, {readonly: true});
-	t.truthy(
-		db.query("SELECT name FROM sqlite_master WHERE name = 'json_sync'").get(),
-	);
+	expect(
+		db.query("SELECT name FROM sqlite_master WHERE name = 'json_import'").get(),
+	).toBeTruthy();
 	db.close();
 });
 
-test('an unknown verb fails without starting anything else', t => {
-	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'papp-state-cli-'));
-	t.teardown(() => fs.rmSync(home, {recursive: true, force: true}));
+// install.sh passes no path, so it sets up whichever database the app opens.
+test('migrate without a path creates the database PAPPARDELLE_STATE_DB names', () => {
+	const home = tempDir('papp-state-cli-');
+	const dbPath = path.join(home, 'moved', 'state.db');
+	const result = pappardelleState(['migrate'], home, {
+		PAPPARDELLE_STATE_DB: dbPath,
+	});
+	expect(result.status, `stderr: ${result.stderr}`).toBe(0);
+	expect(fs.existsSync(dbPath)).toBe(true);
+	expect(fs.existsSync(path.join(home, '.pappardelle', 'state.db'))).toBe(
+		false,
+	);
+});
+
+// install.sh's own message does not name the database it could not set up.
+test('a migrate that fails names the database', () => {
+	const home = tempDir('papp-state-cli-');
+	const notADir = path.join(home, 'file');
+	fs.writeFileSync(notADir, '');
+	const dbPath = path.join(notADir, 'state.db');
+	const result = pappardelleState(['migrate'], home, {
+		PAPPARDELLE_STATE_DB: dbPath,
+	});
+	expect(result.status).toBe(3);
+	expect(result.stderr).toContain(dbPath);
+});
+
+test('an unknown verb fails without starting anything else', () => {
+	const home = tempDir('papp-state-cli-');
 	const result = pappardelleState(['open-a-space', 'KEY-1'], home);
-	t.is(result.status, 2);
-	t.regex(result.stderr, /unknown verb open-a-space/);
-	t.deepEqual(fs.readdirSync(home), []);
+	expect(result.status).toBe(2);
+	expect(result.stderr).toMatch(/unknown verb open-a-space/);
+	expect(fs.readdirSync(home)).toStrictEqual([]);
 });
 
 // idow reads 1 from `space get` as "no such space" and goes on with defaults.
-test('a verb that fails exits 3, never the not-found 1', t => {
-	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'papp-state-cli-'));
-	t.teardown(() => fs.rmSync(home, {recursive: true, force: true}));
+test('a verb that fails exits 3, never the not-found 1', () => {
+	const home = tempDir('papp-state-cli-');
 	const notADir = path.join(home, 'file');
 	fs.writeFileSync(notADir, '');
 	const result = pappardelleState(
 		['migrate', path.join(notADir, 'state.db')],
 		home,
 	);
-	t.is(result.status, 3, `stderr: ${result.stderr}`);
+	expect(result.status, `stderr: ${result.stderr}`).toBe(3);
 });
 
-test('check-agent-profile reads the layers idow reads, from the roots it is given', t => {
-	const home = fs.realpathSync(
-		fs.mkdtempSync(path.join(os.tmpdir(), 'papp-state-cli-')),
-	);
-	t.teardown(() => fs.rmSync(home, {recursive: true, force: true}));
+// idow reads 3 as a verb that ran and failed; a mistyped flag never ran it.
+test('a bad flag on a verb is a usage error naming the verb and the flag', () => {
+	const home = tempDir('papp-state-cli-');
+	const cases: Array<[string[], RegExp]> = [
+		[
+			['check-config', '--project-root', home, '--main-root', home, '--bogus'],
+			/check-config: Unknown option '--bogus'/,
+		],
+		[
+			['prepare-space', '--bogus', 'STA-1'],
+			/prepare-space: Unknown option '--bogus'/,
+		],
+		[
+			['prepare-space', 'STA-1', '--repo'],
+			/prepare-space: Option '--repo <value>' argument missing/,
+		],
+	];
+	for (const [args, stderr] of cases) {
+		const result = pappardelleState(args, home);
+		expect(result.status, `${args.join(' ')}: ${result.stderr}`).toBe(2);
+		expect(result.stderr).toMatch(stderr);
+	}
+});
+
+test('check-agent-profile reads the layers idow reads, from the roots it is given', () => {
+	const home = tempDir('papp-state-cli-');
 	const project = path.join(home, 'linked');
 	const main = path.join(home, 'main');
 	fs.mkdirSync(project);
@@ -91,23 +148,17 @@ test('check-agent-profile reads the layers idow reads, from the roots it is give
 		);
 
 	const known = check('codex');
-	t.is(known.status, 0, `stderr: ${known.stderr}`);
-	t.is(check('claude').status, 0);
+	expect(known.status, `stderr: ${known.stderr}`).toBe(0);
+	expect(check('claude').status).toBe(0);
 	const unknown = check('codx');
-	t.is(unknown.status, 1);
-	t.is(
-		unknown.stderr.trim(),
+	expect(unknown.status).toBe(1);
+	expect(unknown.stderr.trim()).toBe(
 		'Unknown agent profile "codx". Agent profiles: claude, codex',
 	);
 });
 
-test('prepare-space stores an issue title that starts with a dash', t => {
-	const home = fs.realpathSync(
-		fs.mkdtempSync(path.join(os.tmpdir(), 'papp-state-cli-')),
-	);
-	t.teardown(() => {
-		fs.rmSync(home, {recursive: true, force: true});
-	});
+test('prepare-space stores an issue title that starts with a dash', () => {
+	const home = tempDir('papp-state-cli-');
 	const stateDir = path.join(home, '.pappardelle');
 	const result = spawnSync(
 		process.execPath,
@@ -132,18 +183,48 @@ test('prepare-space stores an issue title that starts with a dash', t => {
 			},
 		},
 	);
-	t.is(result.status, 0, `stderr: ${result.stderr}`);
-	const {spaceState} = testState(t, {stateDir}).daos;
-	t.is(spaceState.read('STA-1')?.issueTitle, '-x');
+	expect(result.status, `stderr: ${result.stderr}`).toBe(0);
+	const {spaceState} = testState({stateDir}).daos;
+	expect(spaceState.read('STA-1')?.issueTitle).toBe('-x');
 });
 
-test("launch-agent records the agent profile a space's agent session starts with", t => {
-	const home = fs.realpathSync(
-		fs.mkdtempSync(path.join(os.tmpdir(), 'papp-state-cli-')),
+test('prepare-space --open lists the space as open, with the worktree it was given', () => {
+	const home = tempDir('papp-state-cli-');
+	const stateDir = path.join(home, '.pappardelle');
+	const worktree = path.join(home, 'elsewhere');
+	const result = spawnSync(
+		process.execPath,
+		[
+			fileURLToPath(new URL('state-cli.ts', import.meta.url)),
+			'prepare-space',
+			'--repo',
+			'repo',
+			'--worktree',
+			worktree,
+			'--main-root',
+			path.join(home, 'repo'),
+			'--open',
+			'STA-1',
+		],
+		{
+			encoding: 'utf8',
+			env: {
+				...process.env,
+				HOME: home,
+				PAPPARDELLE_STATE_DB: path.join(stateDir, 'state.db'),
+			},
+		},
 	);
-	t.teardown(() => {
-		fs.rmSync(home, {recursive: true, force: true});
+	expect(result.status, `stderr: ${result.stderr}`).toBe(0);
+	const {registry, spaceIdentities} = testState({stateDir}).daos;
+	expect(registry.openSpaces()).toStrictEqual(['STA-1']);
+	expect(spaceIdentities.get('STA-1')).toMatchObject({
+		identity: {worktreePath: worktree},
 	});
+});
+
+test("launch-agent records the agent profile a space's agent session starts with", () => {
+	const home = tempDir('papp-state-cli-');
 	const stateDir = path.join(home, '.pappardelle');
 	const launch = (...args: string[]) =>
 		spawnSync(
@@ -165,23 +246,22 @@ test("launch-agent records the agent profile a space's agent session starts with
 				},
 			},
 		);
-	const {spaceState} = testState(t, {stateDir}).daos;
-	t.is(launch('--agent-profile', 'opus', '--claude').status, 0);
-	t.deepEqual(spaceState.read('STA-1')?.agentProfile, {
+	const {spaceState} = testState({stateDir}).daos;
+	expect(launch('--agent-profile', 'opus', '--claude').status).toBe(0);
+	expect(spaceState.read('STA-1')?.agentProfile).toStrictEqual({
 		name: 'opus',
 		isClaude: true,
 	});
-	t.is(launch('--agent-profile', 'codex').status, 0);
-	t.deepEqual(spaceState.read('STA-1')?.agentProfile, {
+	expect(launch('--agent-profile', 'codex').status).toBe(0);
+	expect(spaceState.read('STA-1')?.agentProfile).toStrictEqual({
 		name: 'codex',
 		isClaude: false,
 	});
-	t.is(launch().status, 2);
+	expect(launch().status).toBe(2);
 });
 
-test('check-config passes a valid or missing config and fails an invalid one with its errors', t => {
-	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'papp-state-cli-'));
-	t.teardown(() => fs.rmSync(home, {recursive: true, force: true}));
+test('check-config passes a valid or missing config and fails an invalid one with its errors', () => {
+	const home = tempDir('papp-state-cli-');
 	const project = path.join(home, 'project');
 	fs.mkdirSync(project);
 	const check = () =>
@@ -191,14 +271,14 @@ test('check-config passes a valid or missing config and fails an invalid one wit
 		);
 
 	const missing = check();
-	t.is(missing.status, 0, `stderr: ${missing.stderr}`);
+	expect(missing.status, `stderr: ${missing.stderr}`).toBe(0);
 
 	fs.writeFileSync(
 		path.join(project, '.pappardelle.yml'),
 		'version: 1\nprofiles: {}\n',
 	);
 	const valid = check();
-	t.is(valid.status, 0, `stderr: ${valid.stderr}`);
+	expect(valid.status, `stderr: ${valid.stderr}`).toBe(0);
 
 	// Broken in an agent profile no space uses: the TUI still rejects it.
 	fs.writeFileSync(
@@ -206,6 +286,257 @@ test('check-config passes a valid or missing config and fails an invalid one wit
 		'version: 1\nprofiles: {}\nagent_profiles:\n  opus:\n    command: claude\n    model: 7\n',
 	);
 	const invalid = check();
-	t.is(invalid.status, 1);
-	t.regex(invalid.stderr, /agent_profiles\.opus\.model: must be a string/);
+	expect(invalid.status).toBe(1);
+	expect(invalid.stderr).toMatch(
+		/agent_profiles\.opus\.model: must be a string/,
+	);
+});
+
+// idow and the sessions it starts run on the backend the TUI would pick, even
+// when the repo's own config is broken.
+test('backend names the configured backend, the environment winning, and exits 2 on one that names none', () => {
+	const home = tempDir('papp-state-cli-');
+	const project = path.join(home, 'project');
+	fs.mkdirSync(path.join(home, '.pappardelle'), {recursive: true});
+	fs.mkdirSync(project);
+	fs.writeFileSync(
+		path.join(home, '.pappardelle', '.pappardelle.yml'),
+		'backend: herdr-app\n',
+	);
+	fs.writeFileSync(path.join(project, '.pappardelle.yml'), 'version: [1\n');
+	const backend = (env: Record<string, string> = {}) =>
+		pappardelleState(
+			['backend', '--project-root', project, '--main-root', project],
+			home,
+			env,
+		);
+
+	const configured = backend();
+	expect(configured.status, `stderr: ${configured.stderr}`).toBe(0);
+	expect(configured.stdout).toBe('herdr-app\n');
+	expect(backend({PAPPARDELLE_BACKEND: 'herdr'}).stdout).toBe('herdr\n');
+
+	const invalid = backend({PAPPARDELLE_BACKEND: 'screen'});
+	expect(invalid.status).toBe(2);
+	expect(invalid.stdout).toBe('');
+	expect(invalid.stderr).toMatch(/PAPPARDELLE_BACKEND=screen is not a backend/);
+});
+
+test('migrate takes at most one database path', () => {
+	const dir = tempDir('papp-state-cli-');
+	const migrate = (...args: string[]) =>
+		spawnSync(
+			process.execPath,
+			[
+				fileURLToPath(new URL('state-cli.ts', import.meta.url)),
+				'migrate',
+				...args,
+			],
+			{encoding: 'utf8', cwd: dir},
+		);
+
+	const flag = migrate('--bogus');
+	expect(flag.status, `stderr: ${flag.stderr}`).toBe(2);
+	expect(flag.stderr).toMatch(/migrate: Unknown option '--bogus'/);
+	const extra = migrate('a.db', 'b.db');
+	expect(extra.status, `stderr: ${extra.stderr}`).toBe(2);
+	expect(extra.stderr).toMatch(/migrate takes at most one database path/);
+	expect(fs.readdirSync(dir)).toStrictEqual([]);
+});
+
+// idow takes a recorded identity as the space's: a registration that is
+// refused must not leave one behind.
+test('prepare-space --register without an owner records nothing', () => {
+	const home = tempDir('papp-state-cli-');
+	const stateDir = path.join(home, '.pappardelle');
+	const result = spawnSync(
+		process.execPath,
+		[
+			fileURLToPath(new URL('state-cli.ts', import.meta.url)),
+			'prepare-space',
+			'--repo',
+			'repo',
+			'--worktree',
+			path.join(home, 'elsewhere'),
+			'--main-root',
+			path.join(home, 'repo'),
+			'--register',
+			'STA-1',
+		],
+		{
+			encoding: 'utf8',
+			env: {
+				...process.env,
+				HOME: home,
+				PAPPARDELLE_STATE_DB: path.join(stateDir, 'state.db'),
+			},
+		},
+	);
+	expect(result.status, `stderr: ${result.stderr}`).toBe(2);
+	expect(result.stderr.trim()).toBe(
+		'pappardelle --internal-state: prepare-space: --register needs --owner <pid>',
+	);
+	expect(fs.existsSync(stateDir)).toBe(false);
+	expect(testState({stateDir}).daos.spaceIdentities.get('STA-1').kind).toBe(
+		'unknown',
+	);
+});
+
+test('a highlight request made through the highlight verb reaches the TUI watching that repo', async () => {
+	const home = tempDir('papp-state-cli-');
+	const stateDir = path.join(home, '.pappardelle');
+	const {highlight} = testState({stateDir}).daos;
+	const seen: HighlightRequest[] = [];
+	teardown(highlight.watch(request => seen.push(request)));
+
+	const result = spawnSync(
+		process.execPath,
+		[
+			fileURLToPath(new URL('state-cli.ts', import.meta.url)),
+			'highlight',
+			'--repo',
+			'repo',
+			'STA-1',
+			'--focus',
+		],
+		{
+			encoding: 'utf8',
+			env: {
+				...process.env,
+				HOME: home,
+				PAPPARDELLE_STATE_DB: path.join(stateDir, 'state.db'),
+			},
+		},
+	);
+	expect(result.status, `stderr: ${result.stderr}`).toBe(0);
+	await until(() => seen.length > 0, {what: 'the request to reach the watch'});
+	expect(seen).toStrictEqual([{issueKey: 'STA-1', focus: true}]);
+});
+
+test('resume-agent-profile names the agent profile an existing space relaunches on', async () => {
+	const home = tempDir('papp-state-cli-');
+	const stateDir = path.join(home, '.pappardelle');
+	const project = path.join(home, 'linked');
+	const main = path.join(home, 'main');
+	fs.mkdirSync(project);
+	fs.mkdirSync(main);
+	fs.writeFileSync(
+		path.join(project, '.pappardelle.yml'),
+		'version: 1\nissue_tracker:\n  provider: beads\nagent_profile: codex\nagent_profiles:\n  codex:\n    command: codex\n  opus:\n    command: claude\nprofiles:\n  dev:\n    display_name: Dev\n',
+	);
+	const resume = (key: string) => {
+		const result = spawnSync(
+			process.execPath,
+			[
+				fileURLToPath(new URL('state-cli.ts', import.meta.url)),
+				'resume-agent-profile',
+				'--project-root',
+				project,
+				'--main-root',
+				main,
+				'--repo',
+				'repo',
+				'--profile',
+				'dev',
+				key,
+			],
+			{
+				encoding: 'utf8',
+				env: {
+					...process.env,
+					HOME: home,
+					PAPPARDELLE_STATE_DB: path.join(stateDir, 'state.db'),
+				},
+			},
+		);
+		expect(result.status, `stderr: ${result.stderr}`).toBe(0);
+		return JSON.parse(result.stdout) as unknown;
+	};
+	const {spaceState} = testState({stateDir}).daos;
+	await spaceState.write('STA-1', {
+		agentProfile: {name: 'opus', isClaude: true},
+	});
+	await spaceState.write('STA-2', {
+		agentProfile: {name: 'gone', isClaude: false},
+	});
+
+	expect(resume('STA-1')).toStrictEqual({
+		kind: 'last-run',
+		configured: 'codex',
+		name: 'opus',
+	});
+	expect(resume('STA-2')).toStrictEqual({
+		kind: 'last-run-undefined',
+		lastRun: 'gone',
+		name: 'codex',
+	});
+	expect(resume('STA-3')).toStrictEqual({kind: 'configured', name: 'codex'});
+});
+
+test("resume-agent-profile fails on a store it can't read rather than report no last run", () => {
+	const home = tempDir('papp-state-cli-');
+	const project = path.join(home, 'linked');
+	fs.mkdirSync(project);
+	fs.writeFileSync(
+		path.join(project, '.pappardelle.yml'),
+		'version: 1\nissue_tracker:\n  provider: beads\nprofiles:\n  dev:\n    display_name: Dev\n',
+	);
+	const dbPath = path.join(home, 'state.db');
+	fs.writeFileSync(dbPath, 'not a database');
+	const result = spawnSync(
+		process.execPath,
+		[
+			fileURLToPath(new URL('state-cli.ts', import.meta.url)),
+			'resume-agent-profile',
+			'--project-root',
+			project,
+			'--main-root',
+			project,
+			'--repo',
+			'repo',
+			'--profile',
+			'dev',
+			'STA-1',
+		],
+		{
+			encoding: 'utf8',
+			env: {...process.env, HOME: home, PAPPARDELLE_STATE_DB: dbPath},
+		},
+	);
+	expect(result.status).toBe(3);
+	expect(result.stdout).toBe('');
+});
+
+test("prepare-space --fresh forgets the agent profile the key's earlier issue ran", async () => {
+	const home = tempDir('papp-state-cli-');
+	const stateDir = path.join(home, '.pappardelle');
+	const {spaceState} = testState({stateDir}).daos;
+	await spaceState.write('STA-1', {
+		agentProfile: {name: 'opus', isClaude: true},
+	});
+	const result = spawnSync(
+		process.execPath,
+		[
+			fileURLToPath(new URL('state-cli.ts', import.meta.url)),
+			'prepare-space',
+			'--repo',
+			'repo',
+			'--worktree',
+			path.join(home, '.worktrees', 'repo', 'STA-1'),
+			'--main-root',
+			path.join(home, 'repo'),
+			'--fresh',
+			'STA-1',
+		],
+		{
+			encoding: 'utf8',
+			env: {
+				...process.env,
+				HOME: home,
+				PAPPARDELLE_STATE_DB: path.join(stateDir, 'state.db'),
+			},
+		},
+	);
+	expect(result.status, `stderr: ${result.stderr}`).toBe(0);
+	expect(spaceState.read('STA-1')?.agentProfile).toBeUndefined();
 });

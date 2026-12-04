@@ -1,28 +1,63 @@
 import {useCallback, useRef, useState, type SetStateAction} from 'react';
 import {findSpaceIndexByIssueKey} from './highlight.ts';
+import {NOTHING_UNREAD, nextUnread, type UnreadState} from './space-unread.ts';
 import type {SpaceData} from './types.ts';
 
-type Selection = {
+export type Selection = {
 	spaces: SpaceData[];
 	selectedIndex: number;
+	unread: UnreadState;
+	/** The space the agent viewer last finished attaching to, while still selected. */
+	viewed: string | undefined;
+	/** Whether some client of the outer session has terminal focus. */
+	terminalFocused: boolean;
 };
 
+export const INITIAL_SELECTION: Selection = {
+	spaces: [],
+	selectedIndex: 0,
+	unread: NOTHING_UNREAD,
+	viewed: undefined,
+	terminalFocused: true,
+};
+
+/**
+ * The space the user is looking at: the one the viewer shows, while the
+ * terminal has focus. Moving the selection only counts once the viewer has
+ * caught up, so scrolling past a row doesn't read it.
+ */
+export function lookedAtSpace(selection: Selection): string | undefined {
+	return selection.terminalFocused ? selection.viewed : undefined;
+}
+
+/** Brings `viewed` and unread up to date with a changed selection. */
+export function settleSelection(prev: Selection, next: Selection): Selection {
+	const selectedName = next.spaces[next.selectedIndex]?.name;
+	const viewed = next.viewed === selectedName ? next.viewed : undefined;
+	const withViewed = viewed === next.viewed ? next : {...next, viewed};
+	const unread = nextUnread(
+		prev.unread,
+		withViewed.spaces,
+		lookedAtSpace(withViewed),
+	);
+	return unread === withViewed.unread ? withViewed : {...withViewed, unread};
+}
+
 export function useSpaceSelection() {
-	const [state, setState] = useState<Selection>({
-		spaces: [],
-		selectedIndex: 0,
-	});
-	// One input write can carry several keys (pasted or scripted sequences),
-	// and their handlers all run before the next render. Each key must act on
-	// the selection the previous one left, so `current()` is updated eagerly.
+	const [state, setState] = useState<Selection>(INITIAL_SELECTION);
+	// For callbacks that outlive the render they were made in.
 	const latest = useRef(state);
-	const update = useCallback((next: (prev: Selection) => Selection) => {
-		const value = next(latest.current);
-		if (value === latest.current) return;
-		latest.current = value;
-		setState(value);
-	}, []);
+	latest.current = state;
 	const current = useCallback(() => latest.current, []);
+
+	// Every change to rows, selection, the viewed space or focus brings unread
+	// along in the same update, so no report goes out with a stale unread set.
+	const update = useCallback((change: (prev: Selection) => Selection) => {
+		setState(prev => {
+			const next = change(prev);
+			return next === prev ? prev : settleSelection(prev, next);
+		});
+	}, []);
 
 	// Keep selection and rows in the same update so attachment effects never
 	// observe another workspace at the old row index during a refresh.
@@ -40,17 +75,25 @@ export function useSpaceSelection() {
 					preservedIndex !== -1
 						? preservedIndex
 						: Math.max(0, Math.min(prev.selectedIndex, spaces.length - 1));
-				return {spaces, selectedIndex};
+				return {...prev, spaces, selectedIndex};
 			});
 		},
 		[update],
 	);
 
-	const setSelectedIndex = useCallback(
-		(selectedIndex: number) => {
-			update(prev =>
-				prev.selectedIndex === selectedIndex ? prev : {...prev, selectedIndex},
-			);
+	// Resolved against the rows the update lands on: a refresh can still be
+	// queued, not yet drawn, when a key moves the selection.
+	const moveSelection = useCallback(
+		(step: -1 | 1) => {
+			update(prev => {
+				const selectedIndex = Math.max(
+					0,
+					Math.min(prev.selectedIndex + step, prev.spaces.length - 1),
+				);
+				return selectedIndex === prev.selectedIndex
+					? prev
+					: {...prev, selectedIndex};
+			});
 		},
 		[update],
 	);
@@ -67,5 +110,31 @@ export function useSpaceSelection() {
 		[update],
 	);
 
-	return {...state, current, setSpaces, setSelectedIndex, selectSpace};
+	const setViewed = useCallback(
+		(name: string) => {
+			update(prev => (prev.viewed === name ? prev : {...prev, viewed: name}));
+		},
+		[update],
+	);
+
+	const setTerminalFocused = useCallback(
+		(terminalFocused: boolean) => {
+			update(prev =>
+				prev.terminalFocused === terminalFocused
+					? prev
+					: {...prev, terminalFocused},
+			);
+		},
+		[update],
+	);
+
+	return {
+		...state,
+		current,
+		setSpaces,
+		moveSelection,
+		selectSpace,
+		setViewed,
+		setTerminalFocused,
+	};
 }

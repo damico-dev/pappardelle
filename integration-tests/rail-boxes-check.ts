@@ -6,25 +6,28 @@ import path from 'node:path';
 import React from 'react';
 import {render} from '../test/helpers/opentui-render.ts';
 import App from '../source/app.tsx';
+import {createBackend, processBackendDeps} from '../source/backends.ts';
+import {StatusReporter} from '../source/status-report.ts';
 import {getRepoName} from '../source/config.ts';
-import {setRegistryPath, resetRegistryPath} from '../source/space-registry.ts';
+import {createStateDaos, type StateDaos} from '../source/state-daos.ts';
+import {initTmuxState} from '../source/tmux.ts';
 import {
 	createIssueTracker,
 	createVcsHost,
 	resetProviders,
 } from '../source/providers/index.ts';
 import type {TrackerIssue} from '../source/providers/types.ts';
-import {StatusHarness, until} from './program-status-harness.ts';
+import {StatusHarness, untilSeen} from './program-status-harness.ts';
 
 const harness = new StatusHarness();
 const originalDirectory = process.cwd();
-const registry = path.join(harness.root, 'open-spaces.json');
+let daos: StateDaos | undefined;
 const frames: Array<{scenario: string; frame: string}> = [];
 let view: Awaited<ReturnType<typeof render>> | undefined;
 let repo: string | undefined;
 
 const issues = new Map<string, TrackerIssue>();
-function seed(count: number, reviewEvery = 0) {
+async function seed(count: number, reviewEvery = 0) {
 	issues.clear();
 	const keys = Array.from(
 		{length: count},
@@ -41,7 +44,9 @@ function seed(count: number, reviewEvery = 0) {
 		});
 	}
 
-	writeFileSync(registry, JSON.stringify(keys));
+	const {registry} = daos!;
+	for (const key of registry.openSpaces()) await registry.remove(key);
+	for (const key of keys) await registry.add(key);
 }
 
 // App sizes the rail from stdout, which is 80x40 when it is not a terminal.
@@ -49,9 +54,13 @@ async function mount(width = 80, height = 40) {
 	view?.unmount();
 	view = await render(
 		React.createElement(App, {
-			paneLayout: null,
+			daos: daos!,
+			backend: createBackend('tmux', processBackendDeps(daos!)),
+			layout: null,
+			isStandalone: false,
 			commitSha: 'fixture',
 			installedVersion: null,
+			statusReporter: new StatusReporter(() => true),
 		}),
 		{width, height},
 	);
@@ -62,7 +71,7 @@ async function expectFrame(
 	scenario: string,
 	check: (lines: string[]) => boolean,
 ) {
-	const frame = await until(
+	const frame = await untilSeen(
 		() => view?.lastFrame() ?? '',
 		current => check(current.split('\n')),
 		scenario,
@@ -83,7 +92,9 @@ try {
 		path.join(harness.root, '.pappardelle.yml'),
 		'version: 1\ndefault_profile: fixture\nlist_view:\n  group_by: status\nprofiles:\n  fixture:\n    display_name: Fixture\n    keywords: []\n',
 	);
-	setRegistryPath(registry);
+	const stateDir = path.join(harness.root, 'state');
+	daos = createStateDaos({repo, stateDir});
+	initTmuxState(daos);
 	const tracker = createIssueTracker({provider: 'beads'});
 	tracker.getIssue = async key => issues.get(key) ?? null;
 	tracker.getIssueCached = key => issues.get(key) ?? null;
@@ -92,7 +103,7 @@ try {
 	const vcs = createVcsHost();
 	vcs.getBulkRailStatus = async () => new Map();
 
-	seed(3, 3);
+	await seed(3, 3);
 	await mount();
 	const split = await expectFrame(
 		'two boxes: the workspace in the top border, spaces counted in the rail border',
@@ -140,8 +151,42 @@ try {
 		'escape restores both boxes',
 		lines => topBorder(lines, 'rail') > 0,
 	);
+	// Regression check: the search row's input takes over typing mid-write.
+	await view!.stdin.write('/fixture-2');
+	await expectFrame(
+		'a search typed in one write keeps each character once',
+		lines =>
+			/\/ fixture-2 *│$/.test(lines[1]!) && lines[0]!.endsWith(' 1 match ─╮'),
+	);
+	await view!.stdin.write('\u001B');
+	await expectFrame(
+		'escape restores both boxes after a one-write search',
+		lines => topBorder(lines, 'rail') > 0,
+	);
+	// A dialog opened by a key takes the rest of the write: the second ? closes
+	// the help the first one opened.
+	await view!.stdin.write('??');
+	await expectFrame(
+		'help opened and closed in one write leaves the rail',
+		lines =>
+			topBorder(lines, 'rail') > 0 &&
+			!lines.some(line => line.includes('Keyboard Shortcuts')),
+	);
 
-	seed(60);
+	// A click is not a key, so it is committed before the key after it in the
+	// same write only if its handler commits it.
+	const rows = view!.lastFrame().split('\n');
+	const clicked = rows.findIndex(line => line.includes('fixture-1'));
+	assert.ok(clicked > 0, 'fixture-1 row is on screen');
+	const click = `\u001B[<0;6;${clicked + 1}M\u001B[<0;6;${clicked + 1}m`;
+	await view!.stdin.write(click + 'x');
+	await expectFrame(
+		'a click then x in one write closes the clicked space',
+		lines => lines.some(line => line.includes('Close space fixture-1?')),
+	);
+	await view!.stdin.write('\u001B');
+
+	await seed(60);
 	await mount();
 	await expectFrame('a long list shows its range in the rail border', lines =>
 		lines.some(line => /^╭─ rail.* 1-\d+ of 60 ─╮$/.test(line)),
@@ -154,7 +199,7 @@ try {
 	);
 	assert.match(scrolled[2]!, /main/, 'sous-chef row stays put while scrolling');
 
-	seed(0);
+	await seed(0);
 	await mount();
 	const empty = await expectFrame(
 		'no workspaces: no count in the rail border',
@@ -178,7 +223,6 @@ try {
 	throw error;
 } finally {
 	view?.unmount();
-	resetRegistryPath();
 	resetProviders();
 	process.chdir(originalDirectory);
 	await harness.cleanup();

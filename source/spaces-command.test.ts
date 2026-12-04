@@ -2,8 +2,15 @@ import {execFileSync} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'ava';
+import {test, expect} from 'bun:test';
+import {teardown} from '../test/helpers/teardown.ts';
 import type {ClaudeSessionState} from './claude-status.ts';
+import type {PappardelleConfig} from './config.ts';
+import type {AgentFacts} from './backend-port.ts';
+import type {ProgramStatusInfo} from './program-status.ts';
+import {newSpaceIdentity} from './space-identity.ts';
+import {stateDbPath} from './state-db.ts';
+import {claudeProjectDir} from './space-state.ts';
 import {
 	formatSpaces,
 	gatherSpaces,
@@ -13,29 +20,27 @@ import {
 	type SpacesDeps,
 } from './spaces-command.ts';
 import {
-	claudeStatusFile,
-	sqliteRun,
 	testState,
 	writeClaudeStatus,
 	type TestState,
+	recordAgentSessions,
 } from '../test/helpers/state.ts';
+import {unreachable} from '../test/helpers/unreachable.ts';
+import {tmuxDetails} from './tmux-details.ts';
 
 const REPO = 'test-repo';
 
 const states = new Map<string, TestState>();
 
-function tempHome(
-	t: {teardown: (fn: () => void) => void},
-	options: {sqlite?: boolean; clock?: () => Date} = {},
-): string {
+function tempHome(options: {clock?: () => Date} = {}): string {
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'papp-spaces-'));
-	t.teardown(() => {
+	teardown(() => {
 		states.delete(home);
 		fs.rmSync(home, {recursive: true, force: true});
 	});
 	states.set(
 		home,
-		testState(t, {
+		testState({
 			repo: REPO,
 			stateDir: path.join(home, '.pappardelle'),
 			home,
@@ -48,6 +53,24 @@ function tempHome(
 /** The stores a process run with this home directory would read. */
 const stores = (home: string) => states.get(home)!.daos;
 
+/** The stores, a runtime with no agent running, and tmux names from the stored identities. */
+function spacesDeps(home: string) {
+	const daos = stores(home);
+	return {
+		...daos,
+		runtime: {
+			agents: async () => ({
+				kind: 'agents' as const,
+				facts: new Map<string, AgentFacts>(),
+			}),
+		},
+		tmuxDetails: tmuxDetails({
+			identities: daos.spaceIdentities,
+			runner: () => unreachable('spaces lists no panes'),
+		}),
+	};
+}
+
 function writeJson(file: string, data: unknown): void {
 	fs.mkdirSync(path.dirname(file), {recursive: true});
 	fs.writeFileSync(
@@ -55,9 +78,6 @@ function writeJson(file: string, data: unknown): void {
 		typeof data === 'string' ? data : JSON.stringify(data),
 	);
 }
-
-const repoState = (home: string, ...rest: string[]) =>
-	path.join(home, '.pappardelle', 'repos', REPO, ...rest);
 
 const statusKey = (key: string, repo = REPO) => `${repo}-${key}`;
 
@@ -75,8 +95,26 @@ async function writeStatus(
 	});
 }
 
-function openSpaces(home: string, keys: string[]): void {
-	writeJson(repoState(home, 'open-spaces.json'), keys);
+/** Open spaces as idow opens them: named, then registered. */
+async function openSpaces(home: string, keys: string[]): Promise<void> {
+	for (const key of keys) {
+		// eslint-disable-next-line no-await-in-loop -- The registry lists spaces in the order they open.
+		await recordIdentity(home, key);
+		// eslint-disable-next-line no-await-in-loop -- The registry lists spaces in the order they open.
+		await stores(home).registry.add(key);
+	}
+}
+
+/** A session as the session hook records it. */
+function recordAgentSession(
+	home: string,
+	key: string,
+	agentProfile: string,
+	session: {sessionId: string; pid: number},
+): void {
+	recordAgentSessions(stateDbPath(path.join(home, '.pappardelle')), REPO, key, {
+		[agentProfile]: session,
+	});
 }
 
 async function gather(
@@ -85,7 +123,7 @@ async function gather(
 ): Promise<SpaceEntry[]> {
 	const report = await gatherSpaces({
 		repoName: REPO,
-		...stores(home),
+		...spacesDeps(home),
 		home,
 		fetchTitles: async () => new Map(),
 		gitSummary: async () => null,
@@ -95,43 +133,62 @@ async function gather(
 	return report.spaces;
 }
 
-test('a repo with no open-spaces file reports the error', async t => {
-	const home = tempHome(t);
-	t.deepEqual(
-		await gatherSpaces({
-			repoName: REPO,
-			...stores(home),
-			home,
-			fetchTitles: async () => new Map(),
-			gitSummary: async () => null,
-		}),
-		{error: 'No open spaces file found', spaces: []},
-	);
-});
-
-test('a registry that cannot be read reports the failure and its cause, not that there are no spaces', async t => {
-	const home = tempHome(t);
-	writeJson(repoState(home, 'open-spaces.json'), '{"not": "a list"}');
+test('a registry that cannot be read reports the failure and its cause, not that there are no spaces', async () => {
+	const home = tempHome();
 	const report = await gatherSpaces({
 		repoName: REPO,
-		...stores(home),
+		...spacesDeps(home),
+		registry: {
+			...stores(home).registry,
+			openSpaces() {
+				throw new Error('database is locked');
+			},
+		},
 		home,
 		fetchTitles: async () => new Map(),
 		gitSummary: async () => null,
 	});
-	t.deepEqual(report.spaces, []);
-	t.regex(
-		(report as {error: string}).error,
-		sqliteRun
-			? /^Could not read the open spaces: .*open-spaces\.json could not be imported \(malformed\)$/
-			: /^Could not read the open spaces: Invalid workspace registry$/,
+	expect(report).toStrictEqual({
+		error: 'Could not read the open spaces: database is locked',
+		spaces: [],
+	});
+});
+
+test('a runtime that cannot be asked about the agents is said, in the report and the text, not read as none running', async () => {
+	const home = tempHome();
+	const now = Date.now();
+	await openSpaces(home, ['STA-100']);
+	await writeStatus(home, statusKey('STA-100'), {
+		status: 'processing',
+		lastUpdate: now,
+	});
+	const report = await gatherSpaces({
+		repoName: REPO,
+		...spacesDeps(home),
+		runtime: {
+			agents: async () => ({
+				kind: 'unavailable' as const,
+				reason: 'hc is not installed',
+			}),
+		},
+		home,
+		now,
+		fetchTitles: async () => new Map(),
+		gitSummary: async () => null,
+	});
+	expect(report).toMatchObject({
+		runtimeUnavailable: 'hc is not installed',
+		spaces: [{name: 'STA-100', status: 'processing'}],
+	});
+	expect(formatSpaces(report).split('\n')[0]).toBe(
+		"Could not ask the terminal runtime about the agents (hc is not installed); each status is the hook's last record",
 	);
 });
 
-test('status is what the hook last recorded, however old', async t => {
-	const home = tempHome(t);
+test('status is what the hook last recorded, however old', async () => {
+	const home = tempHome();
 	const now = Date.now();
-	openSpaces(home, ['STA-100', 'STA-200']);
+	await openSpaces(home, ['STA-100', 'STA-200']);
 	await writeStatus(home, statusKey('STA-100'), {
 		status: 'processing',
 		currentTool: 'Bash',
@@ -141,51 +198,37 @@ test('status is what the hook last recorded, however old', async t => {
 	});
 	const spaces = await gather(home, {now});
 	const byName = new Map(spaces.map(space => [space.name, space]));
-	t.like(byName.get('STA-100'), {
+	expect(byName.get('STA-100')).toMatchObject({
 		status: 'processing',
 		currentTool: 'Bash',
 		sessionId: 'sess-abc',
 		minutesAgo: 180,
 	});
-	t.is(byName.get('STA-200')?.status, 'no_status');
+	expect(byName.get('STA-200')?.status).toBe('no_status');
 });
 
-test('a status file that cannot be read is unknown, not missing', async t => {
-	const home = tempHome(t, {sqlite: false});
-	openSpaces(home, ['STA-700']);
-	writeJson(
-		claudeStatusFile(states.get(home)!, statusKey('STA-700')),
-		'not json{{{',
-	);
-	const [space] = await gather(home);
-	t.is(space?.status, 'unknown');
-});
-
-test('another repo with a space of the same key does not supply its status', async t => {
-	const home = tempHome(t);
-	openSpaces(home, ['STA-1']);
+test('another repo with a space of the same key does not supply its status', async () => {
+	const home = tempHome();
+	await openSpaces(home, ['STA-1']);
 	await writeStatus(home, statusKey('STA-1', 'other-repo'), {
 		status: 'waiting_for_approval',
 		lastUpdate: Date.now(),
 	});
 	const before = await gather(home);
-	t.is(before[0]?.status, 'no_status');
+	expect(before[0]?.status).toBe('no_status');
 	await writeStatus(home, statusKey('STA-1'), {
 		status: 'ended',
 		lastUpdate: Date.now(),
 	});
 	const after = await gather(home);
-	t.is(after[0]?.status, 'ended');
+	expect(after[0]?.status).toBe('ended');
 });
 
-test('metadata, rail state and the newest PR link are included', async t => {
-	const home = tempHome(t);
-	openSpaces(home, ['STA-350']);
-	const meta = {
-		created_by_pappardelle: true,
-		created_at: '2026-04-21T04:00:00Z',
-	};
-	writeJson(repoState(home, 'issue-meta', 'STA-350.json'), meta);
+test('metadata, rail state and the newest PR link are included', async () => {
+	const home = tempHome({clock: () => new Date('2026-04-21T05:00:00.000Z')});
+	const daos = stores(home);
+	await openSpaces(home, ['STA-350']);
+	await daos.issueMeta.markCreated('STA-350');
 	const link = (number: number) => ({
 		host: 'example.com',
 		project: 'user/repo',
@@ -194,17 +237,17 @@ test('metadata, rail state and the newest PR link are included', async t => {
 		url: `https://example.com/pr/${number}`,
 		number,
 	});
-	writeJson(repoState(home, 'space-state', 'STA-350.json'), {
+	await daos.spaceState.write('STA-350', {
 		pipeline: 'failing',
 		unresolvedCommentCount: 4,
 		prNumber: 777,
 		recap: {customTitle: 'refactor auth'},
-		updatedAt: '2026-04-21T05:00:00.000Z',
-		prLinks: [link(1), link(2)],
 	});
+	await daos.spaceState.addPrLink('STA-350', link(1));
+	await daos.spaceState.addPrLink('STA-350', link(2));
 	const [space] = await gather(home);
-	t.like(space, {
-		meta,
+	expect(space).toMatchObject({
+		meta: {created_by_pappardelle: true, created_at: '2026-04-21T05:00:00Z'},
 		pipeline: 'failing',
 		unresolvedCommentCount: 4,
 		prNumber: 777,
@@ -214,26 +257,25 @@ test('metadata, rail state and the newest PR link are included', async t => {
 	});
 });
 
-test('rail fields are absent without a readable space-state file', async t => {
-	const home = tempHome(t);
-	openSpaces(home, ['STA-360', 'STA-370']);
-	writeJson(repoState(home, 'space-state', 'STA-370.json'), 'not json{{{');
+test('rail fields are absent for a space with no stored state', async () => {
+	const home = tempHome();
+	await openSpaces(home, ['STA-360']);
 	for (const space of await gather(home)) {
-		t.false('pipeline' in space);
-		t.false('recap' in space);
-		t.is(space.prUrl, null);
+		expect('pipeline' in space).toBe(false);
+		expect('recap' in space).toBe(false);
+		expect(space.prUrl).toBe(null);
 	}
 });
 
-// The board reads this report. With the database a space's state is only
-// rewritten when it changes, so `spaceStateUpdatedAt` is the one field that
-// may differ: the time of the last change, not of the last poll.
-test('the report is the same from files and from the database for the same history', async t => {
-	const report = async (sqlite: boolean) => {
+// The board reads this report. A space's state is only rewritten when it
+// changes, so `spaceStateUpdatedAt` is the time of the last change, not of the
+// last poll.
+test('the report is what the polls left, timed by the last change', async () => {
+	const report = async () => {
 		let now = '2026-04-21T05:00:00.000Z';
-		const home = tempHome(t, {sqlite, clock: () => new Date(now)});
+		const home = tempHome({clock: () => new Date(now)});
 		const daos = stores(home);
-		openSpaces(home, ['NEW-1', 'OLD-2', 'IDLE-3']);
+		await openSpaces(home, ['NEW-1', 'OLD-2', 'IDLE-3']);
 		await daos.issueMeta.markCreated('NEW-1');
 		await daos.spaceState.write('NEW-1', {profile: 'dev'});
 		await daos.spaceState.write('IDLE-3', {profile: 'dev'});
@@ -279,36 +321,28 @@ test('the report is the same from files and from the database for the same histo
 		};
 	};
 
-	const files = await report(false);
-	const database = await report(true);
-	t.deepEqual(database.rest, files.rest);
-	t.like(
-		files.rest.find(space => space.name === 'NEW-1'),
-		{
-			meta: {created_by_pappardelle: true, created_at: '2026-04-21T05:00:00Z'},
-			pipeline: 'failing',
-			prNumber: 777,
-			prUrl: 'https://github.com/user/repo/pull/777',
-		},
-	);
-	const polledWithoutPr = files.rest.find(space => space.name === 'OLD-2')!;
-	t.is(polledWithoutPr.pipeline, null);
-	t.false('prNumber' in polledWithoutPr);
-	t.false('pipeline' in files.rest.find(space => space.name === 'IDLE-3')!);
-	t.deepEqual(files.updatedAt, {
-		'NEW-1': '2026-04-21T06:00:00.000Z',
-		'OLD-2': '2026-04-21T06:00:00.000Z',
-		'IDLE-3': '2026-04-21T05:00:00.000Z',
+	const database = await report();
+	expect(database.rest.find(space => space.name === 'NEW-1')).toMatchObject({
+		meta: {created_by_pappardelle: true, created_at: '2026-04-21T05:00:00Z'},
+		pipeline: 'failing',
+		prNumber: 777,
+		prUrl: 'https://github.com/user/repo/pull/777',
 	});
-	t.deepEqual(database.updatedAt, {
+	const polledWithoutPr = database.rest.find(space => space.name === 'OLD-2')!;
+	expect(polledWithoutPr.pipeline).toBe(null);
+	expect('prNumber' in polledWithoutPr).toBe(false);
+	expect(
+		'pipeline' in database.rest.find(space => space.name === 'IDLE-3')!,
+	).toBe(false);
+	expect(database.updatedAt).toStrictEqual({
 		'NEW-1': '2026-04-21T05:00:00.000Z',
 		'OLD-2': '2026-04-21T05:00:00.000Z',
 		'IDLE-3': '2026-04-21T05:00:00.000Z',
 	});
 });
 
-test('a session belongs to the space whose stored worktree holds it', async t => {
-	const home = tempHome(t, {sqlite: true});
+test('a session belongs to the space whose stored worktree holds it', async () => {
+	const home = tempHome();
 	const worktree = path.join(home, 'checkouts', 'login');
 	await stores(home).spaceIdentities.record({
 		repo: REPO,
@@ -320,18 +354,18 @@ test('a session belongs to the space whose stored worktree holds it', async t =>
 			companionSession: `companion-${REPO}-STA-410`,
 		},
 	});
-	openSpaces(home, ['STA-410']);
+	await openSpaces(home, ['STA-410']);
 	writeJson(path.join(home, '.claude', 'sessions', 'login.json'), {
 		pid: 33_333,
 		cwd: `${worktree}/src`,
 	});
 	const [space] = await gather(home);
-	t.is(space!.pid, 33_333);
+	expect(space!.pid).toBe(33_333);
 });
 
-test('sessions match on the full worktree prefix and the newest wins', async t => {
-	const home = tempHome(t);
-	openSpaces(home, ['STA-400', 'STA-500']);
+test('sessions match on the full worktree prefix and the newest wins', async () => {
+	const home = tempHome();
+	await openSpaces(home, ['STA-400', 'STA-500']);
 	const sessions = path.join(home, '.claude', 'sessions');
 	writeJson(path.join(sessions, 'stale.json'), {
 		pid: 11_111,
@@ -349,13 +383,13 @@ test('sessions match on the full worktree prefix and the newest wins', async t =
 	});
 	const spaces = await gather(home);
 	const byName = new Map(spaces.map(s => [s.name, s]));
-	t.is(byName.get('STA-400')?.pid, 22_222);
-	t.is(byName.get('STA-500')?.pid, undefined);
+	expect(byName.get('STA-400')?.pid).toBe(22_222);
+	expect(byName.get('STA-500')?.pid).toBe(undefined);
 });
 
-test('the newest top-level jsonl is the conversation log', async t => {
-	const home = tempHome(t);
-	openSpaces(home, ['STA-800']);
+test('the newest top-level jsonl is the conversation log', async () => {
+	const home = tempHome();
+	await openSpaces(home, ['STA-800']);
 	const encoded = `${home}/.worktrees/${REPO}/STA-800`
 		.replaceAll('/', '-')
 		.replaceAll('.', '-');
@@ -365,14 +399,14 @@ test('the newest top-level jsonl is the conversation log', async t => {
 	const past = new Date(Date.now() - 60_000);
 	fs.utimesSync(path.join(dir, 'old.jsonl'), past, past);
 	const [space] = await gather(home);
-	t.is(space!.conversationLog, path.join(dir, 'new.jsonl'));
-	t.is(typeof space!.logMinutesAgo, 'number');
+	expect(space!.conversationLog).toBe(path.join(dir, 'new.jsonl'));
+	expect(typeof space!.logMinutesAgo).toBe('number');
 });
 
-test('spaces sort by last update and carry tmux session names', async t => {
-	const home = tempHome(t);
+test('spaces sort by last update and carry tmux session names', async () => {
+	const home = tempHome();
 	const now = Date.now();
-	openSpaces(home, ['STA-OLD', 'STA-NEW', 'a.b_c']);
+	await openSpaces(home, ['STA-OLD', 'STA-NEW', 'a.b_c']);
 	const status = async (key: string, ago: number) =>
 		writeStatus(home, statusKey(key), {
 			status: 'ended',
@@ -381,26 +415,27 @@ test('spaces sort by last update and carry tmux session names', async t => {
 	await status('STA-OLD', 60_000);
 	await status('STA-NEW', 0);
 	const spaces = await gather(home, {now});
-	t.deepEqual(
-		spaces.map(s => s.name),
-		['STA-NEW', 'STA-OLD', 'a.b_c'],
-	);
-	t.is(spaces[2]!.tmuxSession, `agent-${REPO}-a_b__c`);
+	expect(spaces.map(s => s.name)).toStrictEqual([
+		'STA-NEW',
+		'STA-OLD',
+		'a.b_c',
+	]);
+	expect(spaces[2]!.tmuxSession).toBe(`agent-${REPO}-a_b__c`);
 });
 
-test('titles come from the tracker, and null when it fails or is slow', async t => {
-	const home = tempHome(t);
-	openSpaces(home, ['STA-1']);
+test('titles come from the tracker, and null when it fails or is slow', async () => {
+	const home = tempHome();
+	await openSpaces(home, ['STA-1']);
 	const [found] = await gather(home, {
 		fetchTitles: async () => new Map([['STA-1', 'Fix auth']]),
 	});
-	t.is(found!.title, 'Fix auth');
+	expect(found!.title).toBe('Fix auth');
 	const [failed] = await gather(home, {
 		async fetchTitles() {
 			throw new Error('offline');
 		},
 	});
-	t.is(failed!.title, null);
+	expect(failed!.title).toBe(null);
 	const [slow] = await gather(home, {
 		titleTimeoutMs: 20,
 		fetchTitles: async () =>
@@ -410,7 +445,7 @@ test('titles come from the tracker, and null when it fails or is slow', async t 
 				}, 500);
 			}),
 	});
-	t.is(slow!.title, null);
+	expect(slow!.title).toBe(null);
 });
 
 function git(cwd: string, ...args: string[]): void {
@@ -427,8 +462,8 @@ function git(cwd: string, ...args: string[]): void {
 	});
 }
 
-test('the git summary counts commits ahead of main and the diff since the branch point', async t => {
-	const home = tempHome(t);
+test('the git summary counts commits ahead of main and the diff since the branch point', async () => {
+	const home = tempHome();
 	const repo = path.join(home, 'repo');
 	fs.mkdirSync(repo);
 	git(repo, 'init', '-q', '-b', 'main');
@@ -448,7 +483,7 @@ test('the git summary counts commits ahead of main and the diff since the branch
 	git(repo, 'commit', '-qm', 'upstream');
 	git(repo, 'checkout', '-q', 'work');
 	fs.writeFileSync(path.join(repo, 'new.txt'), 'not added\n');
-	t.deepEqual(await worktreeGitSummary(repo), {
+	expect(await worktreeGitSummary(repo)).toStrictEqual({
 		base: 'main',
 		ahead: 2,
 		filesChanged: 2,
@@ -458,24 +493,23 @@ test('the git summary counts commits ahead of main and the diff since the branch
 	});
 });
 
-test('parseShortstat reads each count, singular or plural, and missing ones as 0', t => {
-	t.deepEqual(
+test('parseShortstat reads each count, singular or plural, and missing ones as 0', () => {
+	expect(
 		parseShortstat(' 3 files changed, 120 insertions(+), 45 deletions(-)'),
-		{filesChanged: 3, insertions: 120, deletions: 45},
-	);
-	t.deepEqual(parseShortstat(' 1 file changed, 1 deletion(-)'), {
+	).toStrictEqual({filesChanged: 3, insertions: 120, deletions: 45});
+	expect(parseShortstat(' 1 file changed, 1 deletion(-)')).toStrictEqual({
 		filesChanged: 1,
 		insertions: 0,
 		deletions: 1,
 	});
-	t.deepEqual(parseShortstat(''), {
+	expect(parseShortstat('')).toStrictEqual({
 		filesChanged: 0,
 		insertions: 0,
 		deletions: 0,
 	});
 });
 
-test('text output puts one space per line with its flags', t => {
+test('text output puts one space per line with its flags', () => {
 	const text = formatSpaces({
 		totalSpaces: 1,
 		timestamp: 0,
@@ -500,25 +534,315 @@ test('text output puts one space per line with its flags', t => {
 			},
 		],
 	});
-	t.is(
-		text,
+	expect(text).toBe(
 		'STA-1  waiting_for_input  12m ago  Fix auth  +3 commits  +2 new files  [pipeline red]  [2 unresolved]',
 	);
 });
 
-test('an agent still reporting under the bare status name is read until it reports under the qualified one', async t => {
-	const home = tempHome(t);
-	openSpaces(home, ['STA-1']);
+test('an agent still reporting under the bare status name is read until it reports under the qualified one', async () => {
+	const home = tempHome();
+	await openSpaces(home, ['STA-1']);
 	await writeStatus(home, 'STA-1', {
 		status: 'processing',
 		lastUpdate: Date.now(),
 	});
 	const before = await gather(home);
-	t.is(before[0]?.status, 'processing');
+	expect(before[0]?.status).toBe('processing');
 	await writeStatus(home, statusKey('STA-1'), {
 		status: 'ended',
 		lastUpdate: Date.now(),
 	});
 	const after = await gather(home);
-	t.is(after[0]?.status, 'ended');
+	expect(after[0]?.status).toBe('ended');
+});
+
+async function recordIdentity(home: string, key: string) {
+	const worktree = path.join(home, '.worktrees', REPO, key);
+	const identity = newSpaceIdentity({
+		repo: REPO,
+		key,
+		worktreePath: worktree,
+		socket: 'pappardelle_inner',
+	});
+	await stores(home).spaceIdentities.record(identity);
+	return {identity, worktree};
+}
+
+function writeStaleClaudeLog(home: string, worktree: string): void {
+	writeJson(
+		path.join(
+			claudeProjectDir(worktree, path.join(home, '.claude', 'projects')),
+			'old.jsonl',
+		),
+		'{}',
+	);
+}
+
+async function setupOscSpaces(
+	home: string,
+	specs: Array<{
+		key: string;
+		info: ProgramStatusInfo;
+		updatedAt: number;
+		authoritative?: boolean;
+		exited?: boolean;
+		dead?: boolean;
+	}>,
+): Promise<Pick<SpacesDeps, 'runtime'>> {
+	await openSpaces(
+		home,
+		specs.map(spec => spec.key),
+	);
+	const facts = new Map<string, AgentFacts>(
+		specs.map(spec => [
+			spec.key,
+			{
+				reported: {
+					info: spec.info,
+					authoritative: spec.authoritative ?? true,
+					exited: spec.exited ?? false,
+					generation: `g-${spec.key}`,
+					updatedAt: spec.updatedAt,
+				},
+				cwd: null,
+				currentCommand: null,
+				exited: spec.dead ?? false,
+				startedAtMs: null,
+			},
+		]),
+	);
+	return {runtime: {agents: async () => ({kind: 'agents', facts})}};
+}
+
+test('OSC program status reports Claude-vocabulary status and minutesAgo for agy and Codex spaces without Claude hooks', async () => {
+	const home = tempHome();
+	const now = 1_700_000_600_000;
+	const osc = await setupOscSpaces(home, [
+		{
+			key: 'AGY-IDLE',
+			info: {status: 'idle', app: 'antigravity'},
+			updatedAt: now - 2 * 60_000,
+		},
+		{
+			key: 'AGY-DONE',
+			info: {status: 'done', app: 'antigravity'},
+			updatedAt: now - 5 * 60_000,
+		},
+		{
+			key: 'CODEX-WORK',
+			info: {status: 'working', app: 'codex'},
+			updatedAt: now - 0.5 * 60_000,
+		},
+		{
+			key: 'CODEX-TOOL',
+			info: {status: 'working', tool: 'Bash', app: 'codex'},
+			updatedAt: now - 0.2 * 60_000,
+		},
+		{
+			key: 'AGY-PERM',
+			info: {status: 'blocked', kind: 'permission', app: 'antigravity'},
+			updatedAt: now - 60_000,
+		},
+		{
+			key: 'AGY-Q',
+			info: {status: 'blocked', kind: 'question', app: 'antigravity'},
+			updatedAt: now - 3 * 60_000,
+		},
+	]);
+
+	const spaces = await gather(home, {now, ...osc});
+	const byName = new Map(spaces.map(s => [s.name, s]));
+	expect(byName.get('AGY-IDLE')).toMatchObject({
+		status: 'waiting_for_input',
+		minutesAgo: 2,
+	});
+	expect(byName.get('AGY-DONE')).toMatchObject({
+		status: 'waiting_for_input',
+		minutesAgo: 5,
+	});
+	expect(byName.get('CODEX-WORK')).toMatchObject({
+		status: 'processing',
+		minutesAgo: 0.5,
+	});
+	expect(byName.get('CODEX-TOOL')).toMatchObject({
+		status: 'running_tool',
+		currentTool: 'Bash',
+		minutesAgo: 0.2,
+	});
+	expect(byName.get('AGY-PERM')).toMatchObject({
+		status: 'waiting_for_approval',
+		minutesAgo: 1,
+	});
+	expect(byName.get('AGY-Q')).toMatchObject({
+		status: 'waiting_for_approval',
+		minutesAgo: 3,
+	});
+	expect(spaces.map(s => s.name)).toStrictEqual([
+		'CODEX-TOOL',
+		'CODEX-WORK',
+		'AGY-PERM',
+		'AGY-IDLE',
+		'AGY-Q',
+		'AGY-DONE',
+	]);
+});
+
+test('non-authoritative OSC snapshots fall back to Claude hook or no_status', async () => {
+	const home = tempHome();
+	const now = 1_700_000_000_000;
+	const osc = await setupOscSpaces(home, [
+		{
+			key: 'STA-CLAUDE',
+			info: {status: 'unknown'},
+			updatedAt: now,
+			authoritative: false,
+		},
+		{
+			key: 'STA-NEW',
+			info: {status: 'unknown'},
+			updatedAt: now,
+			authoritative: false,
+		},
+	]);
+	await writeStatus(home, statusKey('STA-CLAUDE'), {
+		status: 'running_tool',
+		currentTool: 'Edit',
+		lastUpdate: now - 60_000,
+	});
+
+	const spaces = await gather(home, {now, ...osc});
+	const byName = new Map(spaces.map(s => [s.name, s]));
+	expect(byName.get('STA-CLAUDE')).toMatchObject({
+		status: 'running_tool',
+		currentTool: 'Edit',
+	});
+	expect(byName.get('STA-NEW')?.status).toBe('no_status');
+});
+
+test('agy and Codex spaces ignore leftover Claude hook status and Claude session files', async () => {
+	const home = tempHome();
+	const now = 1_700_000_000_000;
+	const daos = stores(home);
+	await openSpaces(home, ['AGY-SWITCHED', 'CODEX-SWITCHED']);
+	for (const [key, profile] of [
+		['AGY-SWITCHED', 'agy'],
+		['CODEX-SWITCHED', 'codex'],
+	] as const) {
+		const {worktree} = await recordIdentity(home, key);
+		await writeStatus(home, statusKey(key), {
+			status: 'running_tool',
+			currentTool: 'Bash',
+			sessionId: `stale-claude-${key}`,
+			lastUpdate: now - 30_000,
+		});
+		writeJson(path.join(home, '.claude', 'sessions', `${key}.json`), {
+			pid: 99_999,
+			cwd: worktree,
+		});
+		writeStaleClaudeLog(home, worktree);
+		await daos.spaceState.write(key, {
+			agentProfile: {name: profile, isClaude: false},
+		});
+	}
+
+	const spaces = await gather(home, {now});
+	for (const space of spaces) {
+		expect(space.status).toBe('no_status');
+		expect(space.currentTool).toBeUndefined();
+		expect(space.lastUpdate).toBeUndefined();
+		expect(space.sessionId).toBeUndefined();
+		expect(space.pid).toBeUndefined();
+		expect(space.worktreePath).toBeUndefined();
+		expect(space.conversationLog).toBeUndefined();
+	}
+});
+
+test('agy spaces expose their transcript as conversationLog and never fall back to stale Claude logs', async () => {
+	const home = tempHome();
+	const now = 1_700_000_000_000;
+	const daos = stores(home);
+	await openSpaces(home, ['AGY-WITH-LOG', 'AGY-NO-LOG']);
+	for (const key of ['AGY-WITH-LOG', 'AGY-NO-LOG']) {
+		const {worktree} = await recordIdentity(home, key);
+		writeStaleClaudeLog(home, worktree);
+	}
+
+	await daos.spaceState.write('AGY-WITH-LOG', {
+		agentProfile: {name: 'argon', isClaude: false},
+	});
+	await daos.spaceState.write('AGY-NO-LOG', {
+		agentProfile: {name: 'agy', isClaude: false},
+	});
+	recordAgentSession(home, 'AGY-WITH-LOG', 'argon', {
+		sessionId: 'conv-123',
+		pid: 42,
+	});
+	const agyLog = path.join(
+		home,
+		'.gemini',
+		'antigravity-cli',
+		'brain',
+		'conv-123',
+		'.system_generated',
+		'logs',
+		'transcript.jsonl',
+	);
+	fs.mkdirSync(path.dirname(agyLog), {recursive: true});
+	fs.writeFileSync(agyLog, '{"type":"USER_INPUT","content":"hi"}\n');
+	const config: PappardelleConfig = {
+		version: 1,
+		team_prefix: 'STA',
+		agent_profiles: {argon: {command: 'agy'}},
+		profiles: {dev: {display_name: 'Dev'}},
+	};
+
+	const spaces = await gather(home, {now, config});
+	const byName = new Map(spaces.map(s => [s.name, s]));
+	expect(byName.get('AGY-WITH-LOG')?.conversationLog).toBe(agyLog);
+	expect(typeof byName.get('AGY-WITH-LOG')?.logMinutesAgo).toBe('number');
+	expect(byName.get('AGY-NO-LOG')?.conversationLog).toBeUndefined();
+});
+
+test('exited OSC snapshots and dead panes report ended, and Claude ended/compacting hooks win over OSC', async () => {
+	const home = tempHome();
+	const now = 1_700_000_000_000;
+	const osc = await setupOscSpaces(home, [
+		{
+			key: 'OSC-EXITED',
+			info: {status: 'idle', app: 'antigravity'},
+			updatedAt: now - 10_000,
+			exited: true,
+		},
+		{
+			key: 'PANE-DEAD',
+			info: {status: 'idle', app: 'antigravity'},
+			updatedAt: now - 10_000,
+			dead: true,
+		},
+		{
+			key: 'CLAUDE-ENDED',
+			info: {status: 'idle', app: 'antigravity'},
+			updatedAt: now - 10_000,
+		},
+		{
+			key: 'CLAUDE-COMPACT',
+			info: {status: 'working', app: 'claude-code'},
+			updatedAt: now - 10_000,
+		},
+	]);
+	await writeStatus(home, statusKey('CLAUDE-ENDED'), {
+		status: 'ended',
+		lastUpdate: now - 5000,
+	});
+	await writeStatus(home, statusKey('CLAUDE-COMPACT'), {
+		status: 'compacting',
+		lastUpdate: now - 5000,
+	});
+
+	const spaces = await gather(home, {now, ...osc});
+	const byName = new Map(spaces.map(s => [s.name, s]));
+	expect(byName.get('OSC-EXITED')?.status).toBe('ended');
+	expect(byName.get('PANE-DEAD')?.status).toBe('ended');
+	expect(byName.get('CLAUDE-ENDED')?.status).toBe('ended');
+	expect(byName.get('CLAUDE-COMPACT')?.status).toBe('compacting');
 });

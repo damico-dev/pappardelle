@@ -1,7 +1,14 @@
-import {legacyAgentSession, type SpaceSessionNames} from './space-identity.ts';
+import type {
+	CurrentSpace,
+	KillOutcome,
+	LiveSpaces,
+	TerminalRuntime,
+} from './backend-port.ts';
 import {spawn} from 'node:child_process';
 import {selfLaunchArgs} from './runtime.ts';
-import {formatConfigErrors, getMainRepoRoot} from './config.ts';
+import {getMainRepoRoot, getRepoName} from './config.ts';
+import {forgetClosedSpace} from './space-cleanup.ts';
+import {formatConfigErrors} from './config-errors.ts';
 import {confirm} from './confirm.ts';
 import {
 	deinitSkipped,
@@ -14,14 +21,7 @@ import type {TrackerIssue} from './providers/types.ts';
 import type {SpaceRegistryDao} from './space-registry.ts';
 import type {StateDaos} from './state-daos.ts';
 import {MAIN_WORKTREE_KEY, tearDownSpace} from './space-utils.ts';
-import {
-	currentInnerServerSession,
-	deleteQaSimulator,
-	getWorktreePath,
-	spaceSessionNames,
-	killSpaceSessions,
-	liveInnerSessions,
-} from './tmux.ts';
+import {deleteQaSimulator, getWorktreePath} from './tmux.ts';
 import {getIssue} from './tracker.ts';
 
 // `pappardelle close <space>`: the CLI twin of pressing x in the TUI, for
@@ -33,16 +33,16 @@ const log = createLogger('close-command');
 export type CloseCommandDeps = {
 	registry: Pick<
 		SpaceRegistryDao,
-		'keepsLifecycle' | 'phase' | 'settle' | 'markClosing' | 'reopen' | 'remove'
+		'phase' | 'settle' | 'markClosing' | 'reopen' | 'remove'
 	>;
-	liveSessions: () => ReadonlySet<string> | null;
+	liveSpaces: () => Promise<LiveSpaces>;
 	getIssue: (key: string) => Promise<TrackerIssue | null>;
 	worktreePath: (key: string) => string | null;
 	runHooks: (space: ClosingSpace) => Promise<CloseHooksOutcome>;
-	killSpaceSessions: (key: string) => Promise<boolean>;
+	killSpaceSessions: (key: string) => Promise<KillOutcome>;
 	cleanup: (key: string) => Promise<boolean>;
-	sessionNames: (key: string) => SpaceSessionNames | null;
-	currentInnerSession: () => string | null;
+	/** The space whose terminal this process runs in. */
+	currentSpace: () => Promise<CurrentSpace>;
 	// The detached teardown starts here: a hook may have deleted the worktree
 	// the close was run from.
 	mainRepoRoot: string;
@@ -108,17 +108,8 @@ export async function runCloseCommand(
 		}
 	}
 
-	const sessions = deps.sessionNames(key);
-	const current = deps.currentInnerSession();
-	if (
-		current !== null &&
-		sessions !== null &&
-		[
-			sessions.agent,
-			sessions.companion,
-			legacyAgentSession(sessions.agent),
-		].includes(current)
-	) {
+	const current = await deps.currentSpace();
+	if (current.kind === 'space' && current.key === key) {
 		deps.print('Ending this session; teardown finishes in the background');
 		deps.spawnTeardown(key, deps.mainRepoRoot);
 		return 0;
@@ -152,7 +143,7 @@ async function closeRefusal(
 	// A setup whose idow died stays starting until something settles it, and
 	// no TUI may be running to do that.
 	await deps.registry
-		.settle({closing: new Set(), liveSessions: deps.liveSessions})
+		.settle({closing: new Set(), liveSpaces: deps.liveSpaces})
 		.catch(() => undefined);
 	const lookup = deps.registry.phase(key);
 	if (lookup.kind === 'unreadable')
@@ -180,8 +171,8 @@ async function tearDown(key: string, deps: CloseCommandDeps): Promise<boolean> {
 			cleanup = deps.cleanup(cleanupKey);
 			return cleanup;
 		},
-		onKillFailure(failedKey) {
-			deps.print(`Failed to end the tmux sessions for ${failedKey}`);
+		onKillFailure(failedKey, reason) {
+			deps.print(`Failed to end ${failedKey}'s programs: ${reason}`);
 		},
 	});
 	await cleanup?.catch(() => false);
@@ -190,8 +181,6 @@ async function tearDown(key: string, deps: CloseCommandDeps): Promise<boolean> {
 		result.outcome !== 'unregister-failed'
 	)
 		return result.outcome === 'closed';
-	// A registry with no record of the close fails as it always has.
-	if (!deps.registry.keepsLifecycle) throw result.error;
 	const cause =
 		result.error instanceof Error ? result.error.message : String(result.error);
 	deps.print(
@@ -202,7 +191,11 @@ async function tearDown(key: string, deps: CloseCommandDeps): Promise<boolean> {
 	return false;
 }
 
-export function defaultCloseCommandDeps(daos: StateDaos): CloseCommandDeps {
+export function defaultCloseCommandDeps(
+	daos: StateDaos,
+	runtime: TerminalRuntime,
+): CloseCommandDeps {
+	const repo = getRepoName();
 	return {
 		registry: daos.registry,
 		getIssue,
@@ -211,15 +204,14 @@ export function defaultCloseCommandDeps(daos: StateDaos): CloseCommandDeps {
 			return runCloseHooks(space);
 		},
 		async killSpaceSessions(key) {
-			return killSpaceSessions(key);
+			return runtime.kill({repo, key});
 		},
 		async cleanup(key) {
-			await daos.programStatus.remove(key);
+			await forgetClosedSpace(daos, repo, key);
 			return deleteQaSimulator(key);
 		},
-		sessionNames: spaceSessionNames,
-		liveSessions: () => liveInnerSessions(),
-		currentInnerSession: () => currentInnerServerSession(process.env),
+		liveSpaces: async () => runtime.liveSpaces(repo),
+		currentSpace: async () => runtime.currentSpace(repo),
 		mainRepoRoot: getMainRepoRoot(),
 		spawnTeardown(key, cwd) {
 			spawn(

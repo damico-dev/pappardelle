@@ -13,9 +13,11 @@
 		"build": "bun scripts/build.ts",
 		"dev": "bun --watch source/cli.tsx",
 		"start": "./dist/pappardelle",
-		"test": "bun --bun prettier --check . && bun --bun xo && bun run test:unit",
+		"test": "bun --bun prettier --check . && bun --bun xo && bun run typecheck:test && bun run test:unit",
 		"typecheck": "bun --bun tsc --noEmit",
-		"test:unit": "bun --bun ava"
+		"typecheck:test": "bun --bun tsc -p tsconfig.test.json",
+		"test:unit": "bun scripts/unit-tests.ts",
+		"test:integration": "bun scripts/integration-tests.ts"
 	},
 	"files": [
 		"dist"
@@ -36,7 +38,6 @@
 		"@types/react": "^19.2.0",
 		"@types/semver": "^7.5.0",
 		"@xterm/headless": "^6.0.0",
-		"ava": "^5.2.0",
 		"prettier": "^3.0.0",
 		"semver": "^7.5.0",
 		"string-width": "^8.3.0",

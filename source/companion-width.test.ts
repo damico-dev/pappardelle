@@ -1,9 +1,8 @@
 import {execFile} from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
 import {promisify} from 'node:util';
-import test from 'ava';
-import {contractTest} from '../test/helpers/dao-contract.ts';
+import {test, expect} from 'bun:test';
+import {teardown} from '../test/helpers/teardown.ts';
+import {storeTest} from '../test/helpers/store-test.ts';
 import {testState, type TestState} from '../test/helpers/state.ts';
 import {watcherReady} from '../test/helpers/wait.ts';
 import {
@@ -16,22 +15,15 @@ import {openStateDb, stateDbPath} from './state-db.ts';
 const exec = promisify(execFile);
 const daosUrl = new URL('state-daos.ts', import.meta.url).href;
 
-const widthsFile = (state: TestState) =>
-	path.join(state.stateDir, 'repos', 'repo', 'companion-widths.json');
-
-const requestFiles = (state: TestState) => {
-	try {
-		return fs.readdirSync(
-			path.join(state.stateDir, 'repos', 'repo', 'companion-requests'),
-		);
-	} catch {
-		return [];
-	}
-};
+/** The ids of the requests still stored. */
+const requestRows = (state: TestState) =>
+	openStateDb(stateDbPath(state.stateDir))
+		.db.query<{id: string}, []>('SELECT id FROM companion_requests')
+		.all()
+		.map(row => row.id);
 
 /** A running TUI that answers every request it sees with `answer`. */
 function fakeTui(
-	t: {teardown: (fn: () => void) => void},
 	state: TestState,
 	answer: (space: string) => Omit<LayoutAck, 'id'>,
 ): string[] {
@@ -41,7 +33,7 @@ function fakeTui(
 		seen.push(`${request.kind}:${request.space}`);
 		void companionRequests.answer({id: request.id, ...answer(request.space)});
 	});
-	t.teardown(unwatch);
+	teardown(unwatch);
 	return seen;
 }
 
@@ -50,113 +42,62 @@ const requestOptions = (state: TestState) => ({
 	requests: state.daos.companionRequests,
 });
 
-contractTest(
+storeTest(
 	'widths are stored per space and reset removes only that space',
-	async (t, state) => {
+	async state => {
 		const widths = state.daos.companionWidths;
-		t.is(widths.get('A'), null);
+		expect(widths.get('A')).toBe(null);
 		await widths.set('A', 60);
 		await widths.set('B', '30%');
 		await widths.set('C', '12.5%');
-		t.is(widths.get('A'), 60);
-		t.is(widths.get('C'), '12.5%');
+		expect(widths.get('A')).toBe(60);
+		expect(widths.get('C')).toBe('12.5%');
 		await widths.set('A', null);
-		t.deepEqual(widths.all(), {B: '30%', C: '12.5%'});
-		t.is(widths.get('A'), null);
+		expect(widths.all()).toStrictEqual({B: '30%', C: '12.5%'});
+		expect(widths.get('A')).toBe(null);
 	},
 );
 
-contractTest('invalid entries in the store are ignored', (t, state) => {
-	const file = widthsFile(state);
-	fs.mkdirSync(path.dirname(file), {recursive: true});
-	fs.writeFileSync(file, JSON.stringify({A: 60, B: 'wide', C: -4, D: '25%'}));
-	t.deepEqual(state.daos.companionWidths.all(), {A: 60, D: '25%'});
+storeTest('concurrent writers to different spaces all land', async state => {
+	const widths = state.daos.companionWidths;
+	const keys = Array.from({length: 12}, (_, i) => `S-${i}`);
+	await Promise.all(keys.map(async (key, i) => widths.set(key, 30 + i)));
+	expect(Object.keys(widths.all()).sort()).toStrictEqual([...keys].sort());
 });
-
-contractTest(
-	'a width stored by a process that only writes the file is read next',
-	async (t, state) => {
-		const widths = state.daos.companionWidths;
-		await widths.set('A', 60);
-		t.is(widths.get('A'), 60);
-		fs.writeFileSync(widthsFile(state), JSON.stringify({A: 44, B: '20%'}));
-		t.deepEqual(widths.all(), {A: 44, B: '20%'});
-		await widths.set('C', 30);
-		t.deepEqual(JSON.parse(fs.readFileSync(widthsFile(state), 'utf8')), {
-			A: 44,
-			B: '20%',
-			C: 30,
-		});
-	},
-);
-
-contractTest(
-	'concurrent writers to different spaces all land',
-	async (t, state) => {
-		const widths = state.daos.companionWidths;
-		const keys = Array.from({length: 12}, (_, i) => `S-${i}`);
-		await Promise.all(keys.map(async (key, i) => widths.set(key, 30 + i)));
-		t.deepEqual(Object.keys(widths.all()).sort(), [...keys].sort());
-	},
-);
 
 // The CLI stores a width while the TUI stores another space's after a drag.
-for (const sqlite of [false, true]) {
-	test(`${sqlite ? 'sqlite' : 'json'}: two processes storing widths both keep theirs`, async t => {
-		const state = testState(t, {sqlite});
-		const worker = async (prefix: string) =>
-			exec(
-				process.execPath,
-				[
-					'--input-type=module',
-					'-e',
-					`
+test('two processes storing widths both keep theirs', async () => {
+	const state = testState();
+	const worker = async (prefix: string) =>
+		exec(
+			process.execPath,
+			[
+				'--input-type=module',
+				'-e',
+				`
 import {createStateDaos} from ${JSON.stringify(daosUrl)};
-const {companionWidths} = createStateDaos({repo: 'repo', stateDir: ${JSON.stringify(state.stateDir)}, sqlite: ${sqlite}});
+const {companionWidths} = createStateDaos({repo: 'repo', stateDir: ${JSON.stringify(state.stateDir)}});
 for (let i = 0; i < 15; i++) await companionWidths.set(${JSON.stringify(prefix)} + i, 30 + i);
 `,
-				],
-				{timeout: 30_000},
-			);
-		await Promise.all([worker('A-'), worker('B-')]);
-		const stored = state.daos.companionWidths.all();
-		t.is(Object.keys(stored).length, 30);
-		t.deepEqual(JSON.parse(fs.readFileSync(widthsFile(state), 'utf8')), stored);
-	});
-}
-
-test('the two stores leave the same widths file for the same history', async t => {
-	const files = [];
-	for (const sqlite of [false, true]) {
-		const state = testState(t, {sqlite});
-		const widths = state.daos.companionWidths;
-		await widths.set('missing', null);
-		files.push(fs.readFileSync(widthsFile(state), 'utf8'));
-		await widths.set('A', 60);
-		await widths.set('B', '30%');
-		await widths.set('C', 45);
-		await widths.set('A', 62);
-		await widths.set('B', null);
-		await widths.set('C', 45);
-		files.push(fs.readFileSync(widthsFile(state), 'utf8'));
-	}
-
-	t.deepEqual(files.slice(0, 2), files.slice(2));
-	t.is(files[1], '{"A":62,"C":45}\n');
+			],
+			{timeout: 30_000},
+		);
+	await Promise.all([worker('A-'), worker('B-')]);
+	expect(Object.keys(state.daos.companionWidths.all()).length).toBe(30);
 });
 
-contractTest(
+storeTest(
 	'with no TUI running the width is stored and says so',
-	async (t, state) => {
+	async state => {
 		const result = await requestCompanionWidth({
 			...requestOptions(state),
 			space: 'A',
 			width: 50,
 			tuiIsRunning: () => false,
 		});
-		t.deepEqual(result, {outcome: 'no-tui'});
-		t.is(state.daos.companionWidths.get('A'), 50);
-		t.deepEqual(requestFiles(state), []);
+		expect(result).toStrictEqual({outcome: 'no-tui'});
+		expect(state.daos.companionWidths.get('A')).toBe(50);
+		expect(requestRows(state)).toStrictEqual([]);
 	},
 );
 
@@ -171,41 +112,37 @@ for (const [name, answer, expected] of [
 	['no-pane', {result: 'no-pane'}, {outcome: 'no-pane'}],
 	['deferred', {result: 'deferred'}, {outcome: 'deferred'}],
 ] as const) {
-	contractTest(
-		`the TUI's ${name} answer comes back to the CLI`,
-		async (t, state) => {
-			const seen = fakeTui(t, state, () => answer);
-			const result = await requestCompanionWidth({
-				...requestOptions(state),
-				space: 'A',
-				width: 50,
-				tuiIsRunning: () => true,
-			});
-			t.deepEqual(result, expected);
-			t.true(seen.includes('width:A'));
-		},
-	);
+	storeTest(`the TUI's ${name} answer comes back to the CLI`, async state => {
+		const seen = fakeTui(state, () => answer);
+		const result = await requestCompanionWidth({
+			...requestOptions(state),
+			space: 'A',
+			width: 50,
+			tuiIsRunning: () => true,
+		});
+		expect(result).toStrictEqual(expected);
+		expect(seen.includes('width:A')).toBe(true);
+	});
 }
 
-contractTest(
+storeTest(
 	'an applied answer without the column width is a failure',
-	async (t, state) => {
-		fakeTui(t, state, () => ({result: 'applied'}));
-		t.deepEqual(
+	async state => {
+		fakeTui(state, () => ({result: 'applied'}));
+		expect(
 			await requestCompanionWidth({
 				...requestOptions(state),
 				space: 'A',
 				width: 50,
 				tuiIsRunning: () => true,
 			}),
-			{outcome: 'failed'},
-		);
+		).toStrictEqual({outcome: 'failed'});
 	},
 );
 
-contractTest(
+storeTest(
 	'a TUI that never answers ends in no-ack after the retries',
-	async (t, state) => {
+	async state => {
 		const {companionRequests} = state.daos;
 		let made = 0;
 		const result = await requestCompanionWidth({
@@ -227,15 +164,15 @@ contractTest(
 			attempts: 3,
 			pollMs: 5,
 		});
-		t.deepEqual(result, {outcome: 'no-ack'});
-		t.is(made, 3);
-		t.is(state.daos.companionWidths.get('A'), 50);
+		expect(result).toStrictEqual({outcome: 'no-ack'});
+		expect(made).toBe(3);
+		expect(state.daos.companionWidths.get('A')).toBe(50);
 	},
 );
 
-contractTest(
+storeTest(
 	'a TUI that missed the request answers when it is made again',
-	async (t, state) => {
+	async state => {
 		const {companionRequests} = state.daos;
 		// The first time a request is reported is dropped, as on a busy machine.
 		const reported = new Set<string>();
@@ -247,8 +184,8 @@ contractTest(
 
 			void companionRequests.answer({id: request.id, result: 'stored'});
 		});
-		t.teardown(unwatch);
-		t.deepEqual(
+		teardown(unwatch);
+		expect(
 			await requestCompanionLayout({
 				requests: companionRequests,
 				space: 'A',
@@ -257,14 +194,13 @@ contractTest(
 				attempts: 5,
 				pollMs: 5,
 			}),
-			{outcome: 'stored'},
-		);
+		).toStrictEqual({outcome: 'stored'});
 	},
 );
 
-contractTest(
+storeTest(
 	'a request left by a CLI that stopped waiting is not handed to a TUI that starts later',
-	async (t, state) => {
+	async state => {
 		const {companionRequests} = state.daos;
 		await companionRequests.send({id: 'left', space: 'A', kind: 'layout'});
 		const seen = new Set<string>();
@@ -272,23 +208,22 @@ contractTest(
 			seen.add(request.id);
 			void companionRequests.answer({id: request.id, result: 'stored'});
 		});
-		t.teardown(unwatch);
-		t.deepEqual(
+		teardown(unwatch);
+		expect(
 			await requestCompanionLayout({
 				requests: companionRequests,
 				space: 'B',
 				tuiIsRunning: () => true,
 				pollMs: 5,
 			}),
-			{outcome: 'stored'},
-		);
-		t.is(seen.size, 1);
-		t.false(seen.has('left'));
-		t.is(companionRequests.answerTo('left'), null);
+		).toStrictEqual({outcome: 'stored'});
+		expect(seen.size).toBe(1);
+		expect(seen.has('left')).toBe(false);
+		expect(companionRequests.answerTo('left')).toBe(null);
 	},
 );
 
-contractTest('quick requests each get their own answer', async (t, state) => {
+storeTest('quick requests each get their own answer', async state => {
 	const {companionRequests} = state.daos;
 	// Answers each request once, after a pause long enough for the other
 	// request to be made meanwhile.
@@ -303,7 +238,7 @@ contractTest('quick requests each get their own answer', async (t, state) => {
 			});
 		}, 40);
 	});
-	t.teardown(unwatch);
+	teardown(unwatch);
 	const request = async (space: string) =>
 		requestCompanionLayout({
 			requests: companionRequests,
@@ -313,31 +248,27 @@ contractTest('quick requests each get their own answer', async (t, state) => {
 			pollMs: 5,
 		});
 	const results = await Promise.all([request('A'), request('B')]);
-	t.deepEqual(results, [{outcome: 'applied'}, {outcome: 'stored'}]);
-	t.deepEqual(requestFiles(state), []);
+	expect(results).toStrictEqual([{outcome: 'applied'}, {outcome: 'stored'}]);
+	expect(requestRows(state)).toStrictEqual([]);
 });
 
-contractTest(
-	'a layout request leaves the widths store alone',
-	async (t, state) => {
-		await state.daos.companionWidths.set('A', 50);
-		const seen = fakeTui(t, state, () => ({result: 'no-pane'}));
-		t.deepEqual(
-			await requestCompanionLayout({
-				requests: state.daos.companionRequests,
-				space: 'A',
-				tuiIsRunning: () => true,
-			}),
-			{outcome: 'no-pane'},
-		);
-		t.deepEqual([...new Set(seen)], ['layout:A']);
-		t.deepEqual(state.daos.companionWidths.all(), {A: 50});
-	},
-);
+storeTest('a layout request leaves the widths store alone', async state => {
+	await state.daos.companionWidths.set('A', 50);
+	const seen = fakeTui(state, () => ({result: 'no-pane'}));
+	expect(
+		await requestCompanionLayout({
+			requests: state.daos.companionRequests,
+			space: 'A',
+			tuiIsRunning: () => true,
+		}),
+	).toStrictEqual({outcome: 'no-pane'});
+	expect([...new Set(seen)]).toStrictEqual(['layout:A']);
+	expect(state.daos.companionWidths.all()).toStrictEqual({A: 50});
+});
 
-contractTest(
+storeTest(
 	'an answer to a request the CLI stopped waiting for is not kept',
-	async (t, state) => {
+	async state => {
 		const {companionRequests} = state.daos;
 		const late = new Map<string, () => Promise<void>>();
 		const unwatch = companionRequests.watch(request => {
@@ -345,9 +276,9 @@ contractTest(
 				companionRequests.answer({id: request.id, result: 'applied'}),
 			);
 		});
-		t.teardown(unwatch);
+		teardown(unwatch);
 		await watcherReady();
-		t.deepEqual(
+		expect(
 			await requestCompanionLayout({
 				requests: companionRequests,
 				space: 'A',
@@ -358,56 +289,41 @@ contractTest(
 				attempts: 1,
 				pollMs: 5,
 			}),
-			{outcome: 'no-ack'},
-		);
-		t.is(late.size, 1);
+		).toStrictEqual({outcome: 'no-ack'});
+		expect(late.size).toBe(1);
 		const [[id, answer]] = [...late] as [[string, () => Promise<void>]];
 		await answer();
-		t.deepEqual(requestFiles(state), []);
-		t.is(companionRequests.answerTo(id), null);
+		expect(requestRows(state)).toStrictEqual([]);
+		expect(companionRequests.answerTo(id)).toBe(null);
 	},
 );
 
-contractTest(
-	'a request and its answer are files while the CLI waits, and gone after',
-	async (t, state) => {
+storeTest(
+	'a request keeps its answer while the CLI waits, and both are gone once withdrawn',
+	async state => {
 		const {companionRequests} = state.daos;
 		const request = {id: 'r1', space: 'A', kind: 'width'} as const;
 		await companionRequests.send(request);
+		expect(companionRequests.answerTo('r1')).toBe(null);
 		await companionRequests.answer({id: 'r1', result: 'applied', columns: 48});
-		t.deepEqual(requestFiles(state).sort(), ['r1.ack.json', 'r1.json']);
-		const dir = path.join(
-			state.stateDir,
-			'repos',
-			'repo',
-			'companion-requests',
-		);
-		t.deepEqual(
-			JSON.parse(fs.readFileSync(path.join(dir, 'r1.json'), 'utf8')),
-			request,
-		);
-		t.deepEqual(
-			JSON.parse(fs.readFileSync(path.join(dir, 'r1.ack.json'), 'utf8')),
-			{id: 'r1', result: 'applied', columns: 48},
-		);
-		t.deepEqual(companionRequests.answerTo('r1'), {
+		expect(companionRequests.answerTo('r1')).toStrictEqual({
 			id: 'r1',
 			result: 'applied',
 			columns: 48,
 		});
 		// Asking again keeps the answer that already arrived.
 		await companionRequests.send(request);
-		t.is(companionRequests.answerTo('r1')?.result, 'applied');
+		expect(companionRequests.answerTo('r1')?.result).toBe('applied');
 		await companionRequests.withdraw('r1');
-		t.deepEqual(requestFiles(state), []);
-		t.is(companionRequests.answerTo('r1'), null);
+		expect(requestRows(state)).toStrictEqual([]);
+		expect(companionRequests.answerTo('r1')).toBe(null);
 	},
 );
 
 // The TUI and the CLI are different processes.
-test('sqlite: a request made by another process reaches the watcher, and its answer the other process', async t => {
-	const state = testState(t, {sqlite: true});
-	const seen = fakeTui(t, state, () => ({result: 'applied', columns: 51}));
+test('a request made by another process reaches the watcher, and its answer the other process', async () => {
+	const state = testState();
+	const seen = fakeTui(state, () => ({result: 'applied', columns: 51}));
 	const {stdout} = await exec(
 		process.execPath,
 		[
@@ -416,7 +332,7 @@ test('sqlite: a request made by another process reaches the watcher, and its ans
 			`
 import {createStateDaos} from ${JSON.stringify(daosUrl)};
 import {requestCompanionWidth} from ${JSON.stringify(new URL('companion-width.ts', import.meta.url).href)};
-const daos = createStateDaos({repo: 'repo', stateDir: ${JSON.stringify(state.stateDir)}, sqlite: true});
+const daos = createStateDaos({repo: 'repo', stateDir: ${JSON.stringify(state.stateDir)}});
 console.log(JSON.stringify(await requestCompanionWidth({
 	widths: daos.companionWidths, requests: daos.companionRequests,
 	space: 'A', width: '40%', tuiIsRunning: () => true,
@@ -425,14 +341,8 @@ console.log(JSON.stringify(await requestCompanionWidth({
 		],
 		{timeout: 30_000},
 	);
-	t.deepEqual(JSON.parse(stdout), {outcome: 'applied', columns: 51});
-	t.true(seen.includes('width:A'));
-	t.is(state.daos.companionWidths.get('A'), '40%');
-	t.deepEqual(
-		openStateDb(stateDbPath(state.stateDir))
-			.db.query('SELECT * FROM companion_requests')
-			.all(),
-		[],
-	);
-	t.deepEqual(requestFiles(state), []);
+	expect(JSON.parse(stdout)).toStrictEqual({outcome: 'applied', columns: 51});
+	expect(seen.includes('width:A')).toBe(true);
+	expect(state.daos.companionWidths.get('A')).toBe('40%');
+	expect(requestRows(state)).toStrictEqual([]);
 });

@@ -1,12 +1,15 @@
 import React, {memo, useEffect} from 'react';
 import {render} from '../test/helpers/render.ts';
 import {setTimeout as delay} from 'node:timers/promises';
-import test from 'ava';
+import {test, expect} from 'bun:test';
+import {teardown} from '../test/helpers/teardown.ts';
+import {workspaceRefreshDeps} from '../test/helpers/workspace-refresh-deps.ts';
+import {until} from '../test/helpers/wait.ts';
 import {WorkspaceRefresh} from './workspace-refresh.ts';
 import {useSpaceSelection} from './use-space-selection.ts';
 import type {SpaceData} from './types.ts';
 
-test('100 memoized rows skip no-op refreshes and selection survives membership changes during slow Git status', async t => {
+test('100 memoized rows skip no-op refreshes and selection survives membership changes during slow Git status', async () => {
 	let selection!: ReturnType<typeof useSpaceSelection>;
 	let rowCommits = 0;
 	const attachments: string[] = [];
@@ -36,57 +39,49 @@ test('100 memoized rows skip no-op refreshes and selection survives membership c
 		);
 	}
 	const view = await render(React.createElement(View));
-	t.teardown(async () => {
+	teardown(async () => {
 		await view.unmount();
 	});
-	const refresh = new WorkspaceRefresh({
-		readRegistry: async () => keys,
-		statusReader: () => async () => ({status: 'idle'}),
-		readWorktreePath: async key => `/worktrees/${key}`,
-		readMainWorktree: async () => ({path: '/repo', branch: 'main'}),
-		readDirty: async () => dirty,
-		statusKey: name => `repo-${name}`,
-		getCachedIssue: () => null,
-		async fetchIssues() {},
-		readEmoji: async () => undefined,
-		setSpaces: update => selection.setSpaces(update),
-		onLoaded() {},
-		onError(error) {
-			throw error;
-		},
-	});
-	t.teardown(() => refresh.stop());
-	async function waitFor(check: () => boolean) {
-		const deadline = Date.now() + 3000;
-		while (!check()) {
-			if (Date.now() > deadline)
-				throw new Error('Workspace view did not commit');
-			await delay(10);
-		}
+	const refresh = new WorkspaceRefresh(
+		workspaceRefreshDeps({
+			readRegistry: async () => keys,
+			readDirty: async () => dirty,
+			setSpaces: update => selection.setSpaces(update),
+		}),
+	);
+	teardown(() => refresh.stop());
+	const frame = () => view.lastFrame();
+	// The checks after these waits are for what must not happen (a second
+	// commit of a row, a stray attachment), which would land after the frame
+	// the wait saw.
+	async function settled(check: () => boolean) {
+		await until(check, {frame});
 		await delay(30);
 	}
+
 	await refresh.refresh();
 	await refresh.idle();
-	await waitFor(
+	await until(
 		() =>
 			selection.spaces.length === 101 &&
 			selection.spaces.every(space => space.worktreePath),
+		{frame},
 	);
 	selection.selectSpace('STA-50');
-	await waitFor(() => view.lastFrame()!.includes('Selected: STA-50'));
+	await until(() => view.lastFrame()!.includes('Selected: STA-50'), {frame});
 	attachments.length = 0;
 	const before = rowCommits;
 	await refresh.refresh();
 	await refresh.idle();
 	await delay(50);
-	t.is(rowCommits, before);
-	t.deepEqual(attachments, []);
+	expect(rowCommits).toBe(before);
+	expect(attachments).toStrictEqual([]);
 
 	// Rebuilding every row was the old polling behavior, and defeats React.memo.
 	selection.setSpaces(spaces => spaces.map(space => ({...space})));
-	await waitFor(() => rowCommits === before + 101);
-	t.is(rowCommits - before, 101);
-	t.deepEqual(attachments, []);
+	await settled(() => rowCommits >= before + 101);
+	expect(rowCommits - before).toBe(101);
+	expect(attachments).toStrictEqual([]);
 
 	let finishDirty!: (value: boolean) => void;
 	dirty = new Promise(resolve => {
@@ -94,13 +89,13 @@ test('100 memoized rows skip no-op refreshes and selection survives membership c
 	});
 	keys = [...keys.filter(key => key !== 'STA-100'), 'STA-101'];
 	await refresh.refresh();
-	await waitFor(() => view.lastFrame()!.includes('STA-101'));
-	t.true(view.lastFrame()!.includes('Selected: STA-50'));
-	t.deepEqual(attachments, []);
+	await settled(() => view.lastFrame()!.includes('STA-101'));
+	expect(view.lastFrame()!.includes('Selected: STA-50')).toBe(true);
+	expect(attachments).toStrictEqual([]);
 	keys = keys.filter(key => key !== 'STA-50');
 	await refresh.refreshListOnly();
-	await waitFor(() => view.lastFrame()!.includes('Selected: STA-49'));
-	t.deepEqual(attachments, ['STA-49']);
+	await settled(() => view.lastFrame()!.includes('Selected: STA-49'));
+	expect(attachments).toStrictEqual(['STA-49']);
 	finishDirty(false);
 	await refresh.idle();
 });

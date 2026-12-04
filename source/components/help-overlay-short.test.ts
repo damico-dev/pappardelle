@@ -1,6 +1,10 @@
-import test from 'ava';
+import {test, expect} from 'bun:test';
+import {teardown} from '../../test/helpers/teardown.ts';
 import React from 'react';
-import {render, until} from '../../test/helpers/render.ts';
+import {parseColor} from '@opentui/core';
+import {render} from '../../test/helpers/render.ts';
+import {until} from '../../test/helpers/wait.ts';
+import {terminalColor} from '../tui-style.ts';
 import HelpOverlay from './HelpOverlay.tsx';
 
 function open(availableHeight?: number) {
@@ -16,60 +20,79 @@ function open(availableHeight?: number) {
 const shortPaneShown = (frame: string) =>
 	frame.split('\n').length === 13 && frame.includes('Keyboard Shortcuts');
 
-test.serial('a short pane keeps the title and footer and scrolls', async t => {
+test('a short pane keeps the title and footer and scrolls', async () => {
 	const view = await open(13);
-	t.teardown(async () => {
+	teardown(async () => {
 		await view.unmount();
 	});
-	await until(() => shortPaneShown(view.lastFrame()), view.lastFrame);
+	await until(() => shortPaneShown(view.lastFrame()), {frame: view.lastFrame});
 
 	let lines = view.lastFrame().split('\n');
-	t.true(lines[2]!.includes('Keyboard Shortcuts'));
-	t.true(lines[5]!.includes('Move down'));
-	t.true(lines[10]!.includes('j/k scroll'));
-	t.false(view.lastFrame().includes('Show this help'));
+	expect(lines[2]!.includes('Keyboard Shortcuts')).toBe(true);
+	expect(lines[5]!.includes('Move down')).toBe(true);
+	expect(lines[10]!.includes('j/k scroll')).toBe(true);
+	expect(view.lastFrame().includes('Show this help')).toBe(false);
 
 	await view.stdin.write('G');
-	await until(
-		() => view.lastFrame().includes('Jump to the sous-chef'),
-		view.lastFrame,
-	);
+	await until(() => view.lastFrame().includes('Jump to the sous-chef'), {
+		frame: view.lastFrame,
+	});
 	lines = view.lastFrame().split('\n');
-	t.is(lines.length, 13);
-	t.true(lines[2]!.includes('Keyboard Shortcuts'));
-	t.true(lines[5]!.includes('Jump to the sous-chef'));
-	t.true(lines[7]!.includes('Program status:'));
-	t.true(lines[8]!.includes('✗ error'));
-	t.false(view.lastFrame().includes('Move down'));
+	expect(lines.length).toBe(13);
+	expect(lines[2]!.includes('Keyboard Shortcuts')).toBe(true);
+	expect(lines[5]!.includes('Jump to the sous-chef')).toBe(true);
+	expect(lines[7]!.includes('Program status:')).toBe(true);
+	expect(lines[8]!.includes('✗ error')).toBe(true);
+	expect(view.lastFrame().includes('Move down')).toBe(false);
 });
 
-test.serial('a tall pane shows every shortcut with no scroll hint', async t => {
+test('a tall pane shows every shortcut with no scroll hint', async () => {
 	const view = await open(60);
-	t.teardown(async () => {
+	teardown(async () => {
 		await view.unmount();
 	});
 	await until(
 		() => view.lastFrame().includes('Close all done/canceled spaces'),
-		view.lastFrame,
+		{frame: view.lastFrame},
 	);
 
 	const frame = view.lastFrame();
-	t.true(frame.includes('Move down'));
-	t.false(frame.includes('j/k scroll'));
+	expect(frame.includes('Move down')).toBe(true);
+	expect(frame.includes('j/k scroll')).toBe(false);
 });
 
-test.serial('keys that arrive together each scroll a line', async t => {
+test('keys that arrive together each scroll a line', async () => {
 	const view = await open(13);
-	t.teardown(async () => {
+	teardown(async () => {
 		await view.unmount();
 	});
-	await until(() => shortPaneShown(view.lastFrame()), view.lastFrame);
+	await until(() => shortPaneShown(view.lastFrame()), {frame: view.lastFrame});
 	const before = view.lastFrame().split('\n');
 
 	await view.stdin.write('jjj');
-	await until(
-		() => view.lastFrame().split('\n')[5] === before[8],
-		view.lastFrame,
-	);
-	t.pass();
+	await until(() => view.lastFrame().split('\n')[5] === before[8], {
+		frame: view.lastFrame,
+	});
+	expect().pass();
+});
+
+test('the status legend draws each icon in its rail color', async () => {
+	const view = await open(60);
+	teardown(async () => {
+		await view.unmount();
+	});
+	await until(() => view.lastFrame().includes('unread'), {
+		frame: view.lastFrame,
+	});
+	const legend = view
+		.captureSpans()
+		.lines.find(line => line.spans.some(span => span.text.includes('unread')))!;
+	const dots = legend.spans.filter(span => span.text.trim() === '●');
+	expect(
+		dots.map(span =>
+			['green', 'blue'].find(color =>
+				span.fg.equals(parseColor(terminalColor(color))),
+			),
+		),
+	).toStrictEqual(['green', 'blue']);
 });

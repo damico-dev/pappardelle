@@ -71,6 +71,14 @@ agent_profiles:
 # (optional, default: claude)
 # agent_profile: codex
 
+# Approval classifier for `pappardelle answer` (optional).
+# Unset tries `claude` (haiku) and falls back to `agy` (gemini-4-hydrogen-low)
+# when `claude` is not installed. Set `command` to `claude` or `agy` (or a path
+# to one) to pin a backend directly.
+# approval_classifier:
+#   command: agy
+#   model: gemini-4-hydrogen-low
+
 # Commands to run after git worktree is created (optional).
 # Without this section, create-worktree.sh just creates the branch.
 # Uses the same CommandConfig format as profile commands.
@@ -426,7 +434,9 @@ Invalid .pappardelle.yml configuration:
 Please fix the configuration and try again.
 ```
 
-A config that fails validation, fails to parse or can't be read is invalid, never treated as a missing one, so nothing falls back to the built-in defaults in its place:
+When more than one config file exists, an error that comes from a single file names it, as in `.pappardelle.local.yml: agent_profiles.opus.model: must be a string`.
+
+A config that fails validation, fails to parse, has a layer whose top level isn't a map or can't be read is invalid, never treated as a missing one, so nothing falls back to the built-in defaults in its place:
 
 - The TUI still starts, and the rail shows `.pappardelle.yml is invalid: …` until the file loads. Settings read once at startup (keybindings, watchlists, `auto_remove_when_done`, rail layout) stay off until Pappardelle restarts, and the rail says so when the file loads
 - Spaces aren't created or opened: the new-space dialog shows the errors, `idow` and `pappardelle <prompt>` exit with them, and keybinding commands don't run
@@ -497,6 +507,10 @@ interface PappardelleConfig {
 	initialization_command?: string; // Skill the agent runs on new sessions, without its prefix (e.g. "idow"). Agent-agnostic; replaces claude.initialization_command.
 	agent_profiles?: Record<string, AgentProfileConfig>; // Named agent profiles for the agent pane. Built-in "claude" always exists.
 	agent_profile?: string; // Default agent profile name for all profiles (default: "claude"). Per-profile overridable.
+	approval_classifier?: {
+		command?: string; // "claude", "agy", or an absolute path to one. Unset tries claude and falls back to agy on ENOENT.
+		model?: string; // Model passed to the classifier CLI; requires command (defaults to "haiku" for claude, "gemini-4-hydrogen-low" for agy).
+	};
 	claude?: {
 		initialization_command?: string; // DEPRECATED: use the top-level initialization_command
 		dangerously_skip_permissions?: boolean; // Launch with --dangerously-skip-permissions (claude agents only)
@@ -514,10 +528,12 @@ interface AgentProfileConfig {
 	is_claude?: boolean; // Force/suppress claude treatment. Unset = basename of first token == "claude".
 	model?: string; // Launch model, rendered through model_args. "" = no flag.
 	effort?: string; // Reasoning effort, rendered through effort_args. "" = no flag.
+	mode?: string; // Execution mode, rendered through mode_args. "" = no flag.
 	model_args?: string; // Flag template containing {model}. Built in for claude, codex and agy.
 	effort_args?: string; // Flag template containing {effort}. Built in for claude, codex and agy.
+	mode_args?: string; // Flag template containing {mode}. Built in for agy ("--mode {mode}").
 	prompt_args?: string; // Template with {prompt} once, for a CLI that won't take a bare prompt. Built in for agy ("-i {prompt}").
-	skill_prefix?: string; // Goes before a skill name (initialization_command, send_skill). "$" for codex, "/" otherwise.
+	skill_prefix?: string; // Goes before a skill name (initialization_command, the sous-chef launch prompt, send_skill). "$" for codex, "/" otherwise.
 	env?: Record<string, string>; // Variables set on the agent's tmux session. Strings only, no PAPPARDELLE_ names. Merged per variable across layers.
 }
 
@@ -818,19 +834,19 @@ profiles:
 
 ## Agent profiles
 
-An agent profile is a named launch definition for the agent pane (the pane that runs Claude Code by default): the command, its args and resume args, the model and reasoning effort, and whether it gets Claude treatment. The `agent_profiles` section defines them, and `agent_profile` — settable globally and per workspace profile — selects one by name. This is what lets a profile run the OpenAI Codex CLI, the Antigravity CLI (`agy`) or any other CLI instead of Claude.
+An agent profile is a named launch definition for the agent pane (the pane that runs Claude Code by default): the command, its args and resume args, the model, reasoning effort and execution mode, and whether it gets Claude treatment. The `agent_profiles` section defines them, and `agent_profile` — settable globally and per workspace profile — selects one by name. This is what lets a profile run the OpenAI Codex CLI, the Antigravity CLI (`agy`) or any other CLI instead of Claude.
 
-Claude, Codex and agy are built in: a profile for one of them needs only `command`, `model` and `effort`. Pappardelle supplies the rest from `scripts/builtin-agents.json`, keyed by the command's basename, and any field the profile sets wins:
+Claude, Codex and agy are built in: a profile for one of them needs only `command`, `model`, `effort` and `mode`. Pappardelle supplies the rest from `scripts/builtin-agents.json`, keyed by the command's basename, and any field the profile sets wins:
 
-| Agent    | `model_args`      | `effort_args`                        | `prompt_args` | `resume_args`                 | `skill_prefix` |
-| -------- | ----------------- | ------------------------------------ | ------------- | ----------------------------- | -------------- |
-| `claude` | `--model {model}` | `--effort {effort}`                  | bare prompt   | `--resume {session_id}`       | `/`            |
-| `codex`  | `-m {model}`      | `-c model_reasoning_effort={effort}` | bare prompt   | `resume {session_id}`         | `$`            |
-| `agy`    | `--model {model}` | `--effort {effort}`                  | `-i {prompt}` | `--conversation {session_id}` | `/`            |
+| Agent    | `model_args`      | `effort_args`                        | `mode_args`     | `prompt_args` | `resume_args`                 | `skill_prefix` |
+| -------- | ----------------- | ------------------------------------ | --------------- | ------------- | ----------------------------- | -------------- |
+| `claude` | `--model {model}` | `--effort {effort}`                  | —               | bare prompt   | `--resume {session_id}`       | `/`            |
+| `codex`  | `-m {model}`      | `-c model_reasoning_effort={effort}` | —               | bare prompt   | `resume {session_id}`         | `$`            |
+| `agy`    | `--model {model}` | `--effort {effort}`                  | `--mode {mode}` | `-i {prompt}` | `--conversation {session_id}` | `/`            |
 
 The claude entry follows Claude gating (below) rather than the basename. A wrapper around codex or agy (`codex-local`, `env FOO=1 agy`) doesn't match an entry, so it sets these fields itself.
 
-agy's model ids already name an effort (`gemini-4-argon-medium`). With an Argon id, agy ignores `--effort` and the id's effort and runs Gemini 4 Argon (Medium). To set `effort` on an agy profile, use the base model name (`model: gemini-4-argon`, `effort: high`).
+agy's model ids can already name an effort (`gemini-4-hydrogen-medium`, ending in `-low`, `-medium`, `-high`, `-xhigh` or `-max`). Combining an effort-suffixed agy model id with `effort` causes agy to warn and silently switch to another model, so config validation rejects that combination. To set `effort` on an agy profile, use the base model name (`model: gemini-4-hydrogen`, `effort: high`).
 
 Agent profiles are separate from the workspace `profiles` section: a workspace profile picks the agent profile its spaces run with `agent_profile:`.
 
@@ -874,20 +890,23 @@ profiles:
 | `is_claude`    | `boolean` | derived  | Force or suppress claude treatment (see below). Unset ⇒ basename of the command's first token == `claude`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `model`        | `string`  | —        | Model to launch with, substituted into `model_args`. Not validated against known names, so a typo surfaces when the CLI rejects it. `''` passes no flag.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `effort`       | `string`  | —        | Reasoning effort to launch with, substituted into `effort_args`. `''` passes no flag.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `mode`         | `string`  | —        | Execution mode to launch with, substituted into `mode_args`. For `agy`, accepts `accept-edits`, `auto`, or `plan` (leaving it unset uses agy's global `settings.json`, and `''` clears an inherited value so no `--mode` flag is passed).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `model_args`   | `string`  | built in | Flag template containing `{model}`. Built in for claude, codex and agy; any other CLI needs it before `model` can be set.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `effort_args`  | `string`  | built in | Flag template containing `{effort}`. Built in for claude, codex and agy.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `prompt_args`  | `string`  | built in | How the launch prompt reaches the CLI, with `{prompt}` standing in for it exactly once. Built in for agy (`-i {prompt}`), which refuses a bare prompt; any other agent gets the prompt as its last bare argument. Applies to the prompt `idow` launches with; a relaunch with no prompt leaves it out.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `skill_prefix` | `string`  | built in | What goes before a skill name: the `initialization_command` at launch and `send_skill` keybindings. Built in: `$` for codex (codex runs skills as `$name` and keeps `/` for its own commands), `/` for anything else.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `mode_args`    | `string`  | built in | Flag template containing `{mode}`. Built in for agy (`--mode {mode}`); any other CLI needs it before `mode` can be set.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `prompt_args`  | `string`  | built in | How the launch prompt reaches the CLI, with `{prompt}` standing in for it exactly once. Built in for agy (`-i {prompt}`), which refuses a bare prompt; any other agent gets the prompt as its last bare argument. Applies to the prompt `idow` launches with and the sous-chef launch prompt; a relaunch with no prompt leaves it out.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `skill_prefix` | `string`  | built in | What goes before a skill name: the `initialization_command` at launch, the sous-chef launch prompt, and `send_skill` keybindings. Built in: `$` for codex (codex runs skills as `$name` and keeps `/` for its own commands), `/` for anything else.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `env`          | `map`     | `{}`     | Environment variables for the agent, e.g. `{CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: '1'}`. Set on the agent's tmux session when it is created, so they reach the resume attempt and the fresh launch alike, plus the shell left in the pane after the agent exits; the companion doesn't get them. Values must be strings (quote `'1'`), names must be valid variable names, and `PAPPARDELLE_` names are rejected since Pappardelle sets those. Layers merge it per variable, so a repo file can add or override one without repeating the rest. A change reaches a running space only once its session is recreated. Not for secrets: values are visible in tmux's environment and the `tmux new-session` argv. Values travel as `tmux new-session` arguments, which tmux caps at about 16KB in total, so keep them short. Adding env to `claude` means defining `agent_profiles.claude`, which needs `command: claude` like any other entry. |
 
 **Semantics:**
 
-- In the new-session profile picker, `a` on a profile opens a tmux popup to pick a different agent profile for that one launch (`idow --agent-profile <name>`). It isn't persisted: a relaunch of the space uses the profile's own `agent_profile` again and resumes that agent profile's conversation. Picking the same override again later resumes the override's. From the command line it is `pappardelle --agent-profile <name> <issue-key or prompt>` (the sous-chef's `space_open` has the same `agent_profile` option), and `pappardelle agent-profile list` prints the names it takes.
+- In the new-session profile picker, `a` on a profile opens a tmux popup to pick a different agent profile for the space (`idow --agent-profile <name>`). The space keeps it: later relaunches use it and resume its conversation until another agent profile is picked. From the command line it is `pappardelle --agent-profile <name> <issue-key or prompt>` (the sous-chef's `space_open` has the same `agent_profile` option), and `pappardelle agent-profile list` prints the names it takes.
 - `agent_profile:` is a **string reference** into the `agent_profiles:` map — no inline definitions. A built-in `claude` agent profile (command `claude`) always exists; defining `agent_profiles.claude` shadows it.
 - Resolution: workspace profile `agent_profile` → top-level `agent_profile` → `claude`. An explicit `agent_profile: ''` at the profile level clears an inherited reference back to claude.
+- An existing space relaunches on the agent profile it last ran, not the one config names now, so switching `agent_profile` doesn't strand a space's conversation. Only new spaces, and the main space, follow the config; pick an agent profile explicitly to move an existing space. idow says so when the two differ, and warns when the last-run agent profile is no longer defined, in which case the configured one launches.
 - Referencing an undefined agent profile is a validation error, as is an `agent_profiles` entry without a `command`. `idow` fails the same way on an undefined name.
-- `model` and `effort` reach the CLI through their templates, placed after `args` and before the resume args, so codex's `resume` subcommand still follows every flag. Values that aren't a bare token are single-quoted for the shell (`'claude-opus-5[1m]'`). Setting `model` or `effort` on a CLI with no template, or a template without its placeholder, is a validation error in the TUI and an error in `idow`.
-- `env` is per agent profile, so the sous-chef, which launches with the top-level `agent_profile`, gets it only if that profile sets it. To give spaces a variable the sous-chef shouldn't have (Claude Code's `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`, say), put it on the agent profiles workspace profiles select and leave the top-level one without it. `env:` replaces `command: env X=1 claude`, which also loses claude gating without `is_claude: true`
+- `model`, `effort` and `mode` reach the CLI through their templates, placed after `args` and before the resume args, so codex's `resume` subcommand still follows every flag. Values that aren't a bare token are single-quoted for the shell (`'claude-opus-5[1m]'`). Setting `model`, `effort` or `mode` on a CLI with no template, or a template without its placeholder, is a validation error in the TUI and an error in `idow`.
+- `env` is per agent profile, so the sous-chef, which launches with `sous_chef.agent_profile` (or the top-level `agent_profile`), gets it only if that profile sets it. To give spaces a variable the sous-chef shouldn't have (Claude Code's `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`, say), put it on the agent profiles workspace profiles select and leave the sous-chef's without it. `env:` replaces `command: env X=1 claude`, which also loses claude gating without `is_claude: true`
 - Claude agent profiles that set no `model` or `effort` of their own fall back to the deprecated `claude.model` / `claude.effort` (see [Claude Configuration](#claude-configuration)); other CLIs never read those
 
 **Claude gating.** Several behaviors Pappardelle injects are Claude Code features, not generic agent features: the `~/.claude.json` pre-trust write, the `--name`/`--dangerously-skip-permissions` flags, the `--model`/`--effort` templates, and the `--resume {session_id}` default. Whether an agent gets them is decided by the agent profile's explicit `is_claude` when set, else by whether the basename of the command's first token equals `claude`:
@@ -896,8 +915,9 @@ profiles:
 - Wrappers with other names (`claude-local`, `my-claude-wrapper`) don't auto-detect — they opt in with `is_claude: true`. Without it they're generic agents: the `claude:` block silently no-ops for them, and `model`/`effort` need templates.
 - `is_claude: false` works in reverse: a binary that happens to be named `claude` can opt out of the injections
 - Not gated: `initialization_command` (the launch prompt — every agent gets it, through `prompt_args` where set) and the companion pane
+- `agy` profiles also pre-trust each worktree in `~/.gemini/antigravity-cli/settings.json` (`trustedWorkspaces`) on launch so agy does not stop on a folder-trust dialog
 
-**Sessions and status.** The agent pane's tmux sessions are named `agent-{repo}-{key}` (renamed from the old `claude-{repo}-{key}`; live legacy sessions are automatically renamed in place at startup and on attach). The profile a space was created or last picked with is persisted. When the TUI recreates a dead session, or `idow` reopens an existing space without `--profile`, it resolves the agent profile (and model/effort/companion) from that profile. Spaces that predate profile persistence fall back to issue-title keyword matching in the TUI and to `default_profile` in `idow`. The TUI's status rail is fed by Claude Code hooks, so non-claude agents show an `unknown` status icon.
+**Sessions and status.** The agent pane's tmux sessions are named `agent-{repo}-{key}` (renamed from the old `claude-{repo}-{key}`; live legacy sessions are automatically renamed in place at startup and on attach). The profile a space was created or last picked with is persisted. When the TUI recreates a dead session, or `idow` reopens an existing space without `--profile`, it resolves the agent profile (and model/effort/mode/companion) from that profile. Spaces that predate profile persistence fall back to issue-title keyword matching in the TUI and to `default_profile` in `idow`. Claude Code reports rail status through its hooks, and Codex, OpenCode, Pi and agy report natively via OSC 7501 program status (Pappardelle sets `PI_PROGRAM_STATUS=1` and `AGY_CLI_OSC7501=on` on agent sessions automatically). Other CLIs without OSC 7501 show an `unknown` status icon.
 
 Example codex and agy launches, given the config above and issue STA-123:
 
@@ -912,14 +932,15 @@ agy --model gemini-4-argon-medium --conversation <recorded id> || <clear-error> 
 
 Relaunching a workspace's agent (the TUI recreating a dead session, `idow` reopening a space) resumes the workspace's own conversation by id. "Most recent" resume flags aren't safe for this: codex's `resume --last` picks the newest codex session from any directory, so it would pull another workspace's conversation in.
 
-- The agent's hooks record its session id in `~/.pappardelle/repos/<repo>/space-state/<KEY>.agent-sessions.json`, under its agent profile's name with the pid and start time of the agent process (`{<agent profile>: {session_id, pid, started}}`), on `SessionStart` and `UserPromptSubmit`. A new conversation in the pane (Claude's `/clear`, say) replaces that agent profile's id. While that process runs (the same pid with the same start time, since pids get reused), no other agent can replace it; a relaunch can.
+- The agent's hooks record its session id in the [state database](#state-database), under its agent profile's name with the pid and start time of the agent process, on `SessionStart` and `UserPromptSubmit`. A new conversation in the pane (Claude's `/clear`, say) replaces that agent profile's id. While that process runs (the same pid with the same start time, since pids get reused), no other agent can replace it; a relaunch can.
+- The relaunch uses the space's last-run agent profile, so a config that has since switched agents still reopens the conversation (see Agent profiles above). The main space follows its configured one.
 - `{session_id}` in `resume_args` is replaced with the id recorded under the launching agent profile. With nothing recorded, claude falls back to `--continue`, which only looks in the workspace's directory, so spaces from before id recording keep their conversation. Other agents skip the resume attempt and launch fresh.
 - Claude records through the `update-status.py` hook Pappardelle already installs. Codex records through `record-agent-session.py`, which `pappardelle plugin install` adds to `~/.codex/hooks.json`. Codex asks to trust a new hook on its next launch; until it's trusted, codex spaces launch fresh.
-- agy records through the same `record-agent-session.py`, which the plugin registers for agy as the named hook `pappardelle-session` (see [`hooks.json`](plugins/pappardelle/hooks.json)), on `SessionStart` and `PreInvocation`. agy's subagents fire those hooks from the agy process with their own ids, so for agy the first id recorded stays until the process exits: a new conversation in the pane (`/clear`) isn't followed, and a relaunch reopens the first one
+- agy records through the same `record-agent-session.py`, which the plugin registers for agy as the named hook `pappardelle-session` (see [`hooks.json`](plugins/pappardelle/hooks.json)), on `SessionStart` and `PreInvocation`. A new conversation in the pane (`/clear`) updates the recorded id so a relaunch opens the new conversation, while another agy process cannot overwrite a live owner's id (if an agy subagent fires `PreInvocation` from the same pid, its id may replace the recorded one until the next top-level turn)
 - Any agent with Claude Code-style hooks (a JSON payload on stdin carrying `session_id`) can use `record-agent-session.py` the same way
 - Agents started from inside the agent (Claude running codex for a review, `claude -p` in a script) inherit the pane's environment, so the hook only records the agent that is the pane's top-level process, and only when it is the same kind as the agent profile: Claude's hook records for a claude agent profile, `record-agent-session.py` for any other. The agent profile's `command` can be a wrapper (`claude-local`, `env FOO=1 codex`). Claude started by hand in a non-claude pane, or the reverse, isn't recorded. Two non-claude agents look the same to the hook: agy run by hand in a pane whose codex has exited saves its id under the codex profile, and the relaunch falls back to a fresh codex.
 - codex 0.159+ runs hooks in its shared app-server daemon, outside the pane. For those the hook finds the agent session whose directory holds the hook's `cwd` and records into that space, when its agent profile isn't a claude one. The first conversation's id is kept until the pane's codex exits, so after a new chat in the pane a relaunch reopens the first one. The hook only tells claude apart from other agents: a codex run by hand in an agy space's companion pane, before the agy has recorded, saves its id under the agy profile, and the relaunch then opens a new agy conversation
-- `idow` deletes the recorded sessions when it starts a new issue, since they belonged to an earlier workspace with the same key. Recreating the worktree of an existing issue keeps them
+- `idow` deletes the recorded sessions and the last-run agent profile when it starts a new issue, since they belonged to an earlier workspace with the same key. Recreating the worktree of an existing issue keeps them
 
 ## Claude Configuration
 
@@ -994,7 +1015,7 @@ profiles:
         - Bash,Read,Write,Edit,Glob,Grep,Agent,Skill,Monitor
 ```
 
-When the TUI creates a space's session again (after a crash, or after the agent exits), it uses the profile that `idow` saved for the space in `~/.pappardelle/repos/<repo>/space-state/<KEY>.json` (or in the database, with [`experimental.sqliteState`](#experimental-sqlite-state) on). `pappardelle space get KEY --field profile` prints it. Only a space with no saved profile (or a saved name that no profile has now) falls back to the issue title's keywords. So still give a restricted profile a keyword that its issue titles always contain, and put it above any profile that shares a keyword with it, because file order wins a tie. The same order applies to `agent_profile` and `companion_command`.
+When the TUI creates a space's session again (after a crash, or after the agent exits), it uses the profile that `idow` saved for the space in the [state database](#state-database). `pappardelle space get KEY --field profile` prints it. Only a space with no saved profile (or a saved name that no profile has now) falls back to the issue title's keywords. So still give a restricted profile a keyword that its issue titles always contain, and put it above any profile that shares a keyword with it, because file order wins a tie. The same order applies to `agent_profile` and `companion_command`.
 
 Omitting `model`, `effort` and `extra_args` everywhere leaves the launch command byte-identical to a config that predates them; nothing is passed to the CLI unless you ask for it.
 
@@ -1033,7 +1054,7 @@ issue_watchlist:
 4. If `key_prefixes` is configured, results are filtered client-side to only issues whose key prefix is in the allowlist
 5. If `labels` is configured, results are filtered client-side to only include issues with at least one matching label
 6. New issues (not already in the space list) are auto-spawned as full workspaces via `idow`
-7. If `max_workspaces` is set, only as many new issues as there are free slots are spawned, oldest first. Slots are recorded in `~/.pappardelle/repos/<repo>/watchlist-spawns.json`, so the cap holds across restarts and across several Pappardelle instances on the same repo. Workspaces opened before `max_workspaces` was set, or opened by hand, don't count
+7. If `max_workspaces` is set, only as many new issues as there are free slots are spawned, oldest first. Slots are recorded in the [state database](#state-database), so the cap holds across restarts and across several Pappardelle instances on the same repo. Workspaces opened before `max_workspaces` was set, or opened by hand, don't count
 8. Each issue is only spawned once per Pappardelle session (tracked in memory)
 
 **Note:** The `assignee: me` value uses `currentUser()` in Jira JQL and `me` in linctl, both of which resolve to the authenticated user automatically. When `assignee` is omitted, issues from all assignees matching the configured statuses will be watched.
@@ -1091,25 +1112,62 @@ auto_remove_when_done?: boolean;
 - No safety guards: a Done ticket is removed even if its branch has uncommitted changes or an open PR. Pair with `pre_workspace_deinit` if you want a guard.
 - Piggybacks on the 10s `loadSpaces` refresh, so newly-Done tickets disappear within a poll cycle.
 
-## Sous-chef key
+## Terminal backend
 
-The top-level `sous_chef_key` sets the key that jumps to the sous-chef: from any pane in the Pappardelle window (the rail, an agent pane or a companion pane), it selects the `main` space and focuses its agent pane. It is on by default with `M-s` (Option+s). When the rail has focus, plain `s` does the same; it is an overridable default like `g`, so a custom `s` keybinding replaces it.
+The top-level `backend` chooses what runs each space's agent, companion and splits, and where the rail shows them: `tmux` (the default), `herdr` or `herdr-app`. `PAPPARDELLE_BACKEND` overrides it for one run, so `PAPPARDELLE_BACKEND=herdr pappardelle` tries a backend without editing a config.
+
+`tmux` is the default and the supported backend. `herdr` and `herdr-app` are experimental: some things work only under tmux (see the table below), and their behaviour may change between releases.
 
 ```yaml
-sous_chef_key: M-j # default: M-s; false turns it off
+backend: herdr # experimental; default: tmux
 ```
 
 ```typescript
-sous_chef_key?: string | false;
+backend?: 'tmux' | 'herdr' | 'herdr-app';
 ```
 
-- The value is a tmux key name, as `bind-key` takes it: `M-s` for Option+s, `C-g` for Ctrl+g, `F12`
-- The default `M-s` is zsh's `spell-word` in emacs mode, which shells inside the Pappardelle window lose; pick another key if you use it
-- `M-` keys need the terminal to send Option as Meta (an "Option as Meta" or "Option as Alt" setting on macOS)
-- Pappardelle binds the key in tmux's root table, so it replaces a root binding of your own for the same key. The binding acts only in Pappardelle's window: in any other window the key is passed on to the program running there, and it keeps being passed on after Pappardelle quits
-- Set it in `.pappardelle.local.yml` to change it for yourself only
-- If Pappardelle is killed without a clean exit while running inside a window of your own tmux session, the key stays bound in that window until Pappardelle runs there again or the window closes
-- `pappardelle highlight main --focus` does the same from a script
+- Names are exact and case-sensitive, with no aliases. An unknown value in the config or in `PAPPARDELLE_BACKEND` is an error: Pappardelle prints `<value> is not a backend. Use one of: tmux, herdr, herdr-app` and exits 2
+- `tmux` runs a `pappardelle-<repo>` session for the rail, and per-space `agent-<repo>-<key>` / `companion-<repo>-<key>` sessions on the `pappardelle_inner` socket. Viewer panes run `tmux attach`
+- `herdr` and `herdr-app` both run each space's programs as [herdr-core](https://herdr.dev) (`hc`) terminals, labelled with the space's key and repo. They differ in what shows them
+- `herdr` shows them in a `herdr` workspace for the repo. Viewer panes run `hc attach`. Running `pappardelle` outside a herdr pane, inside tmux included, opens or focuses that workspace, starting a herdr server if none is running. Quitting the rail leaves its pane at a shell, and the next `pappardelle` runs the rail there again
+- `herdr-app` shows them in the Herdr desktop window. Start Pappardelle from a pane in Herdr: it lays out the tab it starts in, with the rail, the agent pane and the companion pane. Outside the window it says so and exits
+- The agent command, env, resume and companion command are the same under every backend. Each space's programs get `PAPPARDELLE_BACKEND`
+- Programs keep running when the rail quits, as tmux sessions do: hc keeps a terminal alive with no viewer attached
+- Pappardelle doesn't ask hc to replace a program that dies (hc's `keep`): an agent or companion ended by a signal, or by a restart of the core, finishes as if it had exited. The agent resumes its session the next time the space is shown
+- A send into an agent showing an approval or question is refused under every backend. Under herdr-core, hc reports the prompt and Pappardelle gives the same `prompt` result
+- Agent status under herdr-core comes from what the agent reports to hc. The tmux startup gate, which holds an agent until its status monitor attaches, and the hidden status bar on inner sessions have no equivalent
+
+What each backend needs installed, beside Pappardelle's own prerequisites:
+
+| Backend     | Needs                                                                                                           |
+| ----------- | --------------------------------------------------------------------------------------------------------------- |
+| `tmux`      | tmux                                                                                                            |
+| `herdr`     | `hc` (`curl -fsSL https://releases.herdr.dev/core/install.sh \| sh`) and the `herdr` CLI (`brew install herdr`) |
+| `herdr-app` | `hc`, and the Herdr app (`brew install --cask herdr-app`), with Pappardelle started from a pane in its window   |
+
+What differs between them:
+
+| Behaviour                                                                                                 | `tmux`                                                               | `herdr`                                                                                                                                                                                                                       | `herdr-app`                                                    |
+| --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| Pane sizes                                                                                                | Pappardelle's layout, kept on every resize                           | Pappardelle's layout, set again when the tab resizes                                                                                                                                                                          | Pappardelle's layout once at startup; a drag of yours stays    |
+| Split border drags remembered                                                                             | Yes                                                                  | No                                                                                                                                                                                                                            | No                                                             |
+| `pappardelle companion width` / `companion_width`                                                         | Yes                                                                  | No: `Nothing stored`, exit 1                                                                                                                                                                                                  | No: `Nothing stored`, exit 1                                   |
+| Typing without Enter (`companion keys --no-enter`, `companion_type` with `enter: false`, `answer --text`) | Yes                                                                  | No: refused, exit 1                                                                                                                                                                                                           | No: refused, exit 1                                            |
+| A draft in the agent's input box                                                                          | Pappardelle refuses the send unless forced; scheduled sends wait     | hc holds the send up to 60 s while someone types                                                                                                                                                                              | hc holds the send up to 60 s while someone types               |
+| `sous_chef.key`                                                                                           | Bound in tmux                                                        | Not bound; with the sous-chef enabled, the rail shows a notice                                                                                                                                                                | Not bound; with the sous-chef enabled, the rail shows a notice |
+| `restart`, `restart --hard`, `update --restart-tuis`, `tui panes`, `tui focus-log` and their tools        | Yes                                                                  | `… is not supported under backend: herdr`, exit 1                                                                                                                                                                             | `… is not supported under backend: herdr-app`, exit 1          |
+| Keys                                                                                                      | Every key name                                                       | Not shifted symbols (`!`, `?`, `:`, `~`), Alt with a capital or a shifted symbol, Ctrl on a digit or a symbol other than `@ [ \ ] /`, Shift on Space or BSpace, Ctrl with Shift on a letter, the keypad (`KP…`), or non-ASCII | Same as `herdr`                                                |
+| `shown` in `companion list`                                                                               | `true` or `false`                                                    | `unknown`                                                                                                                                                                                                                     | `unknown`                                                      |
+| Dialogs                                                                                                   | tmux popups                                                          | Inside the rail; no `a` agent override, beads issue viewer or config-fix offer                                                                                                                                                | Same as `herdr`                                                |
+| [Program resume](README.md#program-resume) (OSC 7577)                                                     | Panes restore their records; the rail reports itself to its terminal | No: panes start their configured programs, and nothing is reported                                                                                                                                                            | Same as `herdr`                                                |
+| `tmux` and `panes` in `space get`, `tmuxSession` in `spaces`                                              | Filled                                                               | `null`                                                                                                                                                                                                                        | `null`                                                         |
+
+- Keys are tmux's key names under every backend: `Escape`, `Enter`, `Tab`, `BTab`, `Space`, `BSpace`, the arrows, `Home`, `End`, `PageUp` (`PPage`, `PgUp`), `PageDown` (`NPage`, `PgDn`), `Delete` (`DC`), `Insert` (`IC`), `F1` to `F12`, the keypad (`KP0` to `KP9`, `KP/`, `KP*`, `KP-`, `KP+`, `KP.`, `KPEnter`) or one character, each after any of the modifiers `C-` (or `^`), `M-` and `S-`, such as `M-Enter`, `C-Left`, `S-Up` or `C-M-x`
+- A key herdr-core cannot type stops the whole press before anything is typed: `Nothing pressed: ~ cannot be typed under backend: herdr`. Capital letters are typed as Shift plus the letter
+- When the terminal runtime can't be asked (say hc isn't installed, or the core doesn't answer), nothing reads that as no agent running: `spaces` exits 1 and `space get`/`space list` exit 4, each saying why in its text and in `runtimeUnavailable` in its JSON, with statuses from the hook's last record; the rail shows the spaces' status as unknown and lists the reason with its errors
+- Plain `pappardelle update` under a herdr backend installs, then says the running TUIs need restarting by hand (quit with `q` and run `pappardelle` again) and exits 0
+- Under `herdr-app`, a space's terminal takes the size of the pane that shows it. When you select another space it goes back to hc's headless size, 200x120, so an agent's screen reflows on every switch
+- Companion splits work under both herdr backends. Under `herdr-app`, a change to which splits exist or how they are arranged makes the split panes again; a restarted program is shown in its existing pane
 
 ## Workspace-Aware Agents
 
@@ -1126,63 +1184,108 @@ workspace_aware_agents?: boolean;
 - **On:**
   - the pappardelle MCP server serves its tools (`companion_*`, `space_*`, `spaces_list`, `link_pr` and the rest) in this repo
   - the server's instructions tell each agent which space it's in, to keep the companion showing its work, and how to message other spaces
-  - Codex and Pi get the same companion rules at launch, and agy gets them in a rule file in its worktree
+  - Codex and Pi get the companion rules at launch, and agy gets a git-excluded rule file (`.agents/rules/pappardelle.md`) in its worktree with its space identity, messaging rules (`space_send`), companion rules and, for `main` with `sous_chef.enabled: true`, the sous-chef routine
 - **Off:** the server serves nothing in this repo, as if it weren't a Pappardelle repo, and agents launch without the rules. The `pappardelle` CLI verbs work either way
 - The MCP server reads the flag when an agent starts, and the rules go in at launch, so a running agent keeps what it started with
 
 ## Sous-Chef Mode
 
-The top-level `sous_chef` flag tells the agent in the main checkout that it coordinates the repo's spaces. Off by default. It needs `workspace_aware_agents: true`, since the sous-chef works through the MCP tools; config validation rejects it without.
+The top-level `sous_chef` map runs the agent in the main checkout as the coordinator of the repo's spaces, and sets which agent profile it runs and the key that jumps to it.
 
 ```yaml
-sous_chef: true # default: false
+sous_chef:
+  enabled: true # default: false
+  agent_profile: claude # default: the top-level agent_profile
+  key: M-s # default: M-s; false or '' turns it off
 ```
 
 ```typescript
-sous_chef?: boolean;
+sous_chef?: {
+	enabled?: boolean;
+	agent_profile?: string;
+	key?: string | false;
+};
 ```
 
-- The main checkout's Claude agent launches as `sous-chef` with `/sous-chef` as its first prompt, so it opens on the board. A resumed conversation gets the prompt too
+| Field           | Type              | Default                   | Description                                                                                                                                                                                                                   |
+| --------------- | ----------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`       | `boolean`         | `false`                   | Turns sous-chef mode on. Needs `workspace_aware_agents: true`, since the sous-chef works through the MCP tools; config validation rejects it without.                                                                         |
+| `agent_profile` | `string`          | top-level `agent_profile` | The agent profile the main checkout's agent launches with while `enabled` is true, a name from `agent_profiles:` (or `claude`). `''` or leaving it out uses the top-level `agent_profile`. Workspace profiles keep their own. |
+| `key`           | `string \| false` | `M-s`                     | The tmux key that jumps to the sous-chef. See [Sous-chef key](#sous-chef-key).                                                                                                                                                |
+
+- Each field merges on its own across config layers, so `~/.pappardelle/.pappardelle.yml` can name the sous-chef's `agent_profile` for every repo while each repo sets `enabled`
+- The main checkout's agent launches with `<skill_prefix>sous-chef` as its first prompt when it is Claude, Codex (`$sous-chef`), agy (`-i '/sous-chef'`), or a profile that sets `prompt_args`, so it opens on the board. A resumed conversation gets the prompt too. Claude agents also get `--name sous-chef`
 - The rail and the agent pane's frame show the main space as `sous-chef`. The CLI and MCP tools still take the key `main`
 - The pappardelle MCP server tells a session in the repo but outside any space to keep the other spaces moving: watch them with `space_watch`, bring each prompt and question to you, and answer on your word
-- It tells agents inside a space they can reach the coordinator with SendMessage to `sous-chef`
+- It tells Claude agents inside a space to reach the coordinator with SendMessage to `sous-chef` when the sous-chef runs Claude, and with `space_send` to `main` when it runs another agent. agy spaces are always told to use `space_send`
 - The launch applies when the TUI next starts the main checkout's agent session. To apply it now, end that session (`/exit`, then `exit` in the shell left behind) and select the main row again
 - Put your own instructions for the sous-chef in `SOUS-CHEF.md` at the main checkout's root, such as which spaces to prioritize, what it may approve without asking, or how to report. `/sous-chef` reads it first and follows it over its own routine, and the MCP instructions point the sous-chef at it so it still applies after the conversation is compacted. Commit it to share it, or leave it untracked to keep it to yourself
-- A main checkout running Codex or another non-Claude agent gets the instructions and the rail label, but no rename or `/sous-chef` prompt
+- A main checkout running Pi or another unregistered CLI without `prompt_args` gets the MCP instructions and the rail label, without a rename or bare `/sous-chef` prompt
 
-## Experimental: SQLite State
+### Sous-chef key
 
-`experimental.sqliteState` keeps Pappardelle's state in one SQLite database, `~/.pappardelle/state.db`, shared by every repo. Off by default.
+`sous_chef.key` sets the key that jumps to the sous-chef: from any pane in the Pappardelle window (the rail, an agent pane or a companion pane), it selects the `main` space and focuses its agent pane. It is on by default with `M-s` (Option+s), whether or not `enabled` is set. When the rail has focus, plain `s` does the same; it is an overridable default like `g`, so a custom `s` keybinding replaces it.
 
 ```yaml
-experimental:
-  sqliteState: true # default: false
+sous_chef:
+  key: M-j # default: M-s; false or '' turns it off
+```
+
+- The value is a tmux key name, as `bind-key` takes it: `M-s` for Option+s, `C-g` for Ctrl+g, `F12`
+- The default `M-s` is zsh's `spell-word` in emacs mode, which shells inside the Pappardelle window lose; pick another key if you use it
+- `M-` keys need the terminal to send Option as Meta (an "Option as Meta" or "Option as Alt" setting on macOS)
+- Pappardelle binds the key in tmux's root table, so it replaces a root binding of your own for the same key. The binding acts only in Pappardelle's window: in any other window the key is passed on to the program running there, and it keeps being passed on after Pappardelle quits
+- Set it in `.pappardelle.local.yml` to change it for yourself only
+- If Pappardelle is killed without a clean exit while running inside a window of your own tmux session, the key stays bound in that window until Pappardelle runs there again or the window closes
+- `pappardelle highlight main --focus` does the same from a script
+- Only the tmux [backend](#terminal-backend) binds it. Under `herdr` and `herdr-app`, with the sous-chef enabled, the rail's header says `M-s: tmux only` for 10 s at startup, and `e` lists the full notice (not counted as an error); select the main row instead, and set `sous_chef.key: false` to drop the notice
+
+## Status Notifications
+
+The top-level `status_notifications` mode sets how the TUI reports spaces to the terminal it runs in as [program status](README.md#program-status), and so which spaces can make the terminal notify. Terminals such as Rex ring for blocked, error and done.
+
+```yaml
+status_notifications: sous_chef # default: sous_chef; all or off
 ```
 
 ```typescript
-experimental?: {sqliteState?: boolean};
+status_notifications?: 'sous_chef' | 'all' | 'off';
 ```
 
-- Set it in `~/.pappardelle/.pappardelle.yml` only. The database is shared by every repo, so config validation rejects the key in a project or local config
-- **On:** state is read from the database, and every write also updates the JSON file it replaces. Turning the flag off again loses none of it. Claude hook status and program status are the exception: they are stored nowhere and go through the [status daemon](#status-daemon)
-- **Off:** the database is never opened, no status daemon is started, and state is read from and written to the files
-- What the database holds: the open spaces and watchlist reservations, each space's identity, its saved profile, issue title, rail status, recap and PR links, issue meta, highlight requests, state colors, agent sessions, companion widths and layout requests, scheduled wake-ups and queued messages, the TUI marker and the update check
-- A space's identity is its worktree path, tmux socket and agent and companion session names, stored by `idow` when it creates the space and by the TUI for the main space when it starts. Everything that runs afterwards (the TUI, the CLI commands, the reaper, `supervise` and the hooks) looks them up rather than building them from the issue key. An identity is kept after its space closes, so a key opened again keeps its names. A space opened while the flag was off is given the identity `idow` would give it the next time the open spaces are read with the flag on. With the flag off, every space has the identity `idow` gives it
+| Mode        | What the terminal gets                                                                                                                                                                                                |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sous_chef` | Every space shows in the terminal's preview, but only the main space reports blocked, error and done. Every other space reports working or idle, with its real state in the message, so only the coordinator notifies |
+| `all`       | Every space with its real state, so any of them can notify                                                                                                                                                            |
+| `off`       | Nothing                                                                                                                                                                                                               |
+
+## State Database
+
+Pappardelle keeps its state in one SQLite database, `~/.pappardelle/state.db`, shared by every repo. Claude hook status and program status are the exception: they are stored nowhere and go through the [status daemon](#status-daemon).
+
+- What the database holds: the open spaces and watchlist reservations, each space's identity, its saved profile, issue title, rail status, recap and PR links, issue meta, highlight requests, state colors, agent sessions, companion widths and layout requests, scheduled wake-ups and queued messages, holds, the TUI marker and the update check
+- A space's identity is its worktree path, tmux socket and agent and companion session names, stored by `idow` when it creates the space and by the TUI for the main space when it starts. Everything that runs afterwards (the TUI, the CLI commands, the reaper, `supervise` and the hooks) looks them up rather than building them from the issue key. An identity is kept after its space closes, so a key opened again keeps its names
 - The startup reaper keeps a session when its name, or the name its split or legacy session belongs to, is stored for a space that is open, starting or closing, or for main. It reaps nothing when such a space has no stored identity
-- With the flag on, a hook outside a pane names its space from the stored worktree that holds its directory: no git and no tracker config. The main space reports its status under `<repo>-main` instead of its branch, and the rail and `supervise` read it there. A hook whose directory is in no stored space reports no status
-- A file changed while the flag was off is imported the next time it is read with the flag on
-- The issue title is stored each time Pappardelle reads the issue from the tracker, and when `idow` opens the space. In the space's state file it is the `issueTitle` field
-- `pappardelle space get` reads a space's stored values the same way in both modes. Scripts and hooks should use it rather than reading the database or the JSON files
-- Restart the TUI after changing the flag. A TUI that is already running keeps the mode it started with, and shows no status changes until it is restarted
-- Running agents need no restart. They follow within 5 seconds of that start: the hooks and each agent pane's status monitor read the flag from `~/.pappardelle/state-flag.json`, which Pappardelle rewrites when it starts
-- The hooks need a Python whose SQLite is 3.37 or newer to write to the database. With an older one they write files only, and each file is imported the next time it is read. Hook status does not use SQLite and is not affected
+- A hook outside a pane names its space from the stored worktree that holds its directory: no git and no tracker config. The main space reports its status under `<repo>-main`. A hook whose directory is in no stored space reports no status
+- The issue title is stored each time Pappardelle reads the issue from the tracker, and when `idow` opens the space
+- `pappardelle space get` reads a space's stored values. Scripts and hooks should use it rather than reading the database
+- The hooks need a Python whose SQLite is 3.37 or newer. A hook that cannot write to the database records nothing, and logs why to `~/.pappardelle/logs/hook-events.log` at most once a minute. Hook status does not use SQLite and is not affected
 - A database that cannot be opened or read does not stop the TUI. The rail keeps running without the spaces and other state it could not read, reports the failed reads in its error list, and reads the database again once it can, with no restart
-- Locks (`restart.lock`, `send-locks/`), the lease files in `program-status/`, `supervise.jsonl`, logs and config stay files in both modes
-- `PAPPARDELLE_SQLITE_STATE=1` or `0` overrides the config for one process and its children, `PAPPARDELLE_STATE_DB` moves the database, and `PAPPARDELLE_STATUS_SOCKET` moves the status daemon's socket. All three exist for tests
+- Locks (`restart.lock`, `send-locks/`), the lease files in `program-status/`, `supervise.jsonl`, logs and config stay files
+- `PAPPARDELLE_STATE_DB` moves the database and `PAPPARDELLE_STATUS_SOCKET` moves the status daemon's socket. Both exist for tests
+
+### Upgrading from state kept in files
+
+Builds before this one kept this state in JSON files under `~/.pappardelle/repos/<repo>/` (beside the database, with `experimental.sqliteState` on).
+
+- The first time the database is opened, everything in those files that the database doesn't already hold is imported, and the files are deleted. `install.sh` does this, so the files are gone once an update finishes
+- A file that can't be read as state is kept where it is, and the import logs it
+- After an update, restart every running Pappardelle TUI. One still on the older build no longer sees the state it kept in files
+- The import writes `~/.pappardelle/state-flag.json` with the flag on, so an agent pane's status monitor started by an older build sends its status to the status daemon within a second
+- `experimental.sqliteState` is ignored. A config that still sets it gets a deprecation warning naming the file to delete it from
 
 ### Status daemon
 
-With the flag on, the hooks and the agent panes' status monitors send Claude hook status and program status to the status daemon. It is one process per user, for every repo. It keeps the statuses in memory and pushes each change to the rail.
+The hooks and the agent panes' status monitors send Claude hook status and program status to the status daemon. It is one process per user, for every repo. It keeps the statuses in memory and pushes each change to the rail.
 
 - It listens on `~/.pappardelle/status-1.sock`, beside the database
 - It writes no state to disk. Its warnings and errors go to the log files
@@ -1191,8 +1294,6 @@ With the flag on, the hooks and the agent panes' status monitors send Claude hoo
 - A restarted daemon gets program status back within a second, because each status monitor sends its latest snapshot again. It gets hook status back from any process that was connected to it, such as a running TUI, which sends what it knew. With no such process, it has no hook status for an agent until that agent's next hook event
 - A hook event fired while no daemon runs is dropped
 - A status sent while the daemon cannot be reached is dropped too. An agent that asks for approval in the moment a daemon is being replaced can show its earlier status until its next hook event, or until the 10 minute timeout of an active status
-- After the flag is turned off, program status is written to files again within 5 seconds, and hook status is shown from each agent's next hook event
-- An agent session whose status monitor was started by a Pappardelle without the status daemon keeps writing snapshot files. Its status is still read, but reaches the rail on the 10 second refresh until that session restarts
 
 ## Issue Status Colors
 
@@ -1372,8 +1473,8 @@ companion_command?: string; // top-level and per-profile
 companion_splits:
   - name: tests
     command: bun test --watch
-    split: down # below the companion; right puts it beside. Default: down
-    size: 30% # cells, or a share of the companion column, along the split
+    split: down # with a size: below the companion; right puts it beside. Default: down
+    size: 30% # cells, or a share of the companion column, along the split. None: a grid cell
 
 profiles:
   backend:
@@ -1399,8 +1500,8 @@ companion_splits?: Array<{
 **How it works:**
 
 - **Started once per space.** The TUI starts the splits the first time it shows a space, and marks the space's companion session so they aren't started again. A split you close stays closed.
-- **Arranged in the order they're listed.** Each split comes off the companion's main pane, the same as `pappardelle companion run --pane NAME --split right|down`.
-- **Sizes follow drags.** Dragging the border of a split keeps its new size for that space. `pappardelle companion resize NAME --size N|N%` sets it too.
+- **Arranged in the order they're listed.** Each split with a size comes off the companion's main pane on its side, the same as `pappardelle companion run --pane NAME --split right|down --size N`. Under tmux, main and the splits with no size share what is left as a grid of even cells, as near square as the space allows, main first.
+- **Sizes follow drags.** Dragging the border of a split with a size keeps its new size for that space. `pappardelle companion resize NAME --size N|N%` sets it too, and takes the split out of the grid. A drag inside the grid lasts until the grid is laid out again.
 - **TUI only.** The terminal launchers (`open-*-agent.sh`) attach the companion's main session only, so splits show only in the TUI. A space opened with `idow` and never shown in the TUI has none yet. `pappardelle companion list`, `read` and `keys` reach splits from anywhere.
 
 Run splits through `companion_splits` rather than a `tmux split-window` inside `companion_command`: a split made inside the companion's session draws tmux's own divider inside the companion's frame.
@@ -1431,7 +1532,9 @@ When creating a new worktree, `idow` automatically copies these gitignored files
 
 Both use `cp -n` (no-clobber), so existing files in the worktree are never overwritten. If the source file doesn't exist, it's silently skipped.
 
-These copies are built into the `idow` script itself — you don't need to configure them in `post_workspace_init`.
+`CLAUDE.local.md` is linked rather than copied: the new worktree gets a symlink to the main checkout's file, so notes an agent adds from any worktree land in that one file. An existing `CLAUDE.local.md` in the worktree is left alone, and if git doesn't already ignore the name, idow adds it to the repository's `info/exclude` so the link is never committed.
+
+These copies and the link are built into the `idow` script itself — you don't need to configure them in `post_workspace_init`.
 
 ## Post-Workspace-Init Commands
 
@@ -1589,7 +1692,7 @@ All standard template variables are available: `${SCRIPT_DIR}`, `${WORKTREE_PATH
 
 You can create a `.pappardelle.local.yml` file in the same directory as `.pappardelle.yml` for personal keybinding overrides. This file is gitignored so it won't create noise in version control.
 
-The local file uses the same schema and is merged key by key over `.pappardelle.yml`, so any top-level setting (such as `sous_chef_key`) can be overridden there. The `keybindings` section is merged by key, with three operations:
+The local file uses the same schema and is merged key by key over `.pappardelle.yml`, so any setting (such as `sous_chef.key`) can be overridden there. The `keybindings` section is merged by key, with three operations:
 
 - **Add**: Keybindings with keys not in the base config are added
 - **Override**: Keybindings whose key matches a base keybinding replace it entirely
@@ -1662,8 +1765,8 @@ Additionally, `Enter` and `Delete` are reserved but use special key codes (not s
 ### Behavior
 
 - **`run` keybindings**: Commands run with `cwd` set to the selected workspace's worktree path. Status is shown in the header: "Running: {name}..." then "✓ {name} ({time})" or "✗ {name} failed". Only one custom command can run at a time. Template variables are expanded using the selected workspace's context.
-- **`send_to_claude` keybindings**: Text is sent directly to the Claude viewer pane (with Enter). Any partial input in the Claude prompt is cleared first. Useful for an agent's own commands like `/compact`.
-- **`send_skill` keybindings**: Like `send_to_claude`, with the skill prefix of the agent running in the space, so `address-pr-feedback` reaches claude as `/address-pr-feedback` and codex as `$address-pr-feedback`. The running agent is the one whose session the hook recorded last (see [Session resume](#session-resume)), which covers a one-launch override from the picker; with none recorded, the space's profile decides.
+- **`send_to_claude` keybindings**: Text is sent directly to the agent pane (with Enter). Any partial input in the agent prompt is cleared first. Useful for an agent's own commands like `/compact`.
+- **`send_skill` keybindings**: Like `send_to_claude`, with the skill prefix of the agent running in the space, so `address-pr-feedback` reaches claude as `/address-pr-feedback` and codex as `$address-pr-feedback`. The running agent is the space's last-run agent profile (see [Session resume](#session-resume)), which covers an override from the picker; with none recorded, the space's profile decides.
 - Custom keybindings appear in the help overlay (`?`) under a "Custom Commands" section. `send_to_claude` and `send_skill` keybindings show "→ agent" to indicate they target the agent pane.
 
 ### Template Variables in Keybindings
@@ -1676,6 +1779,6 @@ Profile-specific variables (like `IOS_APP_DIR`) are resolved by matching the iss
 
 After creating or reusing a PR/MR, run `pappardelle link-pr <url>` from its source repository. For a nested repository, add `--workspace <outer-workspace-root>`. GitHub URLs are verified with `gh`; GitLab URLs with `glab`. The PR/MR must be open and its source repository must match the checkout's origin.
 
-The command saves a `prLinks` entry in `~/.pappardelle/repos/{repo}/space-state/{workspace-branch}.json`, including host, source project, local branch, published branch, URL and number. Rail polling uses the published branch for the matching host, source project and local branch; other repositories keep their discovered branches. Running the command again updates the existing mapping. Switching local branches stops applying the old mapping. Existing status and profile fields are preserved.
+The command saves a PR link for the workspace in the [state database](#state-database), including host, source project, local branch, published branch, URL and number. Rail polling uses the published branch for the matching host, source project and local branch; other repositories keep their discovered branches. Running the command again updates the existing mapping. Switching local branches stops applying the old mapping. Existing status and profile fields are preserved.
 
 Agent workflow rule: after a successful PR/MR creation or reuse, run `link-pr` before reporting completion. For multi-repository workspaces, link each repository separately. Report a linking failure explicitly; the PR/MR itself remains intact.

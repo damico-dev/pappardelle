@@ -1,18 +1,16 @@
 import {execFileSync, spawnSync} from 'node:child_process';
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {setTimeout as delay} from 'node:timers/promises';
-import test from 'ava';
-import {sqliteRun} from '../test/helpers/state.ts';
+import {expect} from 'bun:test';
+import {tmuxTest} from '../test/helpers/tmux-test.ts';
+import {teardown} from '../test/helpers/teardown.ts';
+import {until} from '../test/helpers/wait.ts';
 import {restartRepo, type RestartCommandDeps} from './restart-command.ts';
 import {stateDaosByRepo} from './state-daos.ts';
 import {closeStateDb, stateDbPath} from './state-db.ts';
 import {defaultServerTmuxEnv, defaultServerTmuxRunner} from './tmux.ts';
 import {shellQuote} from './shell-quote.ts';
-
-const tmuxTest =
-	spawnSync('tmux', ['-V']).status === 0 ? test.serial : test.serial.skip;
 
 const SESSION = 'pappardelle-itest';
 
@@ -33,21 +31,17 @@ function addViewers(): void {
 }
 
 async function waitForAttachedClient(): Promise<void> {
-	for (let attempt = 0; attempt < 100; attempt++) {
-		if (
+	await until(
+		() =>
 			tmux(
 				'display-message',
 				'-p',
 				'-t',
 				`=${SESSION}:`,
 				'#{session_attached}',
-			) === '1'
-		)
-			return;
-		await delay(50);
-	}
-
-	throw new Error('no client attached to the test session');
+			) === '1',
+		{what: 'a client to attach to the test session', intervalMs: 50},
+	);
 }
 
 // A TUI window as the user has it: three panes on the default server with a
@@ -56,11 +50,11 @@ async function waitForAttachedClient(): Promise<void> {
 // server, which detaches the terminal.
 tmuxTest(
 	'restart from a claude pane keeps the server up and the terminal attached',
-	async t => {
+	async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'pappardelle-restart-'));
 		const savedTmpdir = process.env['TMUX_TMPDIR'];
 		process.env['TMUX_TMPDIR'] = dir;
-		t.teardown(() => {
+		teardown(() => {
 			delete process.env['TMUX'];
 			spawnSync('tmux', ['-L', 'host', 'kill-server'], {stdio: 'ignore'});
 			spawnSync('tmux', ['kill-server'], {stdio: 'ignore'});
@@ -71,14 +65,14 @@ tmuxTest(
 		});
 
 		const repoStateRoot = join(dir, 'repos');
-		mkdirSync(join(repoStateRoot, 'itest'), {recursive: true});
-		const daosFor = stateDaosByRepo({stateDir: dir, sqlite: sqliteRun});
-		const stub = join(dir, 'stub-tui.cjs');
+		const daosFor = stateDaosByRepo({stateDir: dir});
+		const stub = join(dir, 'stub-tui.mjs');
 		writeFileSync(
 			stub,
-			`require('node:fs').writeFileSync(${JSON.stringify(
-				join(repoStateRoot, 'itest', 'tui.json'),
-			)}, JSON.stringify({pid: process.pid, cliPath: __filename, sha: 'stub', paneId: process.env.TMUX_PANE, startedAt: Date.now()}));
+			`import {createStateDaos} from ${JSON.stringify(
+				new URL('state-daos.ts', import.meta.url).href,
+			)};
+await createStateDaos({repo: 'itest', stateDir: ${JSON.stringify(dir)}}).tuiMarker.write({pid: process.pid, cliPath: process.argv[1], sha: 'stub', paneId: process.env.TMUX_PANE, startedAt: Date.now()});
 setInterval(() => {}, 1000);`,
 		);
 		const launchCommand = `${shellQuote(process.execPath)} ${shellQuote(stub)}`;
@@ -126,6 +120,7 @@ setInterval(() => {}, 1000);`,
 				return {status: 0, stdout: ''};
 			},
 			repoStateRoot,
+			knownRepos: () => ['itest'],
 			tuiMarker: repo => daosFor(repo).tuiMarker,
 			launchCommand,
 			cliPath: stub,
@@ -142,12 +137,11 @@ setInterval(() => {}, 1000);`,
 		};
 
 		const assertRestarted = async () => {
-			t.is(
+			expect(
 				panes(),
-				listPane,
 				'only the TUI pane is left, and it is the same pane',
-			);
-			t.true(
+			).toBe(listPane);
+			expect(
 				tmux(
 					'display-message',
 					'-p',
@@ -155,30 +149,28 @@ setInterval(() => {}, 1000);`,
 					listPane,
 					'#{pane_start_command}',
 				).includes(stub),
-			);
+			).toBe(true);
 			await waitForAttachedClient();
 		};
 
-		t.is(await restartRepo('itest', deps), 0, printed.join('\n'));
+		expect(await restartRepo('itest', deps), printed.join('\n')).toBe(0);
 		await assertRestarted();
 
 		addViewers();
-		t.deepEqual(
+		expect(
 			await Promise.all([
 				restartRepo('itest', deps),
 				restartRepo('itest', deps),
 			]),
-			[0, 0],
 			printed.join('\n'),
-		);
+		).toStrictEqual([0, 0]);
 		await assertRestarted();
 
-		t.is(
+		expect(
 			printed.filter(line =>
-				/^pappardelle-itest is running .*stub-tui\.cjs \(stub\)$/.test(line),
+				/^pappardelle-itest is running .*stub-tui\.mjs \(stub\)$/.test(line),
 			).length,
-			3,
-		);
-		t.deepEqual(innerCalls, []);
+		).toBe(3);
+		expect(innerCalls).toStrictEqual([]);
 	},
 );

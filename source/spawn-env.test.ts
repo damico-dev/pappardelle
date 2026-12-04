@@ -1,109 +1,77 @@
-import test from 'ava';
-import {buildSessionEnvArgs, buildSpawnEnv} from './spawn-env.ts';
+import {test, expect} from 'bun:test';
+import {agentSessionEnv, buildSpawnEnv, sessionEnv} from './spawn-env.ts';
 import {MAIN_WORKTREE_KEY} from './space-utils.ts';
 
-test('buildSpawnEnv includes PAPPARDELLE_PROJECT_ROOT', t => {
-	const env = buildSpawnEnv('/tmp/fake-project', {registerSpace: false});
-	t.is(env['PAPPARDELLE_PROJECT_ROOT'], '/tmp/fake-project');
+test('buildSpawnEnv includes PAPPARDELLE_PROJECT_ROOT', () => {
+	const env = buildSpawnEnv('/tmp/fake-project', '/tmp/fake-main', 'tmux');
+	expect(env['PAPPARDELLE_PROJECT_ROOT']).toBe('/tmp/fake-project');
 });
 
-test('buildSpawnEnv preserves existing env vars', t => {
-	const env = buildSpawnEnv('/tmp/fake-project', {registerSpace: false});
+test('buildSpawnEnv preserves existing env vars', () => {
+	const env = buildSpawnEnv('/tmp/fake-project', '/tmp/fake-main', 'tmux');
 	// Should still have PATH from process.env
-	t.truthy(env['PATH']);
+	expect(env['PATH']).toBeTruthy();
 });
 
-test('buildSpawnEnv does not mutate process.env', t => {
+test('buildSpawnEnv does not mutate process.env', () => {
 	const before = process.env['PAPPARDELLE_PROJECT_ROOT'];
-	buildSpawnEnv('/tmp/fake-project', {registerSpace: false});
-	t.is(process.env['PAPPARDELLE_PROJECT_ROOT'], before);
+	buildSpawnEnv('/tmp/fake-project', '/tmp/fake-main', 'tmux');
+	expect(process.env['PAPPARDELLE_PROJECT_ROOT']).toBe(before);
 });
 
-test('buildSpawnEnv passes the main repo root when given one', t => {
-	const env = buildSpawnEnv('/tmp/fake-project', {
-		mainRepoRoot: '/tmp/fake-main',
-		registerSpace: false,
-	});
-	t.is(env['PAPPARDELLE_MAIN_REPO_ROOT'], '/tmp/fake-main');
+test('buildSpawnEnv passes the main repo root', () => {
+	const env = buildSpawnEnv('/tmp/fake-project', '/tmp/fake-main', 'tmux');
+	expect(env['PAPPARDELLE_MAIN_REPO_ROOT']).toBe('/tmp/fake-main');
 });
 
-test.serial('buildSpawnEnv omits the main repo root when there is none', t => {
-	const before = process.env['PAPPARDELLE_MAIN_REPO_ROOT'];
-	delete process.env['PAPPARDELLE_MAIN_REPO_ROOT'];
+// idow records the space before it starts any session only when it is told
+// a Pappardelle that lists spaces started it.
+test('buildSpawnEnv tells idow to record the space', () => {
+	const before = process.env['PAPPARDELLE_REGISTER_SPACE'];
+	delete process.env['PAPPARDELLE_REGISTER_SPACE'];
 	try {
-		t.false(
-			'PAPPARDELLE_MAIN_REPO_ROOT' in
-				buildSpawnEnv('/tmp/fake-project', {registerSpace: false}),
-		);
+		expect(
+			buildSpawnEnv('/tmp/fake-project', '/tmp/fake-main', 'tmux')[
+				'PAPPARDELLE_REGISTER_SPACE'
+			],
+		).toBe('1');
 	} finally {
 		if (before !== undefined)
-			process.env['PAPPARDELLE_MAIN_REPO_ROOT'] = before;
+			process.env['PAPPARDELLE_REGISTER_SPACE'] = before;
 	}
 });
 
-// idow starts the binary to record the space only when it is told to. A
-// registry that keeps no lifecycle has nothing to record.
-test.serial(
-	'buildSpawnEnv tells idow to record the space only for a registry that records spaces being set up',
-	t => {
-		const before = process.env['PAPPARDELLE_REGISTER_SPACE'];
-		// What a Pappardelle started from inside another one's session inherits.
-		process.env['PAPPARDELLE_REGISTER_SPACE'] = '1';
-		try {
-			t.is(
-				buildSpawnEnv('/tmp/fake-project', {registerSpace: true})[
-					'PAPPARDELLE_REGISTER_SPACE'
-				],
-				'1',
-			);
-			t.is(
-				buildSpawnEnv('/tmp/fake-project', {registerSpace: false})[
-					'PAPPARDELLE_REGISTER_SPACE'
-				],
-				undefined,
-			);
-		} finally {
-			if (before === undefined)
-				delete process.env['PAPPARDELLE_REGISTER_SPACE'];
-			else process.env['PAPPARDELLE_REGISTER_SPACE'] = before;
-		}
-	},
-);
-
-test('buildSessionEnvArgs names the space and its repo for an issue space', t => {
-	t.deepEqual(buildSessionEnvArgs('STA-42', 'repo'), [
-		'-e',
-		'PAPPARDELLE_REPO=repo',
-		'-e',
-		'PAPPARDELLE_SPACE=STA-42',
-	]);
+test('sessionEnv names the space, its repo and the backend for an issue space', () => {
+	expect(sessionEnv('STA-42', 'repo', undefined, 'herdr')).toStrictEqual({
+		PAPPARDELLE_REPO: 'repo',
+		PAPPARDELLE_SPACE: 'STA-42',
+		PAPPARDELLE_BACKEND: 'herdr',
+	});
 });
 
-test('buildSessionEnvArgs adds the main repo root when given one', t => {
-	t.deepEqual(buildSessionEnvArgs('STA-42', 'repo', '/tmp/fake-main'), [
-		'-e',
-		'PAPPARDELLE_REPO=repo',
-		'-e',
-		'PAPPARDELLE_SPACE=STA-42',
-		'-e',
-		'PAPPARDELLE_MAIN_REPO_ROOT=/tmp/fake-main',
-	]);
-});
-
-test('buildSessionEnvArgs does not name the main space', t => {
-	// The main checkout can change branch while its session lives on, so a
-	// fixed space name would go stale. The hook's cwd logic follows the branch.
-	t.deepEqual(
-		buildSessionEnvArgs(MAIN_WORKTREE_KEY, 'repo', '/tmp/fake-main'),
-		[
-			'-e',
-			'PAPPARDELLE_REPO=repo',
-			'-e',
-			'PAPPARDELLE_MAIN_REPO_ROOT=/tmp/fake-main',
+test('sessionEnv adds the main repo root when given one', () => {
+	expect(
+		sessionEnv('STA-42', 'repo', '/tmp/fake-main', 'tmux')[
+			'PAPPARDELLE_MAIN_REPO_ROOT'
 		],
-	);
-	t.deepEqual(buildSessionEnvArgs(MAIN_WORKTREE_KEY, 'repo'), [
-		'-e',
-		'PAPPARDELLE_REPO=repo',
-	]);
+	).toBe('/tmp/fake-main');
+});
+
+test('sessionEnv names no space for main, even over one the server inherited', () => {
+	// The hook finds main from its stored worktree.
+	const env = {
+		PAPPARDELLE_SPACE: 'STA-9',
+		...sessionEnv(MAIN_WORKTREE_KEY, 'repo', '/tmp/fake-main', 'tmux'),
+	};
+	expect(env.PAPPARDELLE_SPACE.trim()).toBeFalsy();
+});
+
+test("agentSessionEnv lets pappardelle's own variables win over the profile's", () => {
+	expect(
+		agentSessionEnv({CODE_MODE: '1', PI_PROGRAM_STATUS: '0'}),
+	).toStrictEqual({
+		CODE_MODE: '1',
+		PI_PROGRAM_STATUS: '1',
+		AGY_CLI_OSC7501: 'on',
+	});
 });

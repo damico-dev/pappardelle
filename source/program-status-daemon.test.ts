@@ -1,21 +1,18 @@
-import {execFile, execFileSync, spawnSync} from 'node:child_process';
-import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {execFile, execFileSync} from 'node:child_process';
+import {existsSync, mkdirSync, writeFileSync} from 'node:fs';
+import {tempDir} from '../test/helpers/temp-dir.ts';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
-import test, {type ExecutionContext} from 'ava';
+import {test, expect} from 'bun:test';
+import {tmuxTest} from '../test/helpers/tmux-test.ts';
+import {teardown} from '../test/helpers/teardown.ts';
 import {
 	killProcessesNaming,
 	processesNaming,
 } from '../test/helpers/processes.ts';
-import {
-	grantLease,
-	publishSnapshot,
-	publishSnapshotFile,
-	readStatus,
-	snapshotOf,
-} from '../test/helpers/program-status.ts';
+import {grantLease, snapshotOf} from '../test/helpers/program-status.ts';
 import {testState} from '../test/helpers/state.ts';
 import {
 	deliver,
@@ -26,18 +23,19 @@ import {
 	testSocketPath,
 	type RawConnection,
 } from '../test/helpers/status-daemon.ts';
-import {waitUntil} from '../test/helpers/wait.ts';
+import {REAL_TMUX_TIMEOUT_MS, until} from '../test/helpers/wait.ts';
 import {
 	createProgramStatusDao,
-	followedPublisher,
+	daemonPublisher,
+	DaemonProgramStatusDao,
 	LAST_SEND_WAIT_MS,
 } from './program-status-daemon.ts';
 import {
 	parseStatusPane,
+	programStatusDir,
 	programStatusPath,
-	type ProgramStatusSnapshot,
 } from './program-status-monitor.ts';
-import type {ProgramReport} from './program-status.ts';
+import type {ProgramReport, ProgramState} from './program-status.ts';
 import {statusSocketPath} from './state-db.ts';
 import {StatusClient, type SendResult} from './status-client.ts';
 import type {ClientMessage} from './status-protocol.ts';
@@ -45,31 +43,24 @@ import type {ClientMessage} from './status-protocol.ts';
 const execute = promisify(execFile);
 const pane = parseStatusPane('%1\t12\t0\t1\t12.owner', 'test-status')!;
 const target = {repo: 'repo', key: 'STA-1', pane};
-const at = 1_800_000_000_000;
-const report = (state: string): ProgramReport[] => [{state, id: ''}];
+const report = (state: ProgramState): ProgramReport[] => [{state, id: ''}];
 
-/** A monitor's publisher whose clock, flag and reconnects the test moves. */
+/** A monitor's publisher whose clock and reconnects the test moves. */
 function testPublisher(
-	t: ExecutionContext,
 	socketPath: string,
 	options: {
-		daemonMode: boolean;
 		/** Runs after the publisher has checked its lease, before its send. */
 		beforeSend?: (message: ClientMessage) => Promise<void>;
-	},
+	} = {},
 ) {
 	const dir = path.join(path.dirname(socketPath), 'program-status', 'repo');
 	mkdirSync(dir, {recursive: true});
 	const file = programStatusPath(dir, target.key, pane.generation);
 	const clock = manualTimers();
 	const clients: StatusClient[] = [];
-	let now = 5000;
-	let {daemonMode} = options;
-	const publisher = followedPublisher({
+	const publisher = daemonPublisher({
 		dir,
 		socketPath,
-		daemonMode: () => daemonMode,
-		now: () => now,
 		timers: clock.timers,
 		connect(daemonSocket) {
 			const client = new StatusClient(daemonSocket, {
@@ -91,25 +82,18 @@ function testPublisher(
 			};
 		},
 	});
-	t.teardown(() => {
+	teardown(() => {
 		for (const client of clients) client.close();
 	});
 	return {
 		publisher,
 		clock,
 		clients,
-		file,
 		grantLease() {
 			writeFileSync(`${file}.lease`, '');
 		},
 		revokeLease() {
 			execFileSync('rm', [`${file}.lease`]);
-		},
-		setFlag(on: boolean) {
-			daemonMode = on;
-		},
-		advance(ms: number) {
-			now += ms;
 		},
 	};
 }
@@ -133,44 +117,9 @@ async function sentSoFar(client: StatusClient, rail: RawConnection) {
 	);
 }
 
-test('of a snapshot the daemon holds and a snapshot file, the newer is read', async t => {
-	const state = testState(t, {sqlite: true});
-	await publishSnapshot(
-		state,
-		snapshotOf(target, report('working'), {updatedAt: at}),
-	);
-	publishSnapshotFile(
-		state,
-		snapshotOf(target, report('done'), {updatedAt: at + 1000}),
-	);
-	t.is(await readStatus(state, 'STA-1', pane), 'done');
-
-	await publishSnapshot(
-		state,
-		snapshotOf(target, report('blocked'), {updatedAt: at + 2000}),
-	);
-	t.is(await readStatus(state, 'STA-1', pane), 'blocked');
-});
-
-test('a snapshot from a monitor that writes only files is read with the flag on', async t => {
-	const state = testState(t, {sqlite: true});
-	publishSnapshotFile(
-		state,
-		snapshotOf(target, [{state: 'working', id: '', app: 'older-binary'}]),
-	);
-
-	t.like(await state.daos.programStatus.read('STA-1', pane), {
-		info: {status: 'working', app: 'older-binary'},
-	});
-});
-
-test('with no daemon running a snapshot file is still read, and no daemon is started', async t => {
-	const socketPath = testSocketPath(t);
-	const state = testState(t, {
-		sqlite: false,
-		stateDir: path.dirname(socketPath),
-	});
-	publishSnapshotFile(state, snapshotOf(target, report('working')));
+test('with no daemon running a pane reads as unpublished, a remove revokes its lease, and no daemon is started', async () => {
+	const socketPath = testSocketPath();
+	const stateDir = path.dirname(socketPath);
 	const started: string[] = [];
 	const client = new StatusClient(socketPath, {
 		repo: 'repo',
@@ -179,45 +128,35 @@ test('with no daemon running a snapshot file is still read, and no daemon is sta
 			started.push(daemonSocket);
 		},
 	});
-	t.teardown(() => {
+	teardown(() => {
 		client.close();
 	});
 	const store = createProgramStatusDao({
 		repo: 'repo',
-		stateDir: state.stateDir,
+		stateDir,
 		socketPath,
 		statusClient: client,
+		dbPath: path.join(stateDir, 'state.db'),
 	});
-
-	t.like(await store.read('STA-1', pane), {info: {status: 'working'}});
-	await store.remove('STA-1');
-	t.is(await store.read('STA-1', pane), null);
-	t.deepEqual(started, []);
-});
-
-test('a monitor’s first send to a connected daemon removes the snapshot file from before the flag was on', async t => {
-	const state = testState(t, {sqlite: true});
-	const socketPath = statusSocketPath(state.stateDir);
-	const h = testPublisher(t, socketPath, {daemonMode: true});
-	const before = snapshotOf(target, report('working'), {updatedAt: at});
-	publishSnapshotFile(state, before);
-	t.true(existsSync(h.file));
-
-	h.publisher.publish(
-		snapshotOf(target, report('blocked'), {updatedAt: at + 1000}),
+	const leases = programStatusDir('repo', stateDir);
+	mkdirSync(leases, {recursive: true});
+	writeFileSync(
+		`${programStatusPath(leases, target.key, pane.generation)}.lease`,
+		'',
 	);
 
-	await waitUntil(() => !existsSync(h.file), 'the file to be removed');
-	await sentSoFar(h.clients[0]!, await subscribeRaw(t, socketPath, 'repo'));
-	t.is(await readStatus(state, 'STA-1', pane), 'blocked');
-	t.true(existsSync(`${h.file}.lease`));
+	expect(await store.read('STA-1', pane)).toBe(null);
+	expect(store.monitored('STA-1', pane.generation)).toBe(true);
+	await store.remove('STA-1');
+	expect(store.monitored('STA-1', pane.generation)).toBe(false);
+	expect(started).toStrictEqual([]);
 });
 
-test('a snapshot published while the monitor is still connecting to the daemon is sent once', async t => {
-	const socketPath = testSocketPath(t);
-	await serveTestDaemon(t, socketPath);
-	const rail = await subscribeRaw(t, socketPath, 'repo');
-	const h = testPublisher(t, socketPath, {daemonMode: true});
+test('a snapshot published while the monitor is still connecting to the daemon is sent once', async () => {
+	const socketPath = testSocketPath();
+	await serveTestDaemon(socketPath);
+	const rail = await subscribeRaw(socketPath, 'repo');
+	const h = testPublisher(socketPath);
 	h.grantLease();
 
 	h.publisher.publish(snapshotOf(target, report('working')));
@@ -227,94 +166,84 @@ test('a snapshot published while the monitor is still connecting to the daemon i
 		'the published snapshot',
 	);
 	await sentSoFar(h.clients[0]!, rail);
-	t.deepEqual(sentStatuses(rail), ['working']);
+	expect(sentStatuses(rail)).toStrictEqual(['working']);
 });
 
-test('a monitor that cannot reach a daemon keeps its snapshot file, and sends its latest snapshot once one is there', async t => {
-	const socketPath = testSocketPath(t);
-	const h = testPublisher(t, socketPath, {daemonMode: false});
+test('a monitor that cannot reach a daemon sends its latest snapshot once one is there', async () => {
+	const socketPath = testSocketPath();
+	const h = testPublisher(socketPath);
 	h.grantLease();
 	h.publisher.publish(snapshotOf(target, report('working')));
-	t.true(existsSync(h.file));
-
-	h.setFlag(true);
-	h.advance(1000);
 	h.publisher.publish(snapshotOf(target, report('blocked')));
 	const latest = snapshotOf(target, report('done'));
 	h.publisher.publish(latest);
-	await waitUntil(
-		() => h.clock.delays().length === 1,
-		'the publisher to find no daemon',
-	);
-	t.is(
-		(JSON.parse(readFileSync(h.file, 'utf8')) as ProgramStatusSnapshot).info
-			.status,
-		'working',
-	);
+	await until(() => h.clock.delays().length === 1, {
+		what: 'the publisher to find no daemon',
+	});
 
-	await serveTestDaemon(t, socketPath);
-	const rail = await subscribeRaw(t, socketPath, 'repo');
+	await serveTestDaemon(socketPath);
+	const rail = await subscribeRaw(socketPath, 'repo');
 	h.clock.fire();
 
-	await waitUntil(() => !existsSync(h.file), 'the file to be removed');
-	await sentSoFar(h.clients[0]!, rail);
-	t.deepEqual(sentStatuses(rail), ['done']);
-	t.deepEqual(
-		rail.messages.find(message => message.type === 'snapshot'),
-		{type: 'snapshot', snapshot: latest},
+	await rail.received(
+		message => message.type === 'snapshot',
+		'the latest snapshot',
 	);
+	await sentSoFar(h.clients[0]!, rail);
+	expect(sentStatuses(rail)).toStrictEqual(['done']);
+	expect(
+		rail.messages.find(message => message.type === 'snapshot'),
+	).toStrictEqual({type: 'snapshot', snapshot: latest});
 });
 
-test('a monitor sends its latest snapshot again to a daemon that replaced the first, and nothing once its lease is revoked', async t => {
-	const socketPath = testSocketPath(t);
-	const first = await serveTestDaemon(t, socketPath);
-	const h = testPublisher(t, socketPath, {daemonMode: true});
+test('a monitor sends its latest snapshot again to a daemon that replaced the first, and nothing once its lease is revoked', async () => {
+	const socketPath = testSocketPath();
+	const first = await serveTestDaemon(socketPath);
+	const h = testPublisher(socketPath);
 	h.grantLease();
 	h.publisher.publish(snapshotOf(target, report('working')));
 	const latest = snapshotOf(target, report('blocked'));
 	h.publisher.publish(latest);
-	const before = await subscribeRaw(t, socketPath, 'repo');
+	const before = await subscribeRaw(socketPath, 'repo');
 	await sentSoFar(h.clients[0]!, before);
 
 	await first.close();
-	await waitUntil(
-		() => h.clock.delays().length === 1,
-		'the publisher to see that the daemon went away',
-	);
-	const second = await serveTestDaemon(t, socketPath);
-	const rail = await subscribeRaw(t, socketPath, 'repo');
+	await until(() => h.clock.delays().length === 1, {
+		what: 'the publisher to see that the daemon went away',
+	});
+	const second = await serveTestDaemon(socketPath);
+	const rail = await subscribeRaw(socketPath, 'repo');
 	h.clock.fire();
 	await rail.received(
 		message => message.type === 'snapshot',
 		'the snapshot sent again',
 	);
 	await sentSoFar(h.clients[0]!, rail);
-	t.deepEqual(sentStatuses(rail), ['blocked']);
-	t.deepEqual(rail.messages[1], {type: 'snapshot', snapshot: latest});
+	expect(sentStatuses(rail)).toStrictEqual(['blocked']);
+	expect(rail.messages[1]).toStrictEqual({type: 'snapshot', snapshot: latest});
 
 	h.revokeLease();
 	await second.close();
-	await waitUntil(
-		() => h.clock.delays().length === 1,
-		'the publisher to see that the second daemon went away',
-	);
-	await serveTestDaemon(t, socketPath);
-	const after = await subscribeRaw(t, socketPath, 'repo');
+	await until(() => h.clock.delays().length === 1, {
+		what: 'the publisher to see that the second daemon went away',
+	});
+	await serveTestDaemon(socketPath);
+	const after = await subscribeRaw(socketPath, 'repo');
 	let connected = false;
 	h.clients[0]!.onConnect(() => {
 		connected = true;
 	});
 	h.clock.fire();
-	await waitUntil(() => connected, 'the publisher to reconnect');
+	await until(() => connected, {what: 'the publisher to reconnect'});
 	await sentSoFar(h.clients[0]!, after);
-	t.deepEqual(sentStatuses(after), []);
+	expect(sentStatuses(after)).toStrictEqual([]);
 });
 
-test('a snapshot published after the lease was revoked is not sent', async t => {
-	const state = testState(t, {sqlite: true});
+test('a snapshot published after the lease was revoked is not sent', async () => {
+	const state = testState();
 	const socketPath = statusSocketPath(state.stateDir);
-	const rail = await subscribeRaw(t, socketPath, 'repo');
-	const h = testPublisher(t, socketPath, {daemonMode: true});
+	const rail = await subscribeRaw(socketPath, 'repo');
+	const h = testPublisher(socketPath);
 	h.grantLease();
 	h.publisher.publish(snapshotOf(target, report('working')));
 	await rail.received(
@@ -326,19 +255,19 @@ test('a snapshot published after the lease was revoked is not sent', async t => 
 	h.publisher.publish(snapshotOf(target, report('blocked')));
 
 	await sentSoFar(h.clients[0]!, rail);
-	t.deepEqual([...new Set(sentStatuses(rail))], ['working']);
-	t.true(rail.messages.some(message => message.type === 'forgotten'));
-	t.false(existsSync(h.file));
+	expect([...new Set(sentStatuses(rail))]).toStrictEqual(['working']);
+	expect(rail.messages.some(message => message.type === 'forgotten')).toBe(
+		true,
+	);
 });
 
-test('a snapshot that reaches the daemon after its space was forgotten is dropped', async t => {
-	const state = testState(t, {sqlite: true});
+test('a snapshot that reaches the daemon after its space was forgotten is dropped', async () => {
+	const state = testState();
 	const socketPath = statusSocketPath(state.stateDir);
-	const rail = await subscribeRaw(t, socketPath, 'repo');
+	const rail = await subscribeRaw(socketPath, 'repo');
 	let closed = false;
 	let dropSent = false;
-	const h = testPublisher(t, socketPath, {
-		daemonMode: true,
+	const h = testPublisher(socketPath, {
 		async beforeSend(message) {
 			if (message.type === 'drop') dropSent = true;
 			if (message.type !== 'snapshot' || closed) return;
@@ -349,20 +278,20 @@ test('a snapshot that reaches the daemon after its space was forgotten is droppe
 	h.grantLease();
 	h.publisher.publish(snapshotOf(target, report('working')));
 
-	await waitUntil(() => dropSent, 'the monitor to drop its snapshot');
+	await until(() => dropSent, {what: 'the monitor to drop its snapshot'});
 	await sentSoFar(h.clients[0]!, rail);
-	const after = await subscribeRaw(t, socketPath, 'repo');
+	const after = await subscribeRaw(socketPath, 'repo');
 	const [held] = after.messages;
-	t.deepEqual(held?.type === 'state' ? held.snapshots : undefined, []);
+	expect(held?.type === 'state' ? held.snapshots : undefined).toStrictEqual([]);
 });
 
 // The closer's forget and the monitor's snapshot come on different
 // connections, so the daemon can take the forget first even when the monitor
 // checked its lease before the close.
-test('a snapshot that reaches the daemon on another connection after its space was forgotten is not kept', async t => {
-	const state = testState(t, {sqlite: true});
+test('a snapshot that reaches the daemon on another connection after its space was forgotten is not kept', async () => {
+	const state = testState();
 	const socketPath = statusSocketPath(state.stateDir);
-	const rail = await subscribeRaw(t, socketPath, 'repo');
+	const rail = await subscribeRaw(socketPath, 'repo');
 	grantLease(state, target);
 
 	await state.daos.programStatus.remove('STA-1');
@@ -375,19 +304,18 @@ test('a snapshot that reaches the daemon on another connection after its space w
 		snapshot: snapshotOf(target, report('working')),
 	});
 
-	const after = await subscribeRaw(t, socketPath, 'repo');
+	const after = await subscribeRaw(socketPath, 'repo');
 	const [held] = after.messages;
-	t.deepEqual(held?.type === 'state' ? held.snapshots : undefined, []);
-	t.deepEqual(sentStatuses(rail), []);
+	expect(held?.type === 'state' ? held.snapshots : undefined).toStrictEqual([]);
+	expect(sentStatuses(rail)).toStrictEqual([]);
 });
 
-test('a monitor whose lease a process with the flag off revoked drops its snapshot from the daemon, once', async t => {
-	const socketPath = testSocketPath(t);
-	await serveTestDaemon(t, socketPath);
-	const rail = await subscribeRaw(t, socketPath, 'repo');
+test('a monitor whose lease was revoked with no forget reaching the daemon drops its snapshot from it, once', async () => {
+	const socketPath = testSocketPath();
+	await serveTestDaemon(socketPath);
+	const rail = await subscribeRaw(socketPath, 'repo');
 	const drops: ClientMessage[] = [];
-	const h = testPublisher(t, socketPath, {
-		daemonMode: true,
+	const h = testPublisher(socketPath, {
 		async beforeSend(message) {
 			if (message.type === 'drop') drops.push(message);
 		},
@@ -408,79 +336,10 @@ test('a monitor whose lease a process with the flag off revoked drops its snapsh
 	);
 	await sentSoFar(h.clients[0]!, rail);
 
-	t.is(drops.length, 1);
-	const after = await subscribeRaw(t, socketPath, 'repo');
+	expect(drops.length).toBe(1);
+	const after = await subscribeRaw(socketPath, 'repo');
 	const [held] = after.messages;
-	t.deepEqual(held?.type === 'state' ? held.snapshots : undefined, []);
-});
-
-// An agent can sit idle for hours. Its monitor publishes nothing in that
-// time, so only the liveness check can move its status.
-test('an idle monitor moves its snapshot to the daemon on the liveness check after the flag turns on, and back to its file after it turns off', async t => {
-	const state = testState(t, {sqlite: true});
-	const socketPath = statusSocketPath(state.stateDir);
-	const rail = await subscribeRaw(t, socketPath, 'repo');
-	const h = testPublisher(t, socketPath, {daemonMode: false});
-	h.grantLease();
-	const snapshot = snapshotOf(target, report('blocked'));
-	h.publisher.publish(snapshot);
-	t.deepEqual(JSON.parse(readFileSync(h.file, 'utf8')), snapshot);
-	t.is(h.clients.length, 0);
-
-	h.setFlag(true);
-	h.advance(5000);
-	h.publisher.followFlag();
-	await rail.received(
-		message => message.type === 'snapshot',
-		'the idle pane’s snapshot',
-	);
-	await waitUntil(() => !existsSync(h.file), 'the file to be removed');
-	t.deepEqual(
-		rail.messages.find(message => message.type === 'snapshot'),
-		{type: 'snapshot', snapshot},
-	);
-
-	h.setFlag(false);
-	h.advance(5000);
-	h.publisher.followFlag();
-	t.deepEqual(JSON.parse(readFileSync(h.file, 'utf8')), snapshot);
-	t.is(
-		await h.clients[0]!.send({type: 'hook', state: hookState('repo-A')}),
-		'unreachable',
-	);
-	// A later snapshot goes to the file, and no connection is opened for it.
-	h.publisher.publish(snapshotOf(target, report('done')));
-	t.is(
-		(JSON.parse(readFileSync(h.file, 'utf8')) as ProgramStatusSnapshot).info
-			.status,
-		'done',
-	);
-	t.is(h.clients.length, 1);
-});
-
-test('a monitor asks for the flag again once its answer is a second old', async t => {
-	const state = testState(t, {sqlite: true});
-	const socketPath = statusSocketPath(state.stateDir);
-	const h = testPublisher(t, socketPath, {daemonMode: false});
-	h.grantLease();
-	const fileStatus = () =>
-		(JSON.parse(readFileSync(h.file, 'utf8')) as ProgramStatusSnapshot).info
-			.status;
-
-	h.publisher.publish(snapshotOf(target, report('working')));
-	t.is(fileStatus(), 'working');
-
-	h.setFlag(true);
-	h.advance(999);
-	h.publisher.publish(snapshotOf(target, report('blocked')));
-	h.publisher.followFlag();
-	t.is(fileStatus(), 'blocked');
-	t.is(h.clients.length, 0);
-
-	h.advance(1);
-	h.publisher.publish(snapshotOf(target, report('done')));
-	t.is(h.clients.length, 1);
-	await waitUntil(() => !existsSync(h.file), 'the file to be removed');
+	expect(held?.type === 'state' ? held.snapshots : undefined).toStrictEqual([]);
 });
 
 /** A connection whose sends the test settles. */
@@ -504,8 +363,8 @@ function heldClient() {
 	};
 }
 
-function heldPublisher(t: ExecutionContext) {
-	const socketPath = testSocketPath(t);
+function heldPublisher() {
+	const socketPath = testSocketPath();
 	const clock = manualTimers();
 	const held = heldClient();
 	const dir = path.dirname(socketPath);
@@ -513,10 +372,9 @@ function heldPublisher(t: ExecutionContext) {
 		`${programStatusPath(dir, target.key, pane.generation)}.lease`,
 		'',
 	);
-	const publisher = followedPublisher({
+	const publisher = daemonPublisher({
 		dir,
 		socketPath,
-		daemonMode: () => true,
 		timers: clock.timers,
 		connect: () => held.client,
 	});
@@ -528,57 +386,55 @@ function heldPublisher(t: ExecutionContext) {
 	return {clock, held, closing, over: () => over};
 }
 
-test('a monitor that is stopping waits for its last snapshot to be written', async t => {
-	const h = heldPublisher(t);
+test('a monitor that is stopping waits for its last snapshot to be written', async () => {
+	const h = heldPublisher();
 	await delay(20);
-	t.false(h.over());
-	t.false(h.held.closed());
+	expect(h.over()).toBe(false);
+	expect(h.held.closed()).toBe(false);
 
 	h.held.settles[0]!('sent');
 	await h.closing;
 
-	t.true(h.held.closed());
-	t.deepEqual(h.clock.delays(), []);
+	expect(h.held.closed()).toBe(true);
+	expect(h.clock.delays()).toStrictEqual([]);
 });
 
 // The monitor of a pane that is gone has nothing else to do, and a daemon
 // that is stopped never takes the line.
-test('a monitor that is stopping gives up on a daemon that does not take its last snapshot', async t => {
-	const h = heldPublisher(t);
+test('a monitor that is stopping gives up on a daemon that does not take its last snapshot', async () => {
+	const h = heldPublisher();
 	await delay(20);
-	t.false(h.over());
-	t.deepEqual(h.clock.delays(), [LAST_SEND_WAIT_MS]);
+	expect(h.over()).toBe(false);
+	expect(h.clock.delays()).toStrictEqual([LAST_SEND_WAIT_MS]);
 
 	h.clock.fire();
 	await h.closing;
 
-	t.true(h.held.closed());
+	expect(h.held.closed()).toBe(true);
 });
 
 const monitorCli = fileURLToPath(
 	new URL('program-status-monitor-cli.ts', import.meta.url),
 );
-const tmuxTest =
-	spawnSync('tmux', ['-V']).status === 0 ? test.serial : test.skip;
 
 // start-agent-session.sh waits for `attach`, so an `attach` that stays up
 // holds every agent launch. Each part is its own process here, as it is for
 // a launched agent: tmux starts the monitor, and the monitor the daemon.
 tmuxTest(
 	'attach exits with no daemon and with one, the monitor it starts under tmux starts the daemon, and the daemon outlives the monitors',
-	async t => {
-		t.timeout(120_000);
-		const statusSocket = testSocketPath(t);
+	async () => {
+		const statusSocket = testSocketPath();
 		const root = path.dirname(statusSocket);
 		const tmuxSocket = path.join(root, 'tmux.sock');
 		const env = {
 			PATH: process.env['PATH'],
+			// tmux falls back to the live tmux directory without it.
+			TMUX_TMPDIR: process.env['TMUX_TMPDIR'],
 			HOME: root,
 			SHELL: '/bin/sh',
 			// tmux replaces the tabs between the fields attach reads with `_`
 			// for a client whose locale is not UTF-8.
 			LC_ALL: 'C.UTF-8',
-			PAPPARDELLE_SQLITE_STATE: '1',
 			PAPPARDELLE_STATE_DB: path.join(root, 'state.db'),
 			PAPPARDELLE_PROGRAM_STATUS_DIR: path.join(root, 'status'),
 		};
@@ -592,7 +448,7 @@ tmuxTest(
 		const daemons = () => processesNaming('status-daemon-cli', statusSocket);
 		const monitors = () =>
 			processesNaming('program-status-monitor-cli', ' watch ', statusSocket);
-		t.teardown(() => {
+		teardown(() => {
 			try {
 				tmux('kill-server');
 			} catch {}
@@ -609,13 +465,12 @@ tmuxTest(
 		};
 
 		await attach('STA-1', 'agent-1');
-		await waitUntil(
-			() => existsSync(statusSocket) && daemons().length === 1,
-			'the monitor to start a daemon',
-			60_000,
-		);
-		const [daemon] = daemons();
-		const rail = await subscribeRaw(t, statusSocket, 'repo');
+		await until(() => existsSync(statusSocket) && daemons().length === 1, {
+			what: 'the monitor to start a daemon',
+			timeoutMs: 60_000,
+		});
+		const started = daemons();
+		const rail = await subscribeRaw(statusSocket, 'repo');
 		const held = (key: string, exited: boolean) =>
 			rail.messages.some(message =>
 				(message.type === 'state'
@@ -625,34 +480,53 @@ tmuxTest(
 						: []
 				).some(snapshot => snapshot.key === key && snapshot.exited === exited),
 			);
-		await waitUntil(
-			() => held('STA-1', false),
-			'the first monitor’s snapshot to reach the daemon it started',
-			30_000,
-		);
+		await until(() => held('STA-1', false), {
+			what: 'the first monitor’s snapshot to reach the daemon it started',
+			timeoutMs: REAL_TMUX_TIMEOUT_MS,
+		});
 
 		await attach('STA-2', 'agent-2');
 		await rail.received(
 			message => message.type === 'forgotten' && message.key === 'STA-2',
 			'the forget that attach sends for the second space',
 		);
-		await waitUntil(
-			() => held('STA-2', false) && monitors().length === 2,
-			'the second monitor’s snapshot',
-			30_000,
-		);
-		t.deepEqual(daemons(), [daemon]);
+		await until(() => held('STA-2', false) && monitors().length === 2, {
+			what: 'the second monitor’s snapshot',
+			timeoutMs: REAL_TMUX_TIMEOUT_MS,
+		});
+		expect(daemons()).toStrictEqual(started);
 
 		tmux('kill-server');
-		await waitUntil(
-			() => monitors().length === 0,
-			'the monitors to exit after their panes died',
-			30_000,
-		);
-		await waitUntil(
-			() => held('STA-1', true) && held('STA-2', true),
-			'the snapshot each monitor sent as it stopped',
-		);
-		t.deepEqual(daemons(), [daemon]);
+		await until(() => monitors().length === 0, {
+			what: 'the monitors to exit after their panes died',
+			timeoutMs: REAL_TMUX_TIMEOUT_MS,
+		});
+		await until(() => held('STA-1', true) && held('STA-2', true), {
+			what: 'the snapshot each monitor sent as it stopped',
+		});
+		expect(daemons()).toStrictEqual(started);
 	},
+	120_000,
 );
+
+test("an attach that starts no monitor deletes the monitor's token file", async () => {
+	const {daos} = testState();
+	const dao = daos.programStatus;
+	expect(dao).toBeInstanceOf(DaemonProgramStatusDao);
+	const tokenFile = path.join(
+		tempDir('status-monitor-token-'),
+		'monitor-token',
+	);
+	for (const located of [undefined, {pane, pinned: pane.id}]) {
+		writeFileSync(tokenFile, 'tok');
+		await (dao as DaemonProgramStatusDao).monitor(
+			'STA-1',
+			'session',
+			located,
+			'test-status',
+			async () => '',
+			tokenFile,
+		);
+		expect(existsSync(tokenFile)).toBe(false);
+	}
+});

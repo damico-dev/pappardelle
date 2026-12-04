@@ -1,10 +1,8 @@
-import {execFileSync, spawnSync} from 'node:child_process';
+import {execFileSync} from 'node:child_process';
 import {
 	existsSync,
 	mkdirSync,
-	mkdtempSync,
 	readFileSync,
-	readdirSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
@@ -13,32 +11,23 @@ import {
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
-import test, {type ExecutionContext} from 'ava';
-import {killProcessesNaming} from '../test/helpers/processes.ts';
-import {sqliteRun} from '../test/helpers/state.ts';
+import {expect} from 'bun:test';
+import {tmuxTest} from '../test/helpers/tmux-test.ts';
+import {teardown} from '../test/helpers/teardown.ts';
+import {isAlive, stopProcessesNaming} from '../test/helpers/processes.ts';
+import {tempDir} from '../test/helpers/temp-dir.ts';
+import {until} from '../test/helpers/wait.ts';
 import {
 	serveTestHub,
 	subscribeRaw,
 	type RawConnection,
 } from '../test/helpers/status-daemon.ts';
 import {shellQuoteStatus} from './program-status-monitor.ts';
-import type {ProgramStatusSnapshot} from './program-status-monitor.ts';
 
 const project = path.resolve(import.meta.dirname, '..');
-const runtimeTest =
-	spawnSync('tmux', ['-V']).status === 0 ? test.serial : test.skip;
 
-function isAlive(pid: number) {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-function fixture(t: ExecutionContext, python: boolean, staleNode = false) {
-	const root = realpathSync(mkdtempSync('/tmp/status-launch-'));
+function fixture(python: boolean, staleNode = false) {
+	const root = tempDir('status-launch-');
 	const bin = path.join(root, 'bin');
 	const repo = path.join(root, 'repo');
 	const home = path.join(root, 'home');
@@ -48,15 +37,13 @@ function fixture(t: ExecutionContext, python: boolean, staleNode = false) {
 	const statusSocket = path.join(stateDir, 'status-1.sock');
 	for (const dir of [bin, repo, home, stateDir, path.join(root, 'tmux')])
 		mkdirSync(dir, {mode: 0o700});
-	// With the flag on the monitors send to the status daemon. Its hub is
-	// served from here, so that none of them starts a daemon process.
+	// The monitors send to the status daemon. Its hub is served from here, so
+	// that none of them starts a daemon process.
 	let rail: RawConnection | undefined;
-	if (sqliteRun) {
-		serveTestHub(t, statusSocket);
-		void subscribeRaw(t, statusSocket, 'repo').then(connection => {
-			rail = connection;
-		});
-	}
+	serveTestHub(statusSocket);
+	void subscribeRaw(statusSocket, 'repo').then(connection => {
+		rail = connection;
+	});
 
 	for (const command of [
 		'tmux',
@@ -98,7 +85,7 @@ function fixture(t: ExecutionContext, python: boolean, staleNode = false) {
 			timeout: 5000,
 			stdio: ['pipe', 'pipe', 'pipe'],
 		});
-	t.teardown(async () => {
+	teardown(async () => {
 		let panePids: number[] = [];
 		try {
 			panePids = tmux('list-panes', '-a', '-F', '#{pane_pid}')
@@ -108,21 +95,15 @@ function fixture(t: ExecutionContext, python: boolean, staleNode = false) {
 			tmux('kill-server');
 		} catch {}
 		// kill-server returns before pane processes exit, and an exiting pane can
-		// still write a status file while the directory is being removed.
+		// still write under the directory while it is being removed.
 		const deadline = Date.now() + 5000;
 		while (panePids.some(pid => isAlive(pid)) && Date.now() < deadline) {
 			await delay(50);
 		}
 
 		// A monitor that outlived its pane would start a daemon once the hub
-		// served here is gone.
-		killProcessesNaming(statusSocket);
-		rmSync(root, {
-			recursive: true,
-			force: true,
-			maxRetries: 20,
-			retryDelay: 100,
-		});
+		// served here is gone, and one still stopping writes under the root.
+		await stopProcessesNaming(root);
 	});
 	execFileSync('git', ['init', '--quiet', repo]);
 	const worker = path.join(root, 'launch.mjs');
@@ -145,17 +126,18 @@ function fixture(t: ExecutionContext, python: boolean, staleNode = false) {
 			worker,
 			`
 import {execFileSync} from 'node:child_process';
-import {ensureAgentSession, initTmuxState} from ${JSON.stringify(pathToFileURL(path.join(project, 'dist/tmux.js')).href)};
-import {createStateDaos} from ${JSON.stringify(pathToFileURL(path.join(project, 'dist/state-daos.js')).href)};
-import {buildSpawnEnv} from ${JSON.stringify(pathToFileURL(path.join(project, 'dist/spawn-env.js')).href)};
-import {newSpaceIdentity} from ${JSON.stringify(pathToFileURL(path.join(project, 'dist/space-identity.js')).href)};
-import {statusSocket} from ${JSON.stringify(pathToFileURL(path.join(project, 'dist/program-status-monitor.js')).href)};
+import {agentStartPolicy, ensureAgentSession, initTmuxState} from ${JSON.stringify(pathToFileURL(path.join(project, 'source/tmux.ts')).href)};
+import {createStateDaos} from ${JSON.stringify(pathToFileURL(path.join(project, 'source/state-daos.ts')).href)};
+import {buildSpawnEnv} from ${JSON.stringify(pathToFileURL(path.join(project, 'source/spawn-env.ts')).href)};
+import {newSpaceIdentity} from ${JSON.stringify(pathToFileURL(path.join(project, 'source/space-identity.ts')).href)};
+import {statusSocket} from ${JSON.stringify(pathToFileURL(path.join(project, 'source/program-status-monitor.ts')).href)};
 const profile = ${JSON.stringify(profile)};
 const daos = createStateDaos({repo: 'repo', stateDir: ${JSON.stringify(stateDir)}});
 initTmuxState(daos);
 await daos.spaceIdentities.record(newSpaceIdentity({repo: 'repo', key: 'TEST-1', worktreePath: process.cwd(), socket: statusSocket()}));
 if (${JSON.stringify(launcher)} === 'tui') {
-  if (!await ensureAgentSession('TEST-1', process.cwd(), false, undefined, profile)) throw new Error('Launch failed');
+  const launched = await ensureAgentSession('TEST-1', agentStartPolicy('TEST-1', {worktreePath: process.cwd(), skipPermissions: false, profile}));
+  if (launched.kind !== 'started' && launched.kind !== 'running') throw new Error('Launch failed');
 } else {
   // idow records the agent profile before it starts the session.
   await daos.spaceState.write('TEST-1', {agentProfile: {name: profile.name, isClaude: profile.isClaude}});
@@ -163,7 +145,7 @@ if (${JSON.stringify(launcher)} === 'tui') {
     '--issue-key', 'TEST-1', '--repo-name', 'repo', '--worktree', process.cwd(),
     '--agent-session', 'agent-repo-TEST-1', '--companion-session', 'companion-repo-TEST-1', '--legacy-agent-session', 'claude-repo-TEST-1', '--companion-command', '',
     '--agent-command', profile.command, '--agent-args', profile.args, '--agent-is-claude', String(profile.isClaude),
-    '--agent-resume-args', ''], {env: {...buildSpawnEnv(process.cwd(), {mainRepoRoot: process.cwd(), registerSpace: false}), ...(${JSON.stringify(launcher)} === 'compiled-shell' ? {PAPPARDELLE_BUN: '', PAPPARDELLE_EXECUTABLE: ${JSON.stringify(path.join(project, 'dist/pappardelle'))}} : {})}});
+    '--agent-resume-args', ''], {env: {...buildSpawnEnv(process.cwd(), process.cwd(), 'tmux'), ...(${JSON.stringify(launcher)} === 'compiled-shell' ? {PAPPARDELLE_BUN: '', PAPPARDELLE_EXECUTABLE: ${JSON.stringify(path.join(project, 'dist/pappardelle'))}} : {})}});
 }
 `,
 		);
@@ -179,32 +161,16 @@ if (${JSON.stringify(launcher)} === 'tui') {
 			string,
 			unknown
 		>;
-	const status = () => {
-		if (sqliteRun)
-			return rail?.messages
-				.flatMap(message =>
-					message.type === 'state'
-						? message.snapshots
-						: message.type === 'snapshot'
-							? [message.snapshot]
-							: [],
-				)
-				.findLast(value => value.key === 'TEST-1');
-		const dir = path.join(root, 'status', 'repo');
-		try {
-			return readdirSync(dir)
-				.filter(file => file.endsWith('.json'))
-				.map(
-					file =>
-						JSON.parse(
-							readFileSync(path.join(dir, file), 'utf8'),
-						) as ProgramStatusSnapshot,
-				)
-				.find(value => value.key === 'TEST-1');
-		} catch {
-			return undefined;
-		}
-	};
+	const status = () =>
+		rail?.messages
+			.flatMap(message =>
+				message.type === 'state'
+					? message.snapshots
+					: message.type === 'snapshot'
+						? [message.snapshot]
+						: [],
+			)
+			.findLast(value => value.key === 'TEST-1');
 	const blockedAgent = path.join(root, 'agent');
 	writeFileSync(
 		blockedAgent,
@@ -239,23 +205,28 @@ exec ${shellQuoteStatus(realTmux)} "$@"
 	return {root, bin, launch, read, status, tmux, blockedAgent, failRelease};
 }
 
-async function until(read: () => boolean, label: string) {
-	const deadline = Date.now() + 5000;
-	while (Date.now() < deadline) {
-		try {
-			if (read()) return;
-		} catch {}
-		await delay(20);
-	}
-	throw new Error(`Timed out: ${label}`);
+/** Waits for read to hold, where read throws while what it reads is not there yet. */
+async function untilUp(read: () => boolean, what: string) {
+	let thrown: unknown;
+	await until(
+		() => {
+			try {
+				return read();
+			} catch (error) {
+				thrown = error;
+				return false;
+			}
+		},
+		{what, frame: () => (thrown === undefined ? undefined : String(thrown))},
+	);
 }
 
 for (const launcher of ['tui', 'shell'] as const) {
 	for (const state of ['working', 'blocked', 'done', 'error']) {
-		runtimeTest(
+		tmuxTest(
 			`${launcher} ${state === 'working' || state === 'blocked' ? 'clears' : 'retains'} ${state} after agent death`,
-			async t => {
-				const h = fixture(t, false);
+			async () => {
+				const h = fixture(false);
 				const agent = path.join(h.root, 'exit-agent.mjs');
 				const pidFile = path.join(h.root, 'pid');
 				writeFileSync(
@@ -263,25 +234,25 @@ for (const launcher of ['tui', 'shell'] as const) {
 					`import fs from 'node:fs';fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));process.stdout.write('\\x1b]7501;state=${state}:app=fixture\\x07');process.stdin.resume();`,
 				);
 				h.launch(launcher, process.execPath, shellQuoteStatus(agent));
-				await until(
+				await untilUp(
 					() => h.status()?.info.status === state,
 					'initial native report',
 				);
 				process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL');
 				const expected =
 					state === 'working' || state === 'blocked' ? 'unknown' : state;
-				await until(
+				await untilUp(
 					() =>
 						h
 							.tmux('capture-pane', '-p', '-t', '=agent-repo-TEST-1:')
 							.includes('FIXTURE>'),
 					'fallback shell',
 				);
-				await until(
+				await untilUp(
 					() => h.status()?.info.status === expected,
 					'status after agent exit',
 				);
-				t.is(
+				expect(
 					h
 						.tmux(
 							'display-message',
@@ -291,34 +262,33 @@ for (const launcher of ['tui', 'shell'] as const) {
 							'#{pane_dead}',
 						)
 						.trim(),
-					'0',
-				);
-				t.true(h.status()?.authoritative);
+				).toBe('0');
+				expect(h.status()?.authoritative).toBe(true);
 			},
 		);
 	}
 	for (const afterDelivery of [false, true]) {
-		runtimeTest(
+		tmuxTest(
 			`${launcher} recovers startup after a release error ${afterDelivery ? 'after' : 'before'} delivery`,
-			async t => {
-				const h = fixture(t, false);
+			async () => {
+				const h = fixture(false);
 				h.failRelease(afterDelivery);
-				t.throws(() => h.launch(launcher, h.blockedAgent));
+				expect(() => h.launch(launcher, h.blockedAgent)).toThrow();
 				if (afterDelivery)
-					await until(
+					await untilUp(
 						() => existsSync(path.join(h.root, 'started')),
 						'delivered gate starts agent',
 					);
-				else t.false(existsSync(path.join(h.root, 'started')));
+				else expect(existsSync(path.join(h.root, 'started'))).toBe(false);
 				const before = afterDelivery
 					? readFileSync(path.join(h.root, 'agent-pid'), 'utf8')
 					: undefined;
 				h.launch(launcher, h.blockedAgent);
-				await until(
+				await untilUp(
 					() => h.status()?.info.status === 'blocked',
 					'recovered initial report',
 				);
-				t.is(
+				expect(
 					h
 						.tmux(
 							'show-option',
@@ -328,18 +298,19 @@ for (const launcher of ['tui', 'shell'] as const) {
 							'@pappardelle_startup_gate',
 						)
 						.trim(),
-					'',
-				);
+				).toBe('');
 				if (before)
-					t.is(readFileSync(path.join(h.root, 'agent-pid'), 'utf8'), before);
+					expect(readFileSync(path.join(h.root, 'agent-pid'), 'utf8')).toBe(
+						before,
+					);
 			},
 		);
 	}
 	for (const isClaude of [true, false]) {
-		runtimeTest(
+		tmuxTest(
 			`${launcher} records the primary session for a ${isClaude ? 'Claude' : 'Codex'} profile and rejects a nested agent`,
-			async t => {
-				const h = fixture(t, true);
+			async () => {
+				const h = fixture(true);
 				const python = execFileSync('which', ['python3'], {
 					encoding: 'utf8',
 				}).trim();
@@ -355,11 +326,11 @@ for (const launcher of ['tui', 'shell'] as const) {
 					.map(value => shellQuoteStatus(value))
 					.join(' ');
 				h.launch(launcher, python, args, isClaude);
-				await until(
+				await untilUp(
 					() => Boolean(h.read('recording.json')),
 					'agent hook results',
 				);
-				t.like(h.read('recording.json'), {
+				expect(h.read('recording.json')).toMatchObject({
 					primary: true,
 					nested: false,
 					sessions: {fixture: {session_id: 'primary'}},
@@ -367,39 +338,43 @@ for (const launcher of ['tui', 'shell'] as const) {
 			},
 		);
 	}
-	runtimeTest(
+	tmuxTest(
 		`${launcher} enables Pi reporting and preserves pipeline signals with Python installed`,
-		async t => {
-			const h = fixture(t, true);
+		async () => {
+			const h = fixture(true);
 			h.launch(launcher, h.blockedAgent);
-			await until(
+			await untilUp(
 				() =>
 					h.status()?.info.status === 'blocked' &&
 					readFileSync(path.join(h.root, 'pi-status'), 'utf8') !== '',
 				'initial status and Pi environment',
 			);
-			t.is(readFileSync(path.join(h.root, 'pi-status'), 'utf8'), '1');
-			t.is(readFileSync(path.join(h.root, 'pipeline-errors'), 'utf8'), '');
+			expect(readFileSync(path.join(h.root, 'pi-status'), 'utf8')).toBe('1');
+			expect(readFileSync(path.join(h.root, 'pipeline-errors'), 'utf8')).toBe(
+				'',
+			);
 		},
 	);
-	runtimeTest(
+	tmuxTest(
 		`${launcher} starts the agent and preserves input and initial status without Python`,
-		async t => {
-			const h = fixture(t, false);
+		async () => {
+			const h = fixture(false);
 			h.launch(launcher, h.blockedAgent);
-			await until(
+			await untilUp(
 				() => h.status()?.info.status === 'blocked',
 				'initial blocked report without Python',
 			);
-			t.is(readFileSync(path.join(h.root, 'started'), 'utf8'), 'launched');
+			expect(readFileSync(path.join(h.root, 'started'), 'utf8')).toBe(
+				'launched',
+			);
 			h.tmux('send-keys', '-t', '=agent-repo-TEST-1:', '-l', 'agent-input');
 			h.tmux('send-keys', '-t', '=agent-repo-TEST-1:', 'Enter');
-			await until(
+			await untilUp(
 				() =>
 					readFileSync(path.join(h.root, 'reply'), 'utf8') === 'agent-input',
 				'agent receives input',
 			);
-			await until(
+			await untilUp(
 				() =>
 					h
 						.tmux('capture-pane', '-p', '-t', '=agent-repo-TEST-1:')
@@ -414,20 +389,20 @@ for (const launcher of ['tui', 'shell'] as const) {
 				`printf shell-ok > ${shellQuoteStatus(path.join(h.root, 'shell-reply'))}`,
 			);
 			h.tmux('send-keys', '-t', '=agent-repo-TEST-1:', 'Enter');
-			await until(
+			await untilUp(
 				() =>
 					readFileSync(path.join(h.root, 'shell-reply'), 'utf8') === 'shell-ok',
 				'responsive login shell',
 			);
-			t.pass();
+			expect().pass();
 		},
 	);
 }
 
-runtimeTest(
+tmuxTest(
 	'TUI launch bypasses a default shell that cannot parse its launch syntax',
-	async t => {
-		const h = fixture(t, false);
+	async () => {
+		const h = fixture(false);
 		const shell = path.join(h.root, 'non-posix-shell');
 		const script = '#!/bin/sh\nexit 42\n';
 		execFileSync('shellcheck', ['-s', 'sh', '-'], {input: script});
@@ -435,46 +410,46 @@ runtimeTest(
 		h.tmux('new-session', '-d', '-s', 'seed', '/bin/sleep', '300');
 		h.tmux('set-option', '-g', 'default-shell', shell);
 		h.launch('tui', h.blockedAgent);
-		await until(
+		await untilUp(
 			() => h.status()?.info.status === 'blocked',
 			'first native report without default-shell parsing',
 		);
-		t.true(h.status()?.authoritative);
+		expect(h.status()?.authoritative).toBe(true);
 	},
 );
 
 for (const staleNode of [false, true]) {
-	runtimeTest(
+	tmuxTest(
 		`shell launch captures its first report using the selected Bun with ${staleNode ? 'a stale' : 'no'} PATH Node`,
-		async t => {
-			const h = fixture(t, true, staleNode);
+		async () => {
+			const h = fixture(true, staleNode);
 			h.launch('shell', h.blockedAgent);
-			await until(
+			await untilUp(
 				() => h.status()?.info.status === 'blocked',
 				'first blocked report using selected Bun',
 			);
-			t.true(h.status()?.authoritative);
-			t.is(h.status()?.info.app, 'fixture');
+			expect(h.status()?.authoritative).toBe(true);
+			expect(h.status()?.info.app).toBe('fixture');
 		},
 	);
 }
 
-runtimeTest(
+tmuxTest(
 	'compiled monitor captures shell reports without Bun or Node on PATH',
-	async t => {
-		const h = fixture(t, true, true);
+	async () => {
+		const h = fixture(true, true);
 		h.launch('compiled-shell', h.blockedAgent);
-		await until(
+		await untilUp(
 			() => h.status()?.info.status === 'blocked',
 			'first report through the embedded monitor',
 		);
-		t.true(h.status()?.authoritative);
-		t.is(h.status()?.info.app, 'fixture');
+		expect(h.status()?.authoritative).toBe(true);
+		expect(h.status()?.info.app).toBe('fixture');
 		h.tmux('kill-session', '-t', '=agent-repo-TEST-1');
-		await until(
+		await untilUp(
 			() => h.status()?.exited === true,
 			'compiled monitor retires after pane exit',
 		);
-		t.true(h.status()?.exited);
+		expect(h.status()?.exited).toBe(true);
 	},
 );

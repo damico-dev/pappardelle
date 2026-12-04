@@ -1,20 +1,15 @@
 // Wake-ups for a supervised space: a message at a set time, `continue` once a
 // Codex usage limit resets, or a job that keeps an agent working by nudging it
-// when it sits idle. Jobs live in ~/.pappardelle/repos/{repo}/schedules/, and
-// an OS user timer runs `pappardelle schedule fire ID` for each.
+// when it sits idle. An OS user timer runs `pappardelle schedule fire ID` for
+// each job.
 
-import type {SendToSpaceAgentResult} from './tmux.ts';
+import type {SendResultName} from './agent-send.ts';
 import {randomUUID} from 'node:crypto';
 import {
-	mkdirSync,
-	readdirSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-	writeFileSync,
-} from 'node:fs';
-import path from 'node:path';
-import type {AgentStateReport} from './agent-state.ts';
+	isEndedAgentState,
+	type AgentStateRead,
+	type AgentStateReport,
+} from './agent-state.ts';
 
 type OneShot = {
 	id: string;
@@ -27,6 +22,9 @@ type OneShot = {
 	 * running timer's unit still holds the old name.
 	 */
 	arm: number;
+	/** Last send refusal that deferred this job, and how many times it deferred. */
+	deferReason?: SendOutcome;
+	deferCount?: number;
 };
 
 export type Job =
@@ -52,10 +50,13 @@ export type FireResult =
 	| 'skipped_draft'
 	/** The message is in the agent's input box but did not submit. */
 	| 'unsubmitted'
+	| 'exited'
 	| 'no_session'
+	/** The runtime could not be reached; a one-shot tries again later. */
+	| 'unavailable'
 	| 'expired';
 
-export type SendOutcome = SendToSpaceAgentResult;
+export type SendOutcome = SendResultName;
 
 // Codex can refuse a message sent the second its limit resets.
 export const RESET_MARGIN_MS = 60_000;
@@ -77,130 +78,8 @@ export interface ScheduleDao {
 	clearQueued(key: string): Promise<void>;
 }
 
-export function schedulesDir(repoName: string, baseDir: string): string {
-	return path.join(baseDir, 'repos', repoName, 'schedules');
-}
-
-export function queuedMessagesDir(repoName: string, baseDir: string): string {
-	return path.join(baseDir, 'repos', repoName, 'queued');
-}
-
 export function newJobId(): string {
 	return randomUUID().slice(0, 8);
-}
-
-export function renderJob(job: Job): string {
-	return JSON.stringify(job, null, '\t') + '\n';
-}
-
-const isString = (value: unknown): value is string => typeof value === 'string';
-
-/** A job file as `save` leaves it. Throws when `content` is anything else. */
-export function parseJob(content: string): Job {
-	const job = (JSON.parse(content) ?? {}) as Record<string, unknown>;
-	const {kind, id, key} = job;
-	if (!isString(id) || !isString(key)) throw new Error('Not a scheduled job');
-	if (kind === 'keep_going') {
-		const {everySeconds, nudge, until, idleChecks} = job;
-		if (
-			!Number.isInteger(everySeconds) ||
-			!isString(nudge) ||
-			!(until === null || isString(until)) ||
-			!Number.isInteger(idleChecks)
-		)
-			throw new Error('Not a keep-going job');
-		return {
-			kind,
-			id,
-			key,
-			everySeconds: everySeconds as number,
-			nudge,
-			until,
-			idleChecks: idleChecks as number,
-		};
-	}
-
-	const {at, message, arm} = job;
-	if (
-		(kind !== 'at' && kind !== 'after_limit') ||
-		!isString(at) ||
-		!isString(message) ||
-		!Number.isInteger(arm)
-	)
-		throw new Error('Not a scheduled job');
-	return {kind, id, key, at, message, arm: arm as number};
-}
-
-export class JsonScheduleDao implements ScheduleDao {
-	constructor(
-		private readonly jobsDir: string,
-		private readonly queueDir: string,
-	) {}
-
-	jobFile(id: string): string {
-		return path.join(this.jobsDir, `${id}.json`);
-	}
-
-	queueFile(key: string): string {
-		return path.join(this.queueDir, `${encodeURIComponent(key)}.txt`);
-	}
-
-	/** The ids of the job files on disk. */
-	ids(): string[] {
-		let files: string[];
-		try {
-			files = readdirSync(this.jobsDir);
-		} catch {
-			return [];
-		}
-
-		return files
-			.filter(file => file.endsWith('.json'))
-			.map(file => file.slice(0, -5));
-	}
-
-	async save(job: Job): Promise<void> {
-		mkdirSync(this.jobsDir, {recursive: true});
-		const file = this.jobFile(job.id);
-		writeFileSync(`${file}.tmp`, renderJob(job));
-		// Renamed into place, so a timer firing mid-write never reads half a job.
-		renameSync(`${file}.tmp`, file);
-	}
-
-	load(id: string): Job | null {
-		try {
-			return JSON.parse(readFileSync(this.jobFile(id), 'utf8')) as Job;
-		} catch {
-			return null;
-		}
-	}
-
-	list(): Job[] {
-		return this.ids()
-			.map(id => this.load(id))
-			.filter((job): job is Job => job !== null);
-	}
-
-	async delete(id: string): Promise<void> {
-		rmSync(this.jobFile(id), {force: true});
-	}
-
-	async queue(key: string, text: string): Promise<void> {
-		mkdirSync(this.queueDir, {recursive: true});
-		writeFileSync(this.queueFile(key), text);
-	}
-
-	queued(key: string): string | null {
-		try {
-			return readFileSync(this.queueFile(key), 'utf8');
-		} catch {
-			return null;
-		}
-	}
-
-	async clearQueued(key: string): Promise<void> {
-		rmSync(this.queueFile(key), {force: true});
-	}
 }
 
 const DURATION = /^(\d+)([smh])$/;
@@ -235,14 +114,25 @@ export function limitLiftsAt(report: AgentStateReport): Date | null {
 export type FireDeps = {
 	store: ScheduleDao;
 	now: Date;
-	readState: (key: string) => Promise<AgentStateReport>;
+	readState: (key: string) => Promise<AgentStateRead>;
 	send: (key: string, text: string) => Promise<SendOutcome>;
-	/** Escape on Codex's offer to switch models, which keeps the current one. */
-	dismissModelSwitch: (key: string) => Promise<void>;
+	/**
+	 * Escape on a dismissable dialog (Codex's model-switch offer or agy's
+	 * Models & Quota panel) before sending a scheduled wake-up.
+	 */
+	dismissDialog: (key: string, report: AgentStateReport) => Promise<void>;
 	createTimer: (job: Job) => void;
 	/** Removes the job's timer once the job is done. */
 	removeTimer: (job: Job) => void;
 };
+
+/** Dialogs that a scheduled wake-up can safely close with Escape before sending. */
+export function isDismissableDialog(report: AgentStateReport): boolean {
+	return (
+		report.codexDialog?.kind === 'model_switch' ||
+		report.agyDialog === 'quota_panel'
+	);
+}
 
 async function sendNext(
 	job: Job,
@@ -250,8 +140,8 @@ async function sendNext(
 	report: AgentStateReport,
 	deps: FireDeps,
 ): Promise<SendOutcome> {
-	if (report.codexDialog?.kind === 'model_switch') {
-		await deps.dismissModelSwitch(job.key);
+	if (isDismissableDialog(report)) {
+		await deps.dismissDialog(job.key, report);
 	}
 
 	const queued = deps.store.queued(job.key);
@@ -274,17 +164,27 @@ async function rearm(
 	job: Extract<Job, {kind: 'at' | 'after_limit'}>,
 	at: Date,
 	deps: FireDeps,
+	deferReason?: SendOutcome,
 ): Promise<void> {
-	const next = {...job, at: at.toISOString(), arm: job.arm + 1};
+	const {deferReason: _prevReason, deferCount: prevCount, ...base} = job;
+	const next: Extract<Job, {kind: 'at' | 'after_limit'}> = {
+		...base,
+		at: at.toISOString(),
+		arm: job.arm + 1,
+		...(deferReason ? {deferReason, deferCount: (prevCount ?? 0) + 1} : {}),
+	};
 	await deps.store.save(next);
 	deps.createTimer(next);
 	deps.removeTimer(job);
 }
 
-/** The state under Codex's model-switch offer, which a wake-up dismisses. */
-function underModelSwitch(report: AgentStateReport): AgentStateReport['state'] {
-	if (report.codexDialog?.kind !== 'model_switch') return report.state;
-	return report.usageLimit ? 'usage_limit' : 'idle';
+/** The state under a dismissable dialog that a wake-up closes before sending. */
+function underDismissableDialog(
+	report: AgentStateReport,
+): AgentStateReport['state'] {
+	if (!isDismissableDialog(report)) return report.state;
+	if (report.usageLimit) return 'usage_limit';
+	return report.status?.status === 'working' ? 'working' : 'idle';
 }
 
 async function fireOneShot(
@@ -292,10 +192,16 @@ async function fireOneShot(
 	deps: FireDeps,
 ): Promise<FireResult> {
 	const {now} = deps;
-	const report = await deps.readState(job.key);
-	if (report.state === 'no_session') {
+	const read = await deps.readState(job.key);
+	if (read.kind === 'unavailable') {
+		await rearm(job, new Date(now.getTime() + RETRY_MS), deps);
+		return 'unavailable';
+	}
+
+	const {report} = read;
+	if (isEndedAgentState(report.state)) {
 		await finish(job, deps);
-		return 'no_session';
+		return report.state;
 	}
 
 	if (job.kind === 'after_limit') {
@@ -326,12 +232,17 @@ async function fireOneShot(
 		return 'unsubmitted';
 	}
 
-	await rearm(job, new Date(now.getTime() + RETRY_MS), deps);
+	await rearm(job, new Date(now.getTime() + RETRY_MS), deps, outcome);
 	return 'retrying';
 }
 
 function nudgeResult(outcome: SendOutcome): FireResult {
-	if (outcome === 'sent' || outcome === 'unsubmitted') return outcome;
+	if (
+		outcome === 'sent' ||
+		outcome === 'unsubmitted' ||
+		outcome === 'unavailable'
+	)
+		return outcome;
 	return outcome === 'draft' ? 'skipped_draft' : 'waiting';
 }
 
@@ -343,10 +254,12 @@ export async function fireJob(job: Job, deps: FireDeps): Promise<FireResult> {
 		return 'expired';
 	}
 
-	const report = await deps.readState(job.key);
+	const read = await deps.readState(job.key);
+	if (read.kind === 'unavailable') return 'unavailable';
+	const {report} = read;
 	const save = async (idleChecks: number) =>
 		deps.store.save({...job, idleChecks});
-	switch (underModelSwitch(report)) {
+	switch (underDismissableDialog(report)) {
 		case 'working': {
 			await save(0);
 			return 'skipped_working';
@@ -378,6 +291,7 @@ export async function fireJob(job: Job, deps: FireDeps): Promise<FireResult> {
 		case 'question':
 		case 'auth':
 		case 'dialog':
+		case 'exited':
 		case 'no_session': {
 			// The supervising agent's to answer.
 			await save(0);
@@ -391,7 +305,7 @@ const LATE_FIRE_MS = 60_000;
 
 /**
  * Gives every saved job without a timer a new one: systemd's transient timers
- * don't survive a reboot, while the job files do. Returns the jobs re-armed.
+ * don't survive a reboot, while the saved jobs do. Returns the jobs re-armed.
  */
 export async function rearmMissingTimers(
 	store: ScheduleDao,

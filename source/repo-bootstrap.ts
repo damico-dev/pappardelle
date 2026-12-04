@@ -1,10 +1,5 @@
-import {
-	getRepoName,
-	getRepoRoot,
-	inlineConfigErrors,
-	loadProviderConfigs,
-	readHomeSqliteState,
-} from './config.ts';
+import {getRepoName, getRepoRoot, loadProviderConfigs} from './config.ts';
+import {inlineConfigErrors} from './config-errors.ts';
 import {loadEnvrcIntoProcessEnv} from './envrc.ts';
 import {
 	createIssueTracker,
@@ -16,7 +11,6 @@ import {
 } from './providers/index.ts';
 import {discoverWorkspaceRepositories} from './providers/workspace-repositories.ts';
 import {stateDaosByRepo, type StateDaos} from './state-daos.ts';
-import {recordSqliteState} from './state-flag.ts';
 import {initTmuxState} from './tmux.ts';
 import {createLogger} from './logger.ts';
 
@@ -54,12 +48,6 @@ export function bootstrapRepo(): {repoName: string; daos: StateDaos} {
 	setPrLinkStamp(daos.prLinkStamp);
 	setIssueTitles(daos.spaceState);
 
-	try {
-		recordSqliteState(readHomeSqliteState());
-	} catch {
-		// The hooks keep the mode they last read.
-	}
-
 	// Initialize provider singletons from config so that all subsequent
 	// no-arg calls (e.g. from tracker.ts facade) use the correct provider.
 	// Uses loadProviderConfigs() instead of loadConfig() so that provider
@@ -67,9 +55,9 @@ export function bootstrapRepo(): {repoName: string; daos: StateDaos} {
 	// profiles) have validation errors.
 	try {
 		const providerCfg = loadProviderConfigs();
-		if (providerCfg.unparsable.length > 0)
+		if (providerCfg.layerErrors.length > 0)
 			log.error(
-				`The tracker and VCS host settings of a config file that failed to parse are ignored: ${inlineConfigErrors(providerCfg.unparsable)}`,
+				`The tracker and VCS host settings of a config file that can't be used are ignored: ${inlineConfigErrors(providerCfg.layerErrors)}`,
 			);
 		createIssueTracker(providerCfg.issue_tracker);
 		createVcsHost(providerCfg.vcs_host);

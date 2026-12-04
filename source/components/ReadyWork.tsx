@@ -1,5 +1,5 @@
 import {useKeyboard} from '@opentui/react';
-import {shortcutKey} from '../tui-key.ts';
+import {typedText} from '../key-press.ts';
 import {textAttributes, terminalColor, dimText} from '../tui-style.ts';
 import {useEffect, useMemo, useState} from 'react';
 
@@ -45,6 +45,7 @@ export interface ReadyWork {
 export function useReadyWork(
 	tracker: IssueTrackerProvider | null,
 	isActive: boolean,
+	popupAvailable: boolean,
 ): ReadyWork {
 	const [issues, setIssues] = useState<TrackerIssue[]>([]);
 	// Resolved up front so trackers without a ready query never flash a loading
@@ -100,20 +101,15 @@ export function useReadyWork(
 
 	useKeyboard(event => {
 		if (!(isActive && closeTarget === null)) return;
-		const {input, key} = shortcutKey(event);
-		if (key.downArrow || key.upArrow) {
+		if (event.name === 'down' || event.name === 'up') {
+			const direction = event.name;
 			setIndex(current =>
-				moveSelection(
-					current,
-					identifiers.length,
-					key.downArrow ? 'down' : 'up',
-				),
+				moveSelection(current, identifiers.length, direction),
 			);
 			return;
 		}
 
-		if (key.ctrl || key.meta) return;
-
+		const input = typedText(event);
 		const issue = issues[index];
 		if (!issue) return;
 
@@ -126,7 +122,7 @@ export function useReadyWork(
 		if (openKeyActive && input === OPEN_KEY) {
 			// Read-only, so the cursor stays where it is: the popup is a detour
 			// on the way to picking this row up, not a replacement for it.
-			void openIssueForKey(issue.identifier).then(result => {
+			void openIssueForKey(issue.identifier, {popupAvailable}).then(result => {
 				setErrorMessage(result.ok ? null : result.message);
 			});
 		}

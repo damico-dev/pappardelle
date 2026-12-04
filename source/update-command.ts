@@ -1,3 +1,5 @@
+import {railNotSupported, type RailBackend} from './restart-command.ts';
+import {listKnownRepos} from './state-db.ts';
 import {cliFilePath} from './runtime.ts';
 import {homedir} from 'node:os';
 import {
@@ -22,13 +24,21 @@ import {resolveDisplayVersion, runUpdateScript} from './update-check.ts';
 // may be several TUIs (one per repo) still on the old build, so the user
 // decides whether to restart them.
 
+export type RailChoice =
+	| {kind: 'chosen'; backend: RailBackend}
+	| {kind: 'invalid'; message: string};
+
 export type UpdateCommandDeps = {
 	installedVersion: string | null;
+	/** Restarting running TUIs goes through its rail tools; an invalid backend has none to name. */
+	rail: RailChoice;
 	runInstaller: () => number;
 	tmux: OuterTmuxRunner;
 	repoStateRoot: string;
+	/** Every repo with Pappardelle state, whose TUIs may be running. */
+	knownRepos: () => string[];
 	tuiMarker: (repo: string) => Pick<TuiMarkerDao, 'read'>;
-	// Read after the install, which is what creates or re-pins the shim.
+	// Read after the install, which is what creates or rewrites the shim.
 	launchCommand: () => string;
 	timing?: Partial<RestartTiming>;
 	currentSession: () => string | null;
@@ -49,8 +59,21 @@ export async function runUpdateCommand(
 
 	const status = deps.runInstaller();
 	if (status !== 0) return status;
+	if (deps.rail.kind === 'invalid') {
+		if (!options.restartTuis) return 0;
+		deps.print(`Not restarting the running TUIs: ${deps.rail.message}`);
+		return 2;
+	}
 
-	const running = listRunningTuis(deps.tmux, deps.repoStateRoot);
+	const {backend} = deps.rail;
+	if (!backend.railTools) {
+		deps.print(
+			`${railNotSupported('Restarting the running TUIs', backend.name)}. Quit each with q and relaunch.`,
+		);
+		return options.restartTuis ? 1 : 0;
+	}
+
+	const running = listRunningTuis(deps.tmux, deps.knownRepos());
 	if (running.length === 0) return 0;
 
 	const shouldRestart =
@@ -86,14 +109,17 @@ export async function runUpdateCommand(
 
 export function defaultUpdateCommandDeps(
 	pappardelleDir: string,
+	rail: RailChoice,
 ): UpdateCommandDeps {
 	const {version, isDev} = resolveDisplayVersion(pappardelleDir);
 	const daosFor = stateDaosByRepo();
 	return {
 		installedVersion: version && isDev ? `${version}-dev` : version,
+		rail,
 		runInstaller: () => runUpdateScript({waitOnFailure: false}),
 		tmux: defaultServerTmuxRunner,
 		repoStateRoot: DEFAULT_REPO_STATE_ROOT,
+		knownRepos: () => listKnownRepos(),
 		tuiMarker: repo => daosFor(repo).tuiMarker,
 		launchCommand: () =>
 			installedLaunchCommand({

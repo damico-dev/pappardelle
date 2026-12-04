@@ -3,7 +3,7 @@
  * End-to-end verification of the watchlist pipeline against real providers.
  * Tests: config loading → provider fetch → label filtering → workspace decision
  *
- * NOT an ava test — run manually with `bun integration-tests/verify-watchlist.ts`
+ * NOT a unit test — run manually with `bun integration-tests/verify-watchlist.ts`
  *
  * Must be run from inside a repo with a .pappardelle.yml that has issue_watchlist configured.
  *
@@ -92,7 +92,7 @@ async function main() {
 	try {
 		const {loadProviderConfigs} = await import('../source/config.ts');
 		const providerConfigs = loadProviderConfigs();
-		if (providerConfigs.issue_tracker?.type === 'jira') {
+		if (providerConfigs.issue_tracker?.provider === 'jira') {
 			const baseUrl = providerConfigs.issue_tracker.base_url;
 			if (!baseUrl) {
 				fail('Jira configured but no base_url found');

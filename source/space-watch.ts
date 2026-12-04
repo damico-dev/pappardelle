@@ -8,6 +8,7 @@ import {createHash} from 'node:crypto';
 import {
 	AGENT_STATES,
 	BLOCKED,
+	isEndedAgentState,
 	type AgentState,
 	type AgentStateReport,
 } from './agent-state.ts';
@@ -61,6 +62,18 @@ export function stateOf(seen: string): AgentState | null {
 		: null;
 }
 
+function shortHash(value: unknown): string {
+	return createHash('sha256')
+		.update(JSON.stringify(value))
+		.digest('hex')
+		.slice(0, 8);
+}
+
+/** The deferred-schedules fingerprint segment of a cursor entry, if present. */
+function deferredOf(seen: string | undefined): string {
+	return seen?.split(':')[2] ?? '';
+}
+
 function seenAs(report: AgentStateReport): string {
 	const prompt = [
 		report.permission
@@ -74,13 +87,15 @@ function seenAs(report: AgentStateReport): string {
 				]
 			: null,
 		report.codexDialog?.title ?? null,
+		report.agyDialog ?? null,
 	].filter(part => part !== null);
-	if (prompt.length === 0) return report.state;
-	const hash = createHash('sha256')
-		.update(JSON.stringify(prompt))
-		.digest('hex')
-		.slice(0, 8);
-	return `${report.state}:${hash}`;
+	const promptHash = prompt.length > 0 ? shortHash(prompt) : '';
+	const deferredHash = report.deferredSchedules?.length
+		? `d${shortHash(report.deferredSchedules.map(job => [job.id, job.reason]))}`
+		: '';
+	if (!promptHash && !deferredHash) return report.state;
+	if (!deferredHash) return `${report.state}:${promptHash}`;
+	return `${report.state}:${promptHash}:${deferredHash}`;
 }
 
 export function targetStates(
@@ -100,19 +115,25 @@ export function snapshot(reports: readonly AgentStateReport[]): WatchCursor {
 
 /**
  * The spaces to report: each one that shows something other than `baseline`
- * and, when there are targets, is in one of them. A space with no session is
- * always news, so a mistyped key doesn't wait out the timeout.
+ * and, when there are targets, is in one of them. A space with no session or
+ * an exited agent is always news, so a mistyped key or crashed agent doesn't
+ * wait out the timeout.
  */
 export function changesSince(
 	baseline: WatchCursor,
 	reports: readonly AgentStateReport[],
 	targets: ReadonlySet<AgentState> | null,
 ): AgentStateReport[] {
-	return reports.filter(
-		report =>
-			seenAs(report) !== baseline[report.key] &&
+	return reports.filter(report => {
+		const seen = seenAs(report);
+		const previous = baseline[report.key];
+		return (
+			seen !== previous &&
 			(targets === null ||
 				targets.has(report.state) ||
-				report.state === 'no_session'),
-	);
+				(Boolean(report.deferredSchedules?.length) &&
+					deferredOf(seen) !== deferredOf(previous)) ||
+				isEndedAgentState(report.state))
+		);
+	});
 }

@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import {
 	programStatusDir,
 	programStatusPath,
-	publishProgramSnapshot,
 	type ProgramStatusSnapshot,
 	type StatusPane,
 } from '../../source/program-status-monitor.ts';
@@ -14,7 +13,7 @@ import {
 import {statusSocketPath} from '../../source/state-db.ts';
 import type {TestState} from './state.ts';
 import {deliver} from './status-daemon.ts';
-import {waitUntil} from './wait.ts';
+import {until} from './wait.ts';
 
 /** The snapshot a pane's monitor holds after `reports`. */
 export function snapshotOf(
@@ -34,6 +33,41 @@ export function snapshotOf(
 		info: store.status(),
 		...overrides,
 	};
+}
+
+/** An antigravity OSC `blocked`/permission snapshot for send/send-keys tests. */
+export function agyBlockedSnapshot(
+	message: string,
+	{
+		repo = 'repo',
+		key = 'STA-1',
+		authoritative = true,
+	}: {repo?: string; key?: string; authoritative?: boolean} = {},
+): ProgramStatusSnapshot {
+	return snapshotOf(
+		{
+			repo,
+			key,
+			pane: {
+				id: '%1',
+				pid: '42',
+				dead: false,
+				piped: true,
+				marker: '42.marker',
+				generation: 'gen',
+			},
+		},
+		[
+			{
+				state: 'blocked',
+				id: '',
+				app: 'antigravity',
+				kind: 'permission',
+				message,
+			},
+		],
+		{authoritative},
+	);
 }
 
 /** The snapshot file of a pane under the test's state directory. */
@@ -60,15 +94,14 @@ export function grantLease(
 }
 
 /**
- * Publish `snapshot` as the monitor of a leased pane does in this state's
- * mode: its file, or with `sqlite` on a line to the status daemon. Returns
- * where the pane's file is, once the state's stores read what was published.
+ * Publish `snapshot` as the monitor of a leased pane does: a line to the
+ * status daemon. Returns the path the pane's lease file is named from, once
+ * the state's stores read what was published.
  */
 export async function publishSnapshot(
 	state: TestState,
 	snapshot: ProgramStatusSnapshot,
 ): Promise<string> {
-	if (!state.sqlite) return publishSnapshotFile(state, snapshot);
 	grantLease(state, snapshot);
 	const socketPath = statusSocketPath(state.stateDir);
 	// The stores are pushed the snapshots of their own repo only.
@@ -86,10 +119,9 @@ export async function publishSnapshot(
 	});
 	try {
 		await deliver(socketPath, {type: 'snapshot', snapshot});
-		await waitUntil(
-			() => pushed,
-			`the snapshot of ${snapshot.key} to reach the stores`,
-		);
+		await until(() => pushed, {
+			what: `the snapshot of ${snapshot.key} to reach the stores`,
+		});
 	} finally {
 		stop();
 	}
@@ -105,17 +137,4 @@ export async function readStatus(
 ): Promise<ProgramStatusInfo['status'] | undefined> {
 	const snapshot = await state.daos.programStatus.read(key, pane);
 	return snapshot?.info.status;
-}
-
-/** `publishSnapshot` by a monitor that writes files only. */
-export function publishSnapshotFile(
-	state: TestState,
-	snapshot: ProgramStatusSnapshot,
-): string {
-	grantLease(state, snapshot);
-	publishProgramSnapshot(
-		programStatusDir(snapshot.repo, state.stateDir),
-		snapshot,
-	);
-	return snapshotFile(state, snapshot);
 }

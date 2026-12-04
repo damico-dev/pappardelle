@@ -1,11 +1,14 @@
 // Per-space companion widths in a relayout, on an isolated tmux server.
 // tmux.ts keeps its overrides in module state, so the steps run in order in
 // one test.
+import {tmpdir} from 'node:os';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
-import test from 'ava';
+import {expect} from 'bun:test';
+import {tmuxTest} from '../test/helpers/tmux-test.ts';
+import {teardown} from '../test/helpers/teardown.ts';
 import {
 	rebuildLayout,
 	reconcilePaneLayout,
@@ -22,17 +25,10 @@ const paneWidth = async (
 ) =>
 	Number(await run(['display-message', '-p', '-t', paneId, '#{pane_width}']));
 
-test.serial(
+tmuxTest(
 	'a space width applies while set, takes drags for its own space, and leaves the global drag override alone',
-	async t => {
-		try {
-			await exec('tmux', ['-V']);
-		} catch {
-			t.pass('tmux unavailable');
-			return;
-		}
-
-		const dir = fs.mkdtempSync('/tmp/psw-');
+	async () => {
+		const dir = fs.mkdtempSync(`${tmpdir()}/psw-`);
 		const socket = path.join(dir, 's');
 		const run = async (args: string[]) => {
 			const {stdout} = await exec('tmux', ['-S', socket, ...args], {
@@ -42,8 +38,8 @@ test.serial(
 			return stdout;
 		};
 
-		testTmuxState(t);
-		t.teardown(async () => {
+		testTmuxState();
+		teardown(async () => {
 			setSpaceCompanionDragHandler(null);
 			setSpaceCompanionWidth(null);
 			try {
@@ -71,7 +67,7 @@ test.serial(
 		const rebuilt = await rebuildLayout(pane, '', '', run);
 		const layout = rebuilt?.layout;
 		if (!layout) {
-			t.fail('layout');
+			expect.unreachable('layout');
 			return;
 		}
 
@@ -85,11 +81,11 @@ test.serial(
 
 		setSpaceCompanionWidth({key: 'A', width: 50});
 		await reconcilePaneLayout(layout, false, run);
-		t.is(await width(), 50);
+		expect(await width()).toBe(50);
 
 		setSpaceCompanionWidth(null);
 		await reconcilePaneLayout(layout, false, run);
-		t.is(await width(), derived);
+		expect(await width()).toBe(derived);
 
 		// A drag on A is A's even when the selection moves to B before the
 		// relayout that notices it finishes.
@@ -107,8 +103,8 @@ test.serial(
 		};
 
 		await reconcilePaneLayout(layout, false, switching);
-		t.deepEqual(drags, [['A', 70]]);
-		t.is(await width(), 40);
+		expect(drags).toStrictEqual([['A', 70]]);
+		expect(await width()).toBe(40);
 
 		// With no space width, a drag is the session-wide override, as before.
 		setSpaceCompanionWidth(null);
@@ -116,7 +112,7 @@ test.serial(
 		await run(['resize-pane', '-t', companion, '-x', '64']);
 		await reconcilePaneLayout(layout, false, run);
 		await reconcilePaneLayout(layout, false, run);
-		t.is(await width(), 64);
-		t.deepEqual(drags, [['A', 70]]);
+		expect(await width()).toBe(64);
+		expect(drags).toStrictEqual([['A', 70]]);
 	},
 );
