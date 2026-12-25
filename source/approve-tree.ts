@@ -51,9 +51,11 @@ import {
 	TMUX,
 	TMUX_RUNS,
 	TYPES_INTO,
+	unescaped,
 	type ApprovalPolicy,
 	type ApprovalVerdict,
 } from './approve-rules.ts';
+import {RUNS_SUBSCRIPT} from './shell-parser.ts';
 import {
 	invocationsOf,
 	scriptIn,
@@ -255,13 +257,27 @@ async function checkScript(
 	if (reading.kind === 'unreadable')
 		return hold(`it can't be read for certain: ${reading.reason}`);
 
-	const config = reading.words.find(({source, spelled, values}) =>
-		[source, spelled, ...(values ?? [])].some(text =>
-			WRITES_AGENT_CONFIG.test(bare(text)),
-		),
+	const texts = reading.words.map(({source, spelled, values}) => ({
+		source,
+		all: [unescaped(source), spelled, ...(values ?? [])],
+		read: [spelled, ...(values ?? [])],
+	}));
+	const config = texts.find(({all}) =>
+		all.some(text => WRITES_AGENT_CONFIG.test(bare(text))),
 	);
 	if (config)
 		return hold(`${config.source} writes agent configuration when it runs`);
+	const subscript = texts.find(({read}) =>
+		read.some(text => RUNS_SUBSCRIPT.test(text)),
+	);
+	if (subscript)
+		return hold(`${subscript.source} has a subscript that runs a command`);
+	// rg kill-server source > x.sh; sh x.sh
+	const kill = reading.invocations
+		.map(({words}) => quotedKill(words))
+		.find(Boolean);
+	if (kill && reading.invocations.some(each => keepsOutput(each)))
+		return hold(`${kill} in a command that writes a file, which may run it`);
 	whole.found?.state.add(reading);
 	for (const name of reading.functions) whole.functions.add(name);
 	const checked = new Set<string>();
@@ -322,22 +338,30 @@ class Check {
 		const start = invocationStart(spelled);
 		// EDITOR='tmux kill-server' git commit runs it.
 		const carried = [
-			...assigns.map(({value}) => value),
-			...words.slice(0, start),
-		].find(word => killIn(word));
+			...assigns,
+			...words.slice(0, start).map(value => ({name: value.source, value})),
+		].find(({value}) => killIn(value));
 		if (carried)
 			return hold(
-				`${killIn(carried)} in ${carried.source}, for a program to run`,
+				`${killIn(carried.value)} in ${carried.name}, for a program to run`,
 			);
-		const path = [
+		const set = [
 			...assigns,
-			...words.map(value => ({name: value.spelled.split('=')[0], value})),
-		].find(
+			...words.flatMap(value => {
+				const [name] = ASSIGNMENT.exec(value.spelled) ?? [];
+				return name
+					? [{name: name.slice(0, -1), value: past(value, name.length)}]
+					: [];
+			}),
+		];
+		const path = set.find(
 			({name, value}) =>
 				name === 'PATH' && /"\$\([^"]*"\$\(/.test(value.source),
 		);
 		if (path)
 			return hold(`PATH is set to ${path.value.source}, which can't be read`);
+		const runs = set.find(({name, value}) => runsItsValue(name, value));
+		if (runs) return hold(`${runs.name} is set, which the shell may run`);
 		const wrappers = spelled.slice(0, start);
 		const moved = wrappers.some(word => MOVES_FIRST.test(word));
 		// env -C ~/.pappardelle x, flock ~/.pappardelle/x, script -O ~/….
@@ -347,6 +371,8 @@ class Check {
 		if (wrapped)
 			return hold(`${wrappers[0]} is given ${wrapped.source}, ${MAYBE_STATE}`);
 		const at: Check = moved ? this.anywhere : this;
+		if (splitsMore(words.slice(0, start), words.length > start))
+			return hold("env -S, whose words can't be read");
 		const wraps = words.slice(0, start).map(word => envScript(word));
 		const verdict = await at.scripts(wraps.filter(script => script !== null));
 		if (verdict.kind === 'hold') return verdict;
@@ -438,7 +464,7 @@ class Check {
 		const script = shellScriptAt(words.map(word => word.spelled));
 		const writesOnly = WRITES_ONLY.has(name);
 		const verdict = await this.writesState(
-			script === null ? (writesOnly ? args : files) : [],
+			script === null ? (writesOnly ? optionsLast(args) : files) : [],
 			name,
 			{surely: writesOnly},
 		);
@@ -495,7 +521,9 @@ class Check {
 		{surely = true} = {},
 	): Promise<ApprovalVerdict> {
 		for (const word of words) {
-			const held = hold(`${what} writes ${word.source}, ${MAYBE_STATE}`);
+			const held = hold(
+				`${what} ${what === 'a redirect' ? 'writes' : 'is given'} ${word.source}, ${MAYBE_STATE}`,
+			);
 			if (this.mayBeState(word)) return held;
 			const values = word.values?.filter(value => value !== '') ?? [];
 			const paths = this.absolute(values);
@@ -552,6 +580,11 @@ class Check {
 			if (!values || values.some(value => shared.has(value)))
 				return hold(`git ${sub} ${source} reaches state every space shares`);
 		}
+		if (
+			sub === 'send-pack' ||
+			(sub === 'subtree' && !/^(?:add|merge|pull|split)$/.test(rest[1] ?? ''))
+		)
+			return hold(`git ${sub}, which can push to any branch`);
 		if (sub === 'push') {
 			if (GIT_ELSEWHERE.test(this.whole.command))
 				return hold("a push from another repository's git directory");
@@ -677,7 +710,13 @@ class Check {
 				return hold(`${acts} on another socket than qtmux's`);
 			if (name === 'qenv' && words[2]?.spelled !== 'tmux')
 				return hold(`${acts} given to ${words[2]?.spelled}, which may run it`);
-		}
+		} else if (
+			name !== 'tmux' &&
+			sockets.length === 0 &&
+			spelled.slice(0, Math.max(at, 0)).some(word => /^-\w*L/.test(word))
+		)
+			// Which directory the label is looked up in isn't shown.
+			return hold(`${acts} on a socket named only by its label`);
 
 		// Typing into QA's own Rex: qenv NAME rex send-key.
 		if (name === 'qenv' && words[2]?.spelled === 'rex')
@@ -837,7 +876,11 @@ class Check {
 			if (verdict.kind === 'hold') return verdict;
 		}
 
-		const isDelete = spelled.includes('-delete');
+		// {-delete,-print} is written in one word.
+		const isDelete = args.some(
+			({source, spelled}) =>
+				spelled === '-delete' || /\{[^}]*-delete/.test(source),
+		);
 		if (!isDelete && deletes.length === 0) return approve;
 		if (spelled.some(word => /^-(?:L|H|follow|files0-from)$/.test(word)))
 			return hold(
@@ -995,13 +1038,19 @@ const WRITES_ONLY = new Set([
 	'touch',
 ]);
 
+/** Run commands kept in a file where they start: a Makefile, package.json. */
+const RUNS_FROM_FILE =
+	/^(?:at|batch|bmake|cargo|g?make|go|gradle|just|mvn|ninja|npm|pnpm|rake|task|yarn)$/;
 /** Whether a program is a script, or runs one: ./x, sh x, source x, sed -f x. */
 const runsAFile = (program: string, args: readonly ExpandedWord[]): boolean => {
 	const name = programName(program);
 	return (
 		(program.includes('/') && !/^\/(?:usr\/)?bin\//.test(program)) ||
 		RUNS_INPUT.test(name) ||
+		RUNS_FROM_FILE.test(name) ||
 		['source', '.'].includes(name) ||
+		(name === 'sqlite3' &&
+			args.some(({spelled}) => /\.(?:read|shell|system)\b/.test(spelled))) ||
 		(/^(?:[gm]?awk|sed)$/.test(name) &&
 			args.some(({spelled}) => /^-(?:\w*[fEi]|-file)/.test(spelled)))
 	);
@@ -1068,7 +1117,8 @@ const withInput = (
 	input = FROM_INPUT,
 ): ExpandedWord[] =>
 	words.map(word => {
-		if (word.spelled === mark) return input;
+		if (word.spelled === mark)
+			return {...input, several: input.several || word.several};
 		if (!word.spelled.includes(mark)) return word;
 		const spelled = word.spelled.replaceAll(mark, FROM_INPUT.spelled);
 		return {...word, spelled, values: null, several: true};
@@ -1081,10 +1131,19 @@ function findCommands(
 	return args.flatMap((word, index) => {
 		if (!/^-(?:exec|ok)(?:dir)?$/.test(word.spelled)) return [];
 		const rest = args.slice(index + 1);
-		const end = rest.findIndex(({spelled}) => /^[;+]$/.test(spelled));
+		// A + ends it only after {}, which is then many files.
+		const isMany = (at: number) =>
+			rest[at]!.spelled === '+' && rest[at - 1]?.spelled === '{}';
+		const end = rest.findIndex(
+			({spelled}, at) => spelled === ';' || isMany(at),
+		);
+		const command = end === -1 ? rest : rest.slice(0, end);
 		return [
 			{
-				command: end === -1 ? rest : rest.slice(0, end),
+				command:
+					end !== -1 && isMany(end)
+						? [...command.slice(0, -1), {...command.at(-1)!, several: true}]
+						: command,
 				inPlace: !word.spelled.endsWith('dir'),
 			},
 		];
@@ -1288,6 +1347,64 @@ function runsItsInput(
 		fed && (at === -1 || (shell && options.some(word => /^-\w*s/.test(word))))
 	);
 }
+
+/** Whether env -S splits a word this can't read, or joins the words after it. */
+function splitsMore(
+	wrappers: readonly ExpandedWord[],
+	followed: boolean,
+): boolean {
+	const at = wrappers.findIndex(({spelled}) => programName(spelled) === 'env');
+	const split =
+		at !== -1 &&
+		wrappers
+			.slice(at + 1)
+			.find(({spelled}) => /^(?:-[a-z0]*S|--s(?:p|$|=))/i.test(spelled));
+	if (!split) return false;
+	return envScript(split) === null
+		? !/^(?:-S|--split-string)$/.test(split.spelled)
+		: followed;
+}
+
+/** Variables whose value the shell runs, or the file it names. */
+const RUNS_VALUE = /^(?:PROMPT_COMMAND|BASH_ENV)$/;
+/** Variables the shell expands each time it uses them. */
+const EXPANDS_VALUE = /^(?:PS[04]|ENV)$/;
+
+const runsItsValue = (name: string, {values}: ExpandedWord): boolean =>
+	(RUNS_VALUE.test(name) && !values?.every(value => value === '')) ||
+	(EXPANDS_VALUE.test(name) && !values?.every(value => !/[$`/]/.test(value)));
+
+/** `word` from its character `start` on. */
+const past = (word: ExpandedWord, start: number): ExpandedWord => ({
+	...word,
+	source: word.source.slice(start),
+	spelled: word.spelled.slice(start),
+	values: word.values?.map(value => value.slice(start)) ?? null,
+});
+
+/** The files a program is given come before its options, for a clearer reason. */
+const optionsLast = (args: readonly ExpandedWord[]): ExpandedWord[] => [
+	...args.filter(({spelled}) => !/^-\w+$/.test(spelled)),
+	...args.filter(({spelled}) => /^-\w+$/.test(spelled)),
+];
+
+/** The tmux kill in a search or a message, which that program doesn't run. */
+function quotedKill(words: readonly ExpandedWord[]): string | undefined {
+	const start = invocationStart(words.map(word => word.spelled));
+	const [first, ...args] = pastRtk(words.slice(start));
+	return first && onlyQuotes(first.spelled, args)
+		? args.map(word => killIn(word)).find(Boolean)
+		: undefined;
+}
+
+/** Whether a command puts text in a file, where another may run it. */
+const keepsOutput = ({words, redirects}: Invocation): boolean =>
+	programName(words[0]?.spelled ?? '') === 'tee' ||
+	redirects.some(
+		({op, target}) =>
+			op.includes('>') &&
+			!/^(?:\d+|-|\/dev\/(?:null|stdout|stderr))$/.test(target.spelled),
+	);
 
 /** The words of a script in an argument, such as sed's or vim's. */
 const scriptWords = (word: ExpandedWord): ExpandedWord[] =>

@@ -212,6 +212,19 @@ const PRECOMMANDS = new Set([
 	'exec',
 ]);
 const MOVES = new Set(['cd', 'chdir', 'pushd', 'popd']);
+/** Precommands that leave a function's name to the function. */
+const KEEPS_FUNCTIONS = new Set(['noglob', 'nocorrect', '-']);
+/** Variables the shell sets itself, whatever the command gave them. */
+const SHELL_SETS =
+	/^(?:_|(?:OLD)?PWD|REPLY|reply|M?ATCH|match|m(?:begin|end)|MAPFILE|OPT(?:ARG|IND)|(?:pipe)?status|PIPESTATUS|argv|RANDOM|SRANDOM|SECONDS|LINENO|COPROC|EPOCH\w*|BASH_\w+|HISTCMD|FUNCNAME)$/;
+/** Tables of what a name runs, and lists of functions the shell calls. */
+const RUNS_LATER =
+	/^(?:functions|commands|[gs]?aliases|dis_\w+|BASH_(?:ALIASES|CMDS)|fpath|FPATH|module_path|(?:chpwd|periodic|precmd|preexec|zshaddhistory|zshexit)_functions)$/;
+/** Functions the shell calls on its own. */
+const HOOK =
+	/^(?:TRAP[A-Z]\w*|chpwd|periodic|precmd|preexec|zshaddhistory|zshexit|command_not_found_handler?)$/;
+/** zsh modules that add neither a way to write files nor a program's name. */
+const PLAIN_MODULE = /^zsh\/(?:datetime|mathfunc|zselect)$/;
 // Shell options that change neither what a word expands to beyond what is
 // followed here nor which variables are set.
 const PLAIN_OPTIONS = new Set([
@@ -357,6 +370,27 @@ function changesIn(node: ShellNode, before?: Changes): Changes {
 	return changes;
 }
 
+/** The programs a node runs by name, in the shell itself. */
+function programsIn(node: ShellNode): string[] {
+	const {nodes} = insideOf(node);
+	return [
+		...(node.kind === 'simple'
+			? node.words.map(word => textOf(word) ?? '').slice(0, 2)
+			: []),
+		...nodes.flatMap(inner => programsIn(inner)),
+	];
+}
+
+/**
+ * Whether exit, return or break leaves for certain. With words that aren't one
+ * number the shell may report an error and go on.
+ */
+const leaves = (args: readonly ExpandedWord[]): boolean =>
+	args.length === 0 ||
+	(args.length === 1 &&
+		(/^"?\$\?"?$/.test(args[0]!.source) ||
+			(args[0]!.values?.every(value => /^\d+$/.test(value)) ?? false)));
+
 /**
  * The variables a builtin sets by the names in its arguments, null `args`
  * being words that aren't known. Null when it can set any variable.
@@ -399,6 +433,8 @@ class Walker {
 	private readonly searched = new Set<Script>();
 	readonly functions = new Map<string, ShellFunction[]>();
 	private readonly called = new Set<string>();
+	/** What may run between any two commands: a trap's script, or a hook. */
+	private readonly interrupts: ShellNode[] = [];
 	/** The traps set in this shell, each in every state it can run in. */
 	private traps = new Map<string, State>();
 	/** Whether a pipe or a heredoc is the input of what runs. */
@@ -443,6 +479,30 @@ class Walker {
 					this.isolated(() =>
 						this.inCall(() => this.node(body, loseAll(start))),
 					);
+		for (const [name, definitions] of this.functions)
+			if (HOOK.test(name))
+				this.interrupts.push(...definitions.map(({body}) => body));
+		if (this.interrupts.some(node => this.changesShell(node)))
+			throw new UnreadableShell(
+				'a trap or a hook that changes a variable or the directory',
+			);
+	}
+
+	/** Whether a node, or a function it calls, sets a variable or moves. */
+	private changesShell(node: ShellNode, seen = new Set<string>()): boolean {
+		const {names, all, moves} = changesIn(node);
+		return (
+			names.size > 0 ||
+			all ||
+			moves ||
+			programsIn(node).some(name => {
+				if (seen.has(name)) return false;
+				seen.add(name);
+				return (this.functions.get(name) ?? []).some(({body}) =>
+					this.changesShell(body, seen),
+				);
+			})
+		);
 	}
 
 	/** The functions a script defines, however deep. */
@@ -459,7 +519,13 @@ class Walker {
 		if (!this.searched.has(script)) {
 			this.searched.add(script);
 			for (const {node} of script)
-				for (const name of changesIn(node).names) this.sets.add(name);
+				for (const name of changesIn(node).names) {
+					if (RUNS_LATER.test(name))
+						throw new UnreadableShell(
+							`setting ${name} changes what a later word runs`,
+						);
+					this.sets.add(name);
+				}
 		}
 
 		let outcome: Outcome = {ok: state, failed: null};
@@ -806,7 +872,10 @@ class Walker {
 		);
 
 		const definitions = this.functions.get(program);
-		if (definitions && at === 0) {
+		if (
+			definitions &&
+			words.slice(0, at).every(({spelled}) => KEEPS_FUNCTIONS.has(spelled))
+		) {
 			this.called.add(program);
 			let after = either(state);
 			for (const {body} of definitions) {
@@ -833,25 +902,27 @@ class Walker {
 			}
 
 			case 'exit': {
-				return either(null);
+				return either(leaves(args) ? null : state);
 			}
 
 			case 'return': {
 				// Outside a function bash reports an error and goes on.
 				if (!this.returns) return either(state);
 				this.returns.push(state);
-				return either(null);
+				return either(leaves(args) ? null : state);
 			}
 
 			case 'break':
 			case 'continue': {
 				if (!this.breaks) return either(state);
 				this.breaks.push(state);
-				return either(null);
+				return either(leaves(args) ? null : state);
 			}
 
 			case 'eval': {
-				const script = args.map(arg => scriptIn(arg));
+				const script = args
+					.slice(args[0]?.spelled === '--' ? 1 : 0)
+					.map(arg => scriptIn(arg));
 				if (script.includes(null) || texts.includes(null))
 					throw new UnreadableShell("an eval of words that aren't known");
 				return this.script(parseShell(script.join(' ')), state);
@@ -864,6 +935,15 @@ class Walker {
 
 			case 'trap': {
 				this.trap(args, state);
+				return either(state);
+			}
+
+			case 'autoload':
+			case 'zmodload': {
+				if (!texts.every(text => PLAIN_MODULE.test(text ?? '')))
+					throw new UnreadableShell(
+						`${program} changes what a later word runs`,
+					);
 				return either(state);
 			}
 
@@ -976,6 +1056,8 @@ class Walker {
 		const script = scriptIn(first);
 		if (script === null)
 			throw new UnreadableShell("a trap on words that aren't known");
+		if (signals.some(({spelled}) => !/^(?:(?:SIG)?EXIT|0)$/.test(spelled)))
+			this.interrupts.push(...parseShell(script).map(({node}) => node));
 		this.traps.set(script, join(this.traps.get(script) ?? null, state)!);
 	}
 
@@ -1065,7 +1147,7 @@ class Walker {
 		assigns: boolean,
 	): Values {
 		const values = state.variables.get(name) ?? null;
-		if (!values || this.splitsAnywhere) return null;
+		if (!values || this.splitsAnywhere || SHELL_SETS.test(name)) return null;
 		// bash splits an unquoted value on whitespace; zsh doesn't.
 		return !quoted && !assigns && values.some(value => /\s/.test(value))
 			? null

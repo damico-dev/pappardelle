@@ -457,10 +457,18 @@ export async function decideAnswer(
 			const readings = structured
 				? [action.command]
 				: screenReadings(permission);
-			if (!readings)
+			if (!readings) {
+				// On one line, it is the command itself that can't be read.
+				const verdict = permission.command.includes('\n')
+					? null
+					: await checkApproval(permission.command, policy, {startDir: cwd});
 				return hold(
-					"it wraps on screen, and its wraps can't be told from its line breaks",
+					verdict?.kind === 'hold'
+						? verdict.reason
+						: "it wraps on screen, and its wraps can't be told from its line breaks",
 				);
+			}
+
 			for (const command of readings) {
 				const verdict = await checkApproval(command, policy, {startDir: cwd});
 				if (verdict.kind === 'hold') return hold(verdict.reason);

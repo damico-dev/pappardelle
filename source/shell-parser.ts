@@ -90,7 +90,8 @@ const NAME = /[A-Za-z_]\w*/y;
 const ASSIGNS = /([A-Za-z_]\w*)(\[[^\]$`"'\s]*\])?(\+?)=/y;
 const FUNCTION_HEAD = /([A-Za-z_][\w:.-]*)[ \t]*\([ \t]*\)/y;
 const RESERVED = /(?:[{}!]|\[\[|[a-z]+)(?=[\s;&|()<>]|$)/y;
-const REDIRECT = /(?:\d*(?:<<<|<<-|<<|<>|<&|<|>>\||>>|>\||>&|>)|&>>|&>)/y;
+const REDIRECT =
+	/(?:\d*(?:<<<|<<-|<<|<>|<&|<|>>\||>>|>\||>&\||>&|>)|&>>\||&>>|&>\||&>)/y;
 const SPECIAL_PARAMETER = /[\d@*#?$!-]/;
 const ENDS_WORD = new Set([
 	' ',
@@ -126,6 +127,9 @@ const MISPLACED = new Set([
 	'repeat',
 ]);
 const MAX_DEPTH = 40;
+/** Text that runs a command where the shell reads it as a number: 'a[$(x)]'. */
+export const RUNS_SUBSCRIPT =
+	/\w\[(?:[^\]\n]|\[[^\]\n]*\])*(?:\$\(|`[^`]+`|\$\{[^}\n]*@P)/;
 
 type PendingHeredoc = {
 	redirect: Redirect;
@@ -214,6 +218,8 @@ class Parser {
 
 	private heredocBody(heredoc: PendingHeredoc) {
 		const start = this.at;
+		// The lines before this one that a backslash joins to it.
+		let joined: string | null = null;
 		while (this.at < this.source.length) {
 			const lineStart = this.at;
 			const lineEnd = this.source.indexOf('\n', lineStart);
@@ -221,21 +227,41 @@ class Parser {
 			const line = this.source.slice(lineStart, end);
 			this.at = lineEnd === -1 ? end : end + 1;
 			const candidate = heredoc.stripsTabs ? line.replace(/^\t+/, '') : line;
+			if (
+				joined !== null &&
+				[line, joined + line].some(
+					text => text.replaceAll(/\s/g, '') === heredoc.delimiter,
+				)
+			)
+				this.fail('a heredoc whose end line is joined to another');
 			if (candidate === heredoc.delimiter) {
 				if (!heredoc.quoted)
-					heredoc.redirect.body = new Parser(
+					heredoc.redirect.body = this.expansionsIn(
 						this.source.slice(start, lineStart),
-						this.depth + 1,
-					).parseBody();
+					);
 				return;
 			}
 
 			// An indented end line ends nothing, so what follows is still text.
 			if (line.trim() === heredoc.delimiter)
 				this.fail('a heredoc whose end line is indented');
+			joined =
+				!heredoc.quoted && /(?<!\\)(?:\\\\)*\\$/.test(line)
+					? (joined ?? '') + line.slice(0, -1)
+					: null;
 		}
 
 		this.fail('a heredoc that never ends');
+	}
+
+	/** An error in a heredoc's body may not stop the shell at the lines after. */
+	private expansionsIn(body: string): WordPart[] {
+		try {
+			return new Parser(body, this.depth + 1).parseBody();
+		} catch (error) {
+			if (error instanceof UnreadableShell) this.fail(error.message);
+			throw error;
+		}
 	}
 
 	/** Past spaces and line continuations. */
@@ -587,7 +613,7 @@ class Parser {
 				return {kind: 'test', words};
 			}
 
-			if (/[()<>|&]/.test(this.char)) this.at++;
+			if (/[()<>|&]/.test(this.char) && !this.matches(/[<>]\(/y)) this.at++;
 			else words.push(this.word());
 		}
 	}
@@ -927,6 +953,8 @@ class Parser {
 				this.at++;
 				while (this.char !== '"') this.quotedPart(inner);
 				this.at++;
+			} else if (!quoted && this.matches(/[<>=]\(/y)) {
+				this.fail('a process substitution inside ${…}');
 			} else {
 				this.quotedPart(inner);
 			}
@@ -934,6 +962,7 @@ class Parser {
 
 		const text = this.source.slice(start, this.at);
 		this.at++;
+		if (RUNS_SUBSCRIPT.test(text)) this.fail('a subscript that runs a command');
 		if (/^[A-Za-z_]\w*$/.test(text))
 			return {kind: 'parameter', name: text, quoted};
 		// ${x@P} and ${(e)x} run what x holds; ${!x:=v} sets what x names.

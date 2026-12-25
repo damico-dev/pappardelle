@@ -1473,13 +1473,22 @@ test('harmless shapes nobody has ruled on hold', async () => {
 		'env -u TMUX tmux -S /tmp/q-a/s kill-server',
 		'/usr/bin/tmux -S /tmp/q-a/s kill-server',
 		'qenv x rex send-key q',
+		'qtmux x -L qa send-keys q',
+		'qenv x tmux -L qa send-keys q',
 	]) {
 		expect(await approved(command), command).toBe(false);
 	}
 });
 
 test('syntax the parser does not know holds', async () => {
-	for (const command of ['echo "a', 'ls )', 'repeat 3 ls', 'eval "ls $X"']) {
+	for (const command of [
+		'echo "a',
+		'ls )',
+		'repeat 3 ls',
+		'eval "ls $X"',
+		'cat <<EOF\n${x\nEOF\nls',
+		'cat <<EOF\n$(ls\nEOF\nls',
+	]) {
 		expect(await checkApproval(command, policy), command).toMatchObject({
 			kind: 'hold',
 			reason: expect.stringMatching(/^it can't be read for certain: /),
@@ -1830,4 +1839,178 @@ test('a link to agent configuration outside the space holds a write', async () =
 		),
 	).toBe(false);
 	expect(await approved('ln -sfn dot /tmp/q-a/home/.codex')).toBe(true);
+});
+
+test('a command hidden where the shell expands or evaluates text holds', async () => {
+	for (const command of [
+		'echo ${x:-<(rm -rf /home/u)}',
+		'echo ${x:-<(tmux kill-server)}',
+		'echo ${x:->(cp /tmp/x ~/.pappardelle/state.db)}',
+		'[[ -n <(rm -rf /home/u) ]]',
+		'[[ -n <(git push origin main) ]]',
+		'cat <<EOF\nEO\\\nF\nrm -rf /home/u\nEOF',
+		'cat <<EOF\nEO\\\nF\ngit push origin main\nEOF',
+		"X='a[$(cp /tmp/x ~/.pappardelle/state.db)]'; echo $((X))",
+		"printf -v 'a[$(cp /tmp/x ~/.pappardelle/state.db)]' x",
+		"read 'a[$(cp /tmp/x ~/.pappardelle/state.db)]' < /tmp/l",
+		"test -v 'a[$(cp /tmp/x ~/.pappardelle/state.db)]'",
+		"[[ 'a[$(cp /tmp/x ~/.pappardelle/state.db)]' -eq 0 ]]",
+		"X='a[$(rm -rf /home/u)]'; echo $((X))",
+		"declare -i n='a[$(rm -rf /home/u)]'",
+		"s=abc; echo ${s:'a[$(rm -rf /home/u)]'}",
+		"PS4='$(cp /tmp/x ~/.pappardelle/state.db)'; set -x; ls",
+		"PS4='$(rm -rf /home/u)'; set -x; ls",
+		"BASH_ENV='$(cp /tmp/x ~/.pappardelle/state.db)' bash -c 'cd /tmp'",
+		"export PROMPT_COMMAND='rm -rf /home/u'",
+		'echo x &>| /home/u/.claude/settings.json',
+		'cat <<EOF\n`ls\nEOF\nls',
+		'cat <<EOF\n`ls\nEOF\nrm -rf /home/u',
+	])
+		expect(await approved(command), command).toBe(false);
+});
+
+test('a command behind env -S, a find + that ends nothing, or rtk is read', async () => {
+	for (const command of [
+		"env -vS'rm -rf /home/u'",
+		"env -iS'rm -rf /home/u'",
+		"env --split='rm -rf /home/u'",
+		"env -S'git push origin' HEAD main",
+		"env -S'cp -T' cat ~/.pappardelle/state.db",
+		'find /tmp/q-a -maxdepth 0 -exec rm + -rf /home/u \\;',
+		'find ~/.pappardelle/state.db -exec uniq + {} \\;',
+		'rtk test rm -rf /home/u',
+		'rtk test cp /tmp/x ~/.pappardelle/state.db',
+		'rtk test git push origin main',
+		'rtk err rm -rf /home/u',
+		'rtk summary rm -rf /home/u',
+		'rtk run rm -rf /home/u',
+		"rtk run -c 'rm -rf /home/u'",
+		'=rm -rf /home/u',
+		'find /home/u {-delete,-print}',
+	])
+		expect(await approved(command), command).toBe(false);
+});
+
+test('a reader given an option or a file it writes in one word with others holds', async () => {
+	for (const command of [
+		'uniq {/tmp/x,/home/u/.pappardelle/state.db}',
+		'uniq /tmp/x{,/home/u/.pappardelle/state.db}',
+		'sort {/tmp/x,-o,~/.pappardelle/state.db}',
+		'find ~/.pappardelle {-delete,{-print,-print}}',
+		"sqlite3 {/home/u/.pappardelle/state.db,'delete from holds'} 'select 1'",
+		"X=' -o /home/u/.pappardelle/state.db'; sort /tmp/x$X",
+		"X=' delete/**/from/**/holds'; sqlite3 /home/u/.pappardelle/state.db$X 'select 1'",
+		"X=' -i -e d'; sed -n p ~/.pappardelle/config.yml$X",
+		"find ~/.pappardelle -name 'state*' -exec uniq {} +",
+		'uniq ~/.pappardelle/*',
+		'find /home/u {-delete,{-print,-print}}',
+		"awk -F -v 'BEGIN{system(\"cp /tmp/x ~/.pappardelle/state.db\")}' '{print}'",
+		'tree -R -L 1 -H . ~/.pappardelle',
+		'sort -T ~/.pappardelle /tmp/x',
+	])
+		expect(await approved(command), command).toBe(false);
+});
+
+test('changing what a name runs holds', async () => {
+	for (const command of [
+		'functions[cat]=/tmp/q-a/x; cat /home/u/.pappardelle/state.db',
+		'commands[cat]=/tmp/q-a/x; cat /home/u/.pappardelle/state.db',
+		'fpath=(/tmp/q-a); autoload cat; cat /home/u/.pappardelle/state.db',
+		'shopt -s expand_aliases; BASH_ALIASES[cat]=/tmp/q-a/x\ncat /home/u/.pappardelle/state.db',
+		'BASH_CMDS[cat]=/tmp/q-a/x; cat /home/u/.pappardelle/state.db',
+		'zmodload zsh/mapfile; mapfile[/home/u/.pappardelle/state.db]=x',
+		"zmodload zsh/mapfile; mapfile[.claude/settings.local.json]='{}'",
+		'autoload -Uz x',
+		'precmd_functions=(x)',
+	])
+		expect(await approved(command), command).toBe(false);
+});
+
+test('a program that runs commands from a file holds once the state is named', async () => {
+	for (const command of [
+		"echo 'a:; cp /tmp/x ~/.pappardelle/state.db' > Makefile; make",
+		'echo \'{"scripts":{"x":"cp /tmp/x ~/.pappardelle/state.db"}}\' > package.json; npm run x',
+		"echo 'cp /tmp/x ~/.pappardelle/state.db' > a; at -f a now",
+		"echo '.shell cp /tmp/x ~/.pappardelle/state.db' > /tmp/q-a/s; sqlite3 y '.read /tmp/q-a/s'",
+		'cat ~/.pappardelle/x; npm test',
+		'cat ~/.pappardelle/x; make install',
+		'cat ~/.pappardelle/x; cargo run',
+	])
+		expect(await approved(command), command).toBe(false);
+});
+
+test('a trap, a hook or an exit that may not leave is followed', async () => {
+	for (const command of [
+		"trap 'D=/home/u' DEBUG; D=/tmp/q-a; rm -rf $D/.ssh",
+		"trap 'cd /home/u' DEBUG; rm -rf src",
+		"trap 'B=main' DEBUG; B=sd-x; git push origin $B",
+		"trap 'D=/home/u' USR1; D=/tmp/q-a; kill -USR1 $$; rm -rf $D/.ssh",
+		'TRAPDEBUG() { D=/home/u; }; D=/tmp/q-a; rm -rf $D/.ssh',
+		'chpwd() { D=/home/u; }; D=/tmp/q-a; cd /tmp; rm -rf $D/.ssh',
+		'D=/tmp/q-a; eval -- D=/home/u; rm -rf $D/.ssh',
+		'D=/tmp/q-a; if x; then D=/home/u; exit 1 2; fi; rm -rf $D/.ssh',
+		'f() { D=/home/u; }; D=/tmp/q-a; noglob f; rm -rf $D/.ssh',
+		'PWD=/tmp/q-a; cd /home/u; rm -rf $PWD/.ssh',
+		'REPLY=/tmp/q-a/x; read -r < /tmp/list; rm -rf $REPLY',
+		'_=/tmp/q-a/x; echo /home/u; rm -rf $_',
+	])
+		expect(await approved(command), command).toBe(false);
+});
+
+test('a kill in quoted text holds when the command writes a file', async () => {
+	for (const command of [
+		"git log -1 --format='tmux kill-server' > x.sh; sh x.sh",
+		'rg kill-server source > /tmp/q-a/x.sh; sh /tmp/q-a/x.sh',
+		"bd note x 'tmux kill-server' > x.sh; . ./x.sh",
+		"git log -1 --format='tmux kill-server' | tee x.sh",
+	])
+		expect(await approved(command), command).toBe(false);
+});
+
+test('pushes that can reach any branch hold', async () => {
+	for (const command of [
+		'git push origin --branches',
+		'git push --mirro origin',
+		'git push --al origin',
+		'git send-pack origin HEAD:main',
+		'git subtree push --prefix=x origin main',
+	])
+		expect(await approved(command), command).toBe(false);
+});
+
+test('other spellings of the state are writes to it', async () => {
+	for (const command of [
+		"cp /tmp/x ~/.$'pappardelle'/state.db",
+		'cp /tmp/x ~/.$(echo pappardelle)/state.db',
+		'shopt -s dotglob; cp /tmp/x ~/*pappardelle/state.db',
+		"echo x > ~/.$'\\x70appardelle/x'",
+		"echo x > ~/$'\\x2epappardelle/x'",
+		"echo x > ~/.$'\\160appardelle/x'",
+		'X=$(cat /tmp/n); echo x > ~/.$X/state.db',
+		"echo {} > .$'\\x63laude/settings.json'",
+	])
+		expect(await approved(command), command).toBe(false);
+});
+
+test('the everyday forms beside those evasions pass', async () => {
+	for (const command of [
+		'echo ${x:-<y}',
+		'[[ $a < $b ]]',
+		'cat <<EOF\ndocker run \\\n  x\nEOF\nls',
+		"grep -E 'a[bc]|\\[\"`]' x",
+		'PS4="+ " bash -x scripts/x.sh',
+		"env -S 'git status'",
+		'rtk test bun run test',
+		"trap 'rm -rf /tmp/q-a/x' EXIT INT TERM; ls",
+		"trap 'exit 130' INT; ls",
+		'D=/tmp/q-a/x; if ls; then exit 1; fi; rm -rf $D',
+		'rg kill-server source > /dev/null',
+		'rg kill-server source 2>&1 | head',
+		'tmux -S /tmp/q-a/s kill-server > /tmp/q-a/log',
+		"find ~/.pappardelle -name '*.log' -exec tail -n 3 {} +",
+		"awk -F , -v n=1 '{print $n}' ~/.pappardelle/x",
+		'git subtree split --prefix=x',
+		'git push --atomic origin sd-x',
+	])
+		expect(await approved(command), command).toBe(true);
 });

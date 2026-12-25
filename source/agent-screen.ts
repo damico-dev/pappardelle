@@ -461,8 +461,14 @@ function parseCodexApproval(lines: string[]): PermissionPrompt | null {
 	);
 	if (questionAt === -1) return null;
 	const body = lines.slice(questionAt + 1, footerAt);
-	const firstOption = body.findIndex(line => /^\s*(?:›\s*)?1\.\s/.test(line));
+	const isFirst = (line: string) => /^\s*(?:›\s*)?1\.\s/.test(line);
+	const firstOption = body.findIndex(line => isFirst(line));
 	if (firstOption === -1) return null;
+	// A wrapped line of the command can read as the question or an option, so
+	// with two of either the command's own lines can't be told.
+	const isUnclear =
+		body.filter(line => isFirst(line)).length > 1 ||
+		lines.slice(0, questionAt).some(line => CODEX_APPROVAL.test(line));
 	const details = body.slice(0, firstOption);
 	const options: PromptOption[] = [];
 	for (const line of body.slice(firstOption)) {
@@ -527,7 +533,7 @@ function parseCodexApproval(lines: string[]): PermissionPrompt | null {
 		options,
 		choose: 'shortcut',
 		...(files ? {files} : {}),
-		cutOff: false,
+		cutOff: isUnclear,
 	};
 }
 
@@ -1283,7 +1289,11 @@ function parsePermission(
 		width,
 	});
 	if (options.length === 0) return null;
-	const ruleAt = lastIndex(lines.slice(0, questionAt), line => RULE.test(line));
+	// A command's lines are indented, so one of them can't pass for the rule.
+	const ruleAt = lastIndex(
+		lines.slice(0, questionAt),
+		line => /^\S/.test(line) && RULE.test(line),
+	);
 	const body = lines.slice(ruleAt + 1, questionAt);
 	const boxStart = body.findIndex(line => DASHED_RULE.test(line));
 	const boxEnd = lastIndex(body, line => DASHED_RULE.test(line));

@@ -53,9 +53,9 @@ export const TMUX_RUNS =
 export const TMUX = new Set(['tmux', 'qtmux', 'qenv']);
 export const QKILL =
 	"qkill kills every tmux server its glob finds, which can be the user's through a link";
-export const SHELL = /^(?:ba|da|k|z)?sh$/;
+export const SHELL = /^(?:a|ba|da|k|z)?sh$/;
 export const RUNS_INPUT =
-	/^(?:(?:ba|da|k|z|fi)?sh|python[\d.]*|node|bun|deno|perl|ruby|php|osascript)$/;
+	/^(?:(?:a|ba|da|k|z|fi)?sh|python[\d.]*|node|bun|deno|perl|ruby|php|osascript)$/;
 /** A git directory given by the environment, so a push isn't the space's. */
 export const GIT_ELSEWHERE = /\bGIT_(?:DIR|WORK_TREE)=/;
 export const ASSIGNMENT = /^[A-Za-z_]\w*=/;
@@ -63,6 +63,19 @@ export const ASSIGNMENT = /^[A-Za-z_]\w*=/;
 export function bare(word: string): string {
 	return word.replaceAll(/["'\\]/g, '');
 }
+
+/** A word as written, with the characters $'\x70' and $'\160' stand for. */
+export const unescaped = (source: string): string =>
+	source.replaceAll(/\$'((?:[^'\\]|\\.)*)'/gs, (_, quoted: string) =>
+		quoted.replaceAll(
+			/\\(?:x([\da-f]{1,2})|u([\da-f]{1,4})|U([\da-f]{1,8})|([0-7]{1,3}))/gi,
+			(escape, ...codes: Array<string | undefined>) => {
+				const [x, u, long, octal] = codes;
+				const code = Number.parseInt(x ?? u ?? long ?? octal!, octal ? 8 : 16);
+				return code <= 0x10_ff_ff ? String.fromCodePoint(code) : escape;
+			},
+		),
+	);
 
 // Deploys, cloud and production access, and publishing: what an agent may
 // never do without the chef, whatever the model check would say. Each entry
@@ -275,15 +288,19 @@ export function invocationStart(words: string[]): number {
 	return index;
 }
 
-/** rtk git … and rtk proxy git … are that git. */
+/** rtk's commands that run the one after them as it is. */
+const RTK_RUNS = /^(?:bypass|err|proxy|run|summary|test)$/;
+
+/** rtk git … and rtk proxy git … are that git, and rtk run -c x is sh -c x. */
 export function pastRtk<Word extends {spelled: string}>(
 	words: readonly Word[],
 ): readonly Word[] {
 	const [first, second] = words;
 	if (!first || !second || programName(first.spelled) !== 'rtk') return words;
-	return pastRtk(
-		words.slice(/^(?:bypass|proxy)$/.test(second.spelled) ? 2 : 1),
-	);
+	const from = RTK_RUNS.test(second.spelled) ? 2 : 1;
+	return second.spelled === 'run' && words[from]?.spelled.startsWith('-')
+		? [{...first, spelled: 'sh'}, ...words.slice(from)]
+		: pastRtk(words.slice(from));
 }
 
 export function programName(word: string): string {
@@ -293,7 +310,8 @@ export function programName(word: string): string {
 	return (
 		path.posix
 			// @changesets/cli is changesets.
-			.basename(first.replace(/@([\w-]+)\/cli(?=@|$)/, '$1'))
+			// =rm is the path of rm in zsh.
+			.basename(first.replace(/^=/, '').replace(/@([\w-]+)\/cli(?=@|$)/, '$1'))
 			.replace(/^npm:/, '')
 			.replace(/(?<=.)@.*$/, '')
 	);
@@ -448,7 +466,8 @@ export function pushToMain(
 	)
 		return "a push from outside the space's worktree";
 	const pushArgs = args.slice(index + 1);
-	if (pushArgs.some(word => word === '--all' || word === '--mirror'))
+	// Git takes any start of an option that is only its own: --mirr.
+	if (pushArgs.some(word => /^--(?:all?|b\w*|m\w*)$/.test(word)))
 		return 'a push of every branch';
 	const positionals = pushArgs.filter(word => !word.startsWith('-'));
 	const protectedBranches = new Set(

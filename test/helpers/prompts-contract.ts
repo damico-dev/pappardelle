@@ -82,7 +82,6 @@ export function promptsContract(name: string, harness: PromptsHarness): void {
 				kind: 'command',
 				command: harness.command,
 				cwd: null,
-				joined: null,
 			},
 		};
 		expect(

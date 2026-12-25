@@ -10,6 +10,7 @@ import {
 	pastRtk,
 	programName,
 	shellScriptAt,
+	unescaped,
 } from './approve-rules.ts';
 import type {ExpandedWord, ReadCommand} from './shell-walk.ts';
 
@@ -18,13 +19,17 @@ const STATE = /\.pappardelle(?:\/|$|[\s"';:&|()])/i;
  * The part of a name before its first glob, brace or expansion: .pap in
  * ~/.pap* and ~/.pap$'\x70'….
  */
-const BEFORE_GLOB = /(?:^|[\s/='"])(\.[\w.-]*(?=[*?[{])|\.p[\w.-]*(?=\$))/g;
+const BEFORE_GLOB =
+	/(?:^|[\s/='"])(\.[\w.-]*(?=[*?[{])|\.(?:p[\w.-]*)?(?=[$`]))/g;
+/** A glob that may match the dot too, with dotglob: ~/*pappardelle. */
+const AFTER_GLOB = /[*?\]}]\.?pappardelle(?:\/|$|[\s"';:&|()])/i;
 
 /** Whether `text` names the state, or is a glob that may match it. */
 function names(text: string): boolean {
 	const plain = bare(text);
 	return (
 		STATE.test(plain) ||
+		AFTER_GLOB.test(plain) ||
 		[...plain.matchAll(BEFORE_GLOB)].some(([, before]) =>
 			'.pappardelle'.startsWith(before!.toLowerCase()),
 		)
@@ -33,7 +38,9 @@ function names(text: string): boolean {
 
 /** Whether a word names the state, by any of the values it can have. */
 export const namesState = ({source, spelled, values}: ExpandedWord): boolean =>
-	[source, spelled, ...(values ?? [])].some(text => names(text));
+	[source, unescaped(source), spelled, ...(values ?? [])].some(text =>
+		names(text),
+	);
 
 export const isState = (target: string): boolean => STATE.test(target);
 
@@ -109,8 +116,8 @@ const ONLY_READ: ReadonlyMap<string, RegExp | null> = new Map([
 	// The gate reads what -exec runs as a command of its own.
 	['find', /^-(?:delete|f(?:print|ls))/],
 	['rg', /^--(?:pre|hostname-bin)(?:=|$)/],
-	['sort', /^(?:-\w*o|--[oc])/],
-	['tree', /^(?:-\w*o|--o)/],
+	['sort', /^(?:-\w*[oT]|--[oct])/],
+	['tree', /^(?:-\w*[oR]|--o)/],
 	['uniq', /^$/],
 	['xxd', /^-\w*r/],
 ]);
@@ -144,9 +151,14 @@ const onlyQueries = (statement: string): boolean =>
 /** awk's >, | and system() write or run; >= only compares. */
 const AWK_WRITES = /[>|@]|\b(?:getline|system)\b/;
 
-/** Whether an expansion that isn't known may turn out to be an option. */
-const mayBeOption = ({values, spelled}: ExpandedWord) =>
-	!values && /^[-$`]/.test(spelled);
+/**
+ * Whether a word may turn out to be an option, or hold one: $X, *, {a,-o} or
+ * ~/x$X where X=' -o y'.
+ */
+const mayBeOption = ({source, spelled, values, several}: ExpandedWord) =>
+	(!values && /^[-$`]/.test(spelled)) ||
+	(several &&
+		(/[{$`]/.test(source.replaceAll('{}', '')) || /^[*?[]/.test(spelled)));
 
 /**
  * Whether a program is known to only read, whatever its arguments turn out to
@@ -173,7 +185,10 @@ export function onlyReads(
 	if (writes)
 		return (
 			!options.some(option => writes.test(option)) &&
-			!(WRITES_SECOND.has(name) && operands.length > 1)
+			!(
+				WRITES_SECOND.has(name) &&
+				(operands.length > 1 || operands.some(word => word.several))
+			)
 		);
 	/** Whether a script is known, and `test` passes for all it can be. */
 	const each = (
@@ -184,12 +199,12 @@ export function onlyReads(
 		case 'awk':
 		case 'gawk':
 		case 'mawk': {
-			const script = args.find(
-				(word, index) =>
-					!isOption(word) && !/^-[Fv]$/.test(args[index - 1]?.spelled ?? ''),
-			);
+			let at = 0;
+			while (/^-[Fv]/.test(args[at]?.spelled ?? ''))
+				at += args[at]!.spelled.length === 2 ? 2 : 1;
+			const script = args[at];
 			return (
-				options.every(option => /^-[Fv]/.test(option)) &&
+				!(script && isOption(script)) &&
 				each(script, text => !AWK_WRITES.test(text.replaceAll('>=', '')))
 			);
 		}
@@ -205,6 +220,7 @@ export function onlyReads(
 			const [, ...statements] = operands;
 			return (
 				statements.length > 0 &&
+				!operands.some(word => word.several) &&
 				options.every(option => SQLITE_PLAIN.test(option)) &&
 				statements.every(statement => each(statement, onlyQueries))
 			);
