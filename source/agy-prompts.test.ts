@@ -87,7 +87,6 @@ test("a command agy's hook kept is the prompt, in the call's cwd", async () => {
 				kind: 'command',
 				command: 'printf qa > qa.txt',
 				cwd: '/Users/someone/project',
-				joined: null,
 			},
 		},
 	});

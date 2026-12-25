@@ -35,16 +35,7 @@ export type AskedQuestion = {
 };
 
 export type ApprovalAction =
-	| {
-			kind: 'command';
-			command: string;
-			cwd: string | null;
-			/**
-			 * The command read with its line breaks as wraps, where the screen
-			 * can't tell one from the other.
-			 */
-			joined: string | null;
-	  }
+	| {kind: 'command'; command: string; cwd: string | null}
 	| {kind: 'files'; files: string[]; reading: boolean}
 	| {kind: 'call'; input: string}
 	| {kind: 'unreadable'; reason: string};
@@ -101,20 +92,8 @@ export function screenAction(permission: PermissionPrompt): ApprovalAction {
 			kind: 'unreadable',
 			reason: "the file this prompt is for isn't known",
 		};
-	if (permission.tool === 'Bash command') {
-		// Codex and agy wrap a long command onto more lines with no mark. A
-		// heredoc's end must stay on a line of its own, so it is never joined.
-		const mayWrap =
-			(permission.choose === 'shortcut' || isAgy) &&
-			permission.command.includes('\n') &&
-			!permission.command.includes('<<');
-		return {
-			kind: 'command',
-			command: permission.command,
-			cwd: null,
-			joined: mayWrap ? permission.command.replaceAll('\n', ' ') : null,
-		};
-	}
+	if (permission.tool === 'Bash command')
+		return {kind: 'command', command: permission.command, cwd: null};
 
 	return {kind: 'call', input: permission.command};
 }
@@ -130,7 +109,7 @@ const MARGINS = 8;
  * fit, with nothing to show it. So a break is one the command has unless the
  * word after it could have run past the room for a line, which is no less than
  * its longest line takes; then it may also stand for a space, or for nothing.
- * Null when there are too many to check.
+ * Null when there are too many to check, or none is a whole command.
  */
 export function screenReadings(permission: PermissionPrompt): string[] | null {
 	const lines = permission.command.split('\n');
@@ -151,7 +130,7 @@ export function screenReadings(permission: PermissionPrompt): string[] | null {
 		const mayWrap = line !== '' && ends[index]! + 1 + next >= room;
 		if (mayWrap && ++uncertain > MAX_UNCERTAIN_BREAKS) return null;
 		const tail = /\S*$/.exec(lines[index]!)![0];
-		const gaps = mayWrap ? ['\n', ' '] : ['\n'];
+		const gaps = mayWrap ? [' ', '\n'] : ['\n'];
 		// The rest of a broken word starts where the lines do.
 		const mayBreak =
 			indents[index + 1] === margin &&
@@ -162,8 +141,10 @@ export function screenReadings(permission: PermissionPrompt): string[] | null {
 		);
 	}
 
-	const run = readings.flatMap(reading => runnable(reading) ?? []);
-	return run.length > 0 ? run : readings;
+	// With none a shell would take whole, the command isn't what was read.
+	return readings.some(reading => couldRun(reading))
+		? readings.flatMap(reading => runnable(reading) ?? [])
+		: null;
 }
 
 /** What a shell runs of a command: bash runs the lines before a syntax error. */

@@ -90,7 +90,7 @@ const NAME = /[A-Za-z_]\w*/y;
 const ASSIGNS = /([A-Za-z_]\w*)(\[[^\]$`"'\s]*\])?(\+?)=/y;
 const FUNCTION_HEAD = /([A-Za-z_][\w:.-]*)[ \t]*\([ \t]*\)/y;
 const RESERVED = /(?:[{}!]|\[\[|[a-z]+)(?=[\s;&|()<>]|$)/y;
-const REDIRECT = /(?:\d*(?:<<<|<<-|<<|<>|<&|<|>>|>\||>&|>)|&>>|&>)/y;
+const REDIRECT = /(?:\d*(?:<<<|<<-|<<|<>|<&|<|>>\||>>|>\||>&|>)|&>>|&>)/y;
 const SPECIAL_PARAMETER = /[\d@*#?$!-]/;
 const ENDS_WORD = new Set([
 	' ',

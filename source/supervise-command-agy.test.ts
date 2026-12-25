@@ -17,6 +17,7 @@ const policy: ApprovalPolicy = {
 	shared: [],
 	scratchpad: '-worktree',
 	defaultBranch: 'main',
+	home: '/home/u',
 	realpath: async target => target,
 };
 

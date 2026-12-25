@@ -120,7 +120,6 @@ test("the agent's record of a prompt says what it asks, and the screen's view st
 			kind: 'command',
 			command: 'cksum greet.js',
 			cwd: '/work/STA-1',
-			joined: null,
 		},
 	};
 	const report = await state(

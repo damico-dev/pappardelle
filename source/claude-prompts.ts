@@ -83,7 +83,6 @@ export function claudeCallPrompt(
 				kind: 'command',
 				command: text(input['command']),
 				cwd: call.cwd,
-				joined: null,
 			},
 		};
 	const file = text(input['file_path']) || text(input['notebook_path']);

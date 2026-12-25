@@ -47,6 +47,10 @@ export type Invocation = {
 	cwd: Values;
 	/** Whether a pipe, a heredoc or another command is its input. */
 	fed: boolean;
+	/** Whether a file is its input: x < file. */
+	reads: boolean;
+	/** The variables set in front of it, or all it does when it has no words. */
+	assigns: ReadonlyArray<{name: string; value: ExpandedWord}>;
 };
 
 type WalkOptions = {
@@ -149,7 +153,7 @@ const loseAll = (state: State): State => ({
  * Every word that flat lists such as {a,b,} make of a bare word, or null for a
  * range, a nested list or more than `most` words.
  */
-export function expandBraces(text: string, most: number): string[] | null {
+function expandBraces(text: string, most: number): string[] | null {
 	const open = text.indexOf('{');
 	const close = text.indexOf('}');
 	if (open === -1) return close === -1 ? [text] : null;
@@ -166,7 +170,7 @@ export function expandBraces(text: string, most: number): string[] | null {
 
 // Characters a bare word may hold and still be read here. Anything else
 // ([ ] classes, ~, zsh glob operators) isn't followed.
-export const PLAIN_BARE = /^[\w./@%+=:,*?{}-]*$/;
+const PLAIN_BARE = /^[\w./@%+=:,*?{}-]*$/;
 
 // Builtins that set the variables named in their arguments. The zsh ones
 // come with its modules.
@@ -388,12 +392,18 @@ type Ended = 'ok' | 'failed' | 'either';
 
 class Walker {
 	readonly invocations: Invocation[] = [];
+	/** Every word the shell expands, whatever it is for. */
+	readonly words: ExpandedWord[] = [];
+	/** Every variable it may set by name. */
+	readonly sets = new Set<string>();
+	private readonly searched = new Set<Script>();
 	readonly functions = new Map<string, ShellFunction[]>();
 	private readonly called = new Set<string>();
 	/** The traps set in this shell, each in every state it can run in. */
 	private traps = new Map<string, State>();
 	/** Whether a pipe or a heredoc is the input of what runs. */
 	private fed = false;
+	private reads = false;
 	/** An IFS other than the shell's own splits a value anywhere. */
 	private readonly splitsAnywhere: boolean;
 	private readonly mentionsCdpath: boolean;
@@ -446,6 +456,12 @@ class Walker {
 	}
 
 	private script(script: Script, state: State | null): Outcome {
+		if (!this.searched.has(script)) {
+			this.searched.add(script);
+			for (const {node} of script)
+				for (const name of changesIn(node).names) this.sets.add(name);
+		}
+
 		let outcome: Outcome = {ok: state, failed: null};
 		for (const {node, background} of script) {
 			const before = join(outcome.ok, outcome.failed);
@@ -520,10 +536,12 @@ class Walker {
 
 			case 'redirected': {
 				const before = this.redirects(node.redirects, state);
-				const {fed} = this;
+				const {fed, reads} = this;
 				this.fed ||= node.redirects.some(redirect => feeds(redirect));
+				this.reads ||= node.redirects.some(({op}) => op === '<');
 				const outcome = this.node(node.node, before);
 				this.fed = fed;
+				this.reads = reads;
 				return outcome;
 			}
 
@@ -660,6 +678,7 @@ class Walker {
 
 	/** Reads the commands that expanding `words` runs. */
 	private expansions(words: readonly Word[], state: State) {
+		this.words.push(...words.map(word => this.expand(word, state)));
 		for (const part of words.flatMap(({parts}) => parts))
 			for (const script of scriptsOf(part))
 				this.isolated(() => {
@@ -685,6 +704,8 @@ class Walker {
 				})),
 				cwd: state.cwd,
 				fed: false,
+				reads: false,
+				assigns: [],
 			});
 		return after;
 	}
@@ -696,16 +717,20 @@ class Walker {
 			node.redirects,
 			forget(start, setByExpanding([...values, ...node.words])),
 		);
-		if (node.words.length === 0) return this.assignments(node, state);
-
 		const words = node.words.map(word => this.expand(word, state));
 		this.invocations.push({
 			words,
+			assigns: node.assignments.map(({name, value}) => ({
+				name,
+				value: this.expand(value, state, {assigns: true}),
+			})),
 			// redirects() recorded them.
 			redirects: [],
 			cwd: state.cwd,
 			fed: this.fed || node.redirects.some(redirect => feeds(redirect)),
+			reads: this.reads || node.redirects.some(({op}) => op === '<'),
 		});
+		if (words.length === 0) return this.assignments(node, state);
 		// D=x f sets D for f, and in some shells after it.
 		const inner = this.assignAll(node, state);
 		const names = node.assignments.map(({name}) => name);
@@ -1168,8 +1193,19 @@ function keepsMeaning(program: string, args: ReadonlyArray<string | null>) {
 	return true;
 }
 
+/** What a command that could be read may do. */
+export type ReadCommand = {
+	invocations: readonly Invocation[];
+	/** Every word in it, the ones only a loop or a test reads too. */
+	words: readonly ExpandedWord[];
+	/** Every variable it may set by name. */
+	sets: ReadonlySet<string>;
+	/** The functions it defines, which run in place of a program of that name. */
+	functions: readonly string[];
+};
+
 export type Reading =
-	| {kind: 'read'; invocations: readonly Invocation[]}
+	| ({kind: 'read'} & ReadCommand)
 	| {kind: 'unreadable'; reason: string};
 
 /**
@@ -1180,7 +1216,13 @@ export function invocationsOf(command: string, options: WalkOptions): Reading {
 	try {
 		const walker = new Walker(command, options);
 		walker.walk(parseShell(command));
-		return {kind: 'read', invocations: walker.invocations};
+		return {
+			kind: 'read',
+			invocations: walker.invocations,
+			words: walker.words,
+			sets: walker.sets,
+			functions: [...walker.functions.keys()],
+		};
 	} catch (error) {
 		if (error instanceof UnreadableShell)
 			return {kind: 'unreadable', reason: error.message};

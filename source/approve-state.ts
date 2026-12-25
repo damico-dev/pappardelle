@@ -1,0 +1,261 @@
+// What a command may do with Pappardelle's own state, the .pappardelle
+// directory where the holds and their approvals are kept: only read it. Once a
+// command names the state, a program that isn't known to only read is held
+// when it is given the state, or anything that may turn out to be the state.
+
+import {
+	bare,
+	gitSubcommand,
+	invocationStart,
+	pastRtk,
+	programName,
+	shellScriptAt,
+} from './approve-rules.ts';
+import type {ExpandedWord, ReadCommand} from './shell-walk.ts';
+
+const STATE = /\.pappardelle(?:\/|$|[\s"';:&|()])/i;
+/**
+ * The part of a name before its first glob, brace or expansion: .pap in
+ * ~/.pap* and ~/.pap$'\x70'….
+ */
+const BEFORE_GLOB = /(?:^|[\s/='"])(\.[\w.-]*(?=[*?[{])|\.p[\w.-]*(?=\$))/g;
+
+/** Whether `text` names the state, or is a glob that may match it. */
+function names(text: string): boolean {
+	const plain = bare(text);
+	return (
+		STATE.test(plain) ||
+		[...plain.matchAll(BEFORE_GLOB)].some(([, before]) =>
+			'.pappardelle'.startsWith(before!.toLowerCase()),
+		)
+	);
+}
+
+/** Whether a word names the state, by any of the values it can have. */
+export const namesState = ({source, spelled, values}: ExpandedWord): boolean =>
+	[source, spelled, ...(values ?? [])].some(text => names(text));
+
+export const isState = (target: string): boolean => STATE.test(target);
+
+/** Whether a word ends in the start of the state's name: A=~/.pappard. */
+function startsState({source, spelled}: ExpandedWord): boolean {
+	return [source, spelled].some(text => {
+		const last = /(?:^|[/=:])(\.[^/=:]*)$/.exec(bare(text))?.[1] ?? '';
+		return last.length > 1 && '.pappardelle'.startsWith(last.toLowerCase());
+	});
+}
+
+/** Variables that decide which program a name runs, or what one runs itself. */
+const LOADS =
+	/^(?:PATH|path|ENV|BASH_ENV|AWKPATH|HOME|ZDOTDIR|(?:LD|DYLD|GIT|XDG)_\w+|\w*(?:CONFIG_PATH|OPTIONS|OPTS|PAGER))$/;
+/** Builtins that give their arguments to every program after them. */
+const EXPORTS = new Set(['declare', 'export', 'readonly', 'typeset']);
+
+/** What a whole command says of the state, whichever part of it runs first. */
+export class StateUse {
+	named = false;
+	/** A variable that holds the state, which any program may be given. */
+	variable: string | null = null;
+	/** A variable the command sets that can change what a reader runs. */
+	loads: string | null = null;
+
+	add({words, invocations, sets}: ReadCommand) {
+		this.named ||= words.some(word => namesState(word) || startsState(word));
+		// sqlite3 runs what its own config file says first.
+		this.loads ??= words.some(({spelled}) => spelled.includes('sqliterc'))
+			? '.sqliterc'
+			: ([...sets].find(name => LOADS.test(name)) ?? null);
+		for (const {assigns, words} of invocations) {
+			const spelled = words.map(word => word.spelled);
+			const start = invocationStart(spelled);
+			const [program, ...args] = pastRtk(words.slice(start));
+			const name = program?.spelled ?? '';
+			// bash -c's script is read as a command of its own.
+			const script = shellScriptAt([name, ...args.map(word => word.spelled)]);
+			this.named ||= args.some(
+				(word, index) => index + 1 !== script && namesState(word),
+			);
+			// env A=1 x and export A=1 set A for what runs.
+			const set = [
+				...words.slice(0, start),
+				...(EXPORTS.has(name) ? args : []),
+			].flatMap(value => {
+				const variable = /^([A-Za-z_]\w*)=/.exec(value.spelled)?.[1];
+				return variable ? [{name: variable, value}] : [];
+			});
+			for (const {name, value} of [...assigns, ...set]) {
+				if (namesState(value)) this.variable ??= name;
+				if (LOADS.test(name)) this.loads ??= name;
+			}
+		}
+	}
+}
+
+const ALWAYS_READ = `
+	: [ basename break cat cmp column comm continue cut date
+	declare df diff dirname du echo egrep exit export false fgrep
+	grep head jq local ls md5sum nl od paste pgrep printf ps pwd
+	read readlink readonly realpath return seq set sha1sum
+	sha256sum shift sleep stat strings tac tail test tr true type
+	uname unset wait wc whereis which
+`
+	.trim()
+	.split(/\s+/);
+/** The programs that only read, but for the arguments that make them write. */
+const ONLY_READ: ReadonlyMap<string, RegExp | null> = new Map([
+	...ALWAYS_READ.map(name => [name, null] as const),
+	['fd', /^(?:-\w*[xX]|--exec)/],
+	['file', /^(?:-\w*C|--c)/],
+	// The gate reads what -exec runs as a command of its own.
+	['find', /^-(?:delete|f(?:print|ls))/],
+	['rg', /^--(?:pre|hostname-bin)(?:=|$)/],
+	['sort', /^(?:-\w*o|--[oc])/],
+	['tree', /^(?:-\w*o|--o)/],
+	['uniq', /^$/],
+	['xxd', /^-\w*r/],
+]);
+/** Take the file they write as their second operand. */
+const WRITES_SECOND = new Set(['uniq', 'xxd']);
+
+/** An address in a sed script: 5, $ or /x/. */
+const ADDRESS = String.raw`(?:\d+|\$|/(?:[^/\\\n]|\\.)*/I?)`;
+/** A sed command that only prints: p, d, q, = or s/x/y/. */
+const PRINTS = String.raw`\s*(?:${ADDRESS}(?:,\+?${ADDRESS})?\s*!?)?\s*(?:[pdq=]|s([|/,#@:])(?:(?!\1)[^\\\n]|\\.)*\1(?:(?!\1)[^\\\n]|\\.)*\1[gpI\d]*)\s*(?:[;\n]|$)`;
+
+function onlyPrints(script: string): boolean {
+	const command = new RegExp(PRINTS, 'y');
+	while (command.lastIndex < script.length)
+		if (!command.test(script)) return false;
+	return true;
+}
+
+const SQL_READS = /^\s*(?:(?:select|with)\b|$)/i;
+const SQL_WRITES =
+	/\b(?:alter|attach|create|delete|detach|drop|edit|insert|into|load_extension|reindex|replace|update|vacuum|writefile)\b/i;
+const SQLITE_READS = /^\s*\.(?:dump|indexes|schema|tables)(?:\s+[\w%]+)?\s*$/;
+const SQLITE_PLAIN =
+	/^--?(?:ascii|batch|bail|box|column|csv|header|html|json|line|list|markdown|noheader|quote|readonly|safe|table|tabs)$/;
+
+const onlyQueries = (statement: string): boolean =>
+	SQLITE_READS.test(statement) ||
+	(!SQL_WRITES.test(statement) &&
+		statement.split(';').every(each => SQL_READS.test(each)));
+
+/** awk's >, | and system() write or run; >= only compares. */
+const AWK_WRITES = /[>|@]|\b(?:getline|system)\b/;
+
+/** Whether an expansion that isn't known may turn out to be an option. */
+const mayBeOption = ({values, spelled}: ExpandedWord) =>
+	!values && /^[-$`]/.test(spelled);
+
+/**
+ * Whether a program is known to only read, whatever its arguments turn out to
+ * be.
+ */
+export function onlyReads(
+	program: string,
+	args: readonly ExpandedWord[],
+): boolean {
+	// ./cat and /tmp/x/cat are some other program.
+	if (program.includes('/') && !/^\/(?:usr\/)?bin\/[^/]+$/.test(program))
+		return false;
+	const name = programName(program);
+	const writes = ONLY_READ.get(name);
+	if (writes === null) return true;
+	if (args.some(word => mayBeOption(word))) return false;
+	const valuesOf = ({values, spelled}: ExpandedWord) => values ?? [spelled];
+	const isOption = (word: ExpandedWord) =>
+		valuesOf(word).some(value => /^-./.test(value));
+	const options = args
+		.filter(word => isOption(word))
+		.flatMap(word => valuesOf(word));
+	const operands = args.filter(word => !isOption(word));
+	if (writes)
+		return (
+			!options.some(option => writes.test(option)) &&
+			!(WRITES_SECOND.has(name) && operands.length > 1)
+		);
+	/** Whether a script is known, and `test` passes for all it can be. */
+	const each = (
+		script: ExpandedWord | undefined,
+		test: (text: string) => boolean,
+	) => script?.values?.every(value => test(value)) ?? false;
+	switch (name) {
+		case 'awk':
+		case 'gawk':
+		case 'mawk': {
+			const script = args.find(
+				(word, index) =>
+					!isOption(word) && !/^-[Fv]$/.test(args[index - 1]?.spelled ?? ''),
+			);
+			return (
+				options.every(option => /^-[Fv]/.test(option)) &&
+				each(script, text => !AWK_WRITES.test(text.replaceAll('>=', '')))
+			);
+		}
+
+		case 'sed': {
+			return (
+				options.every(option => /^-[nErsuz]+$/.test(option)) &&
+				each(operands[0], text => onlyPrints(text))
+			);
+		}
+
+		case 'sqlite3': {
+			const [, ...statements] = operands;
+			return (
+				statements.length > 0 &&
+				options.every(option => SQLITE_PLAIN.test(option)) &&
+				statements.every(statement => each(statement, onlyQueries))
+			);
+		}
+
+		default: {
+			return false;
+		}
+	}
+}
+
+/** Git's subcommands that take a message or a pattern, and what git runs. */
+const GIT_QUOTES = /^(?:commit|diff|grep|log|notes|show|tag)$/;
+const GIT_RUNS = /^(?:-O|--(?:ext|op|ou))/;
+
+/** Whether a program only searches for its arguments or sends them as text. */
+export function onlyQuotes(
+	program: string,
+	args: readonly ExpandedWord[],
+): boolean {
+	const spelled = args.map(word => word.spelled);
+	switch (programName(program)) {
+		case 'egrep':
+		case 'fgrep':
+		case 'grep':
+		case 'rg': {
+			return onlyReads(program, args);
+		}
+
+		case 'git': {
+			const [sub = '', ...rest] = gitSubcommand(['git', ...spelled]);
+			const before = spelled.slice(0, spelled.length - rest.length - 1);
+			return (
+				GIT_QUOTES.test(sub) &&
+				!before.includes('-c') &&
+				!rest.some(word => GIT_RUNS.test(word))
+			);
+		}
+
+		case 'gh':
+		case 'glab': {
+			return /^(?:api|issue|mr|pr|release|run|search)$/.test(spelled[0] ?? '');
+		}
+
+		case 'acli':
+		case 'bd': {
+			return !spelled.includes('config');
+		}
+
+		default: {
+			return false;
+		}
+	}
+}

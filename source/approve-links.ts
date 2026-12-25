@@ -60,28 +60,14 @@ const wayTo = (target: string): string[] =>
 				.split('/')
 				.map((_, index, parts) => parts.slice(0, index + 1).join('/'));
 
-/** Every link a command may make, and which paths go through one. */
-export class WrittenLinks {
+/** Records every link a command may make while the whole of it is read. */
+export class LinkRecorder {
 	private readonly made = new Map<string, Made>();
-	/** What was made, by the path it was put at. */
-	private readonly places = new Map<string, Made[]>();
 	/** Whether a link can be anywhere, and whether the command names one. */
 	private anywhere = false;
 	private namedAnywhere = false;
-	/** Whether everything made is known, so that paths can be judged. */
-	private complete = false;
-	/** Directories that only a link put right at them can replace. */
-	private readonly kept = new Set<string>();
-	private readonly copied = new Map<string, Promise<boolean>>();
 
-	/**
-	 * `start` is where the command begins: the worktree when no record says, as
-	 * an agent's prompt nearly always does.
-	 */
-	constructor(
-		private readonly policy: ApprovalPolicy,
-		readonly start: Values,
-	) {}
+	constructor(private readonly policy: ApprovalPolicy) {}
 
 	get none(): boolean {
 		return this.made.size === 0 && !this.anywhere;
@@ -89,7 +75,6 @@ export class WrittenLinks {
 
 	/** Records the links a program and its arguments may make. */
 	async add(words: readonly ExpandedWord[], cwd: Values) {
-		if (this.complete) return;
 		const made = await linksMade(words, cwd, this.policy);
 		const [first, ...args] = words;
 		this.record(
@@ -101,21 +86,67 @@ export class WrittenLinks {
 
 	/** Records that anything in `directories` may be a link. */
 	addIn(directories: Values) {
-		if (!this.complete) this.record(unpackedIn(directories, null));
+		this.record(unpackedIn(directories, null));
 	}
 
-	/** Reads what was recorded, once the whole command has been. */
-	async finish() {
+	/** The links to judge paths with, once the whole command was read. */
+	async finish(): Promise<WrittenLinks> {
+		const links = new WrittenLinks(
+			this.policy,
+			[...this.made.values()],
+			this.anywhere,
+			this.namedAnywhere,
+		);
+		await links.place();
+		return links;
+	}
+
+	private record(made: readonly Made[] | null, named = false): void {
+		for (const each of made ?? []) {
+			// The shell writes at what a glob matches.
+			const known: Made = isGlob(each.at)
+				? {
+						kind: 'unpacked',
+						at: wayTo(each.at).findLast(at => !isGlob(at)) || '/',
+						inUse: null,
+					}
+				: each;
+			if (this.made.size >= MAX_MADE) return this.record(null, true);
+			this.made.set(JSON.stringify(known), known);
+			this.anywhere ||= !known.at.startsWith('/');
+		}
+
+		this.anywhere ||= made === null;
+		this.namedAnywhere ||= made === null && named;
+	}
+}
+
+/** Every link a command may make, and which paths go through one. */
+export class WrittenLinks {
+	/** What was made, by the path it was put at. */
+	private readonly places = new Map<string, Made[]>();
+	/** Directories that only a link put right at them can replace. */
+	private readonly kept = new Set<string>();
+	private readonly copied = new Map<string, Promise<boolean>>();
+
+	constructor(
+		private readonly policy: ApprovalPolicy,
+		private readonly made: readonly Made[] = [],
+		private anywhere = false,
+		private namedAnywhere = false,
+	) {}
+
+	/** Finds every spelling of where the links are. LinkRecorder calls it. */
+	async place() {
 		const {worktree, roots, shared} = this.policy;
 		for (const directory of [worktree, ...roots, ...shared])
 			for (const place of await this.spellings(directory ?? '/'))
 				for (const at of wayTo(place)) this.kept.add(keyOf(at));
-		for (const made of this.made.values())
+		for (const made of this.made)
 			for (const at of await this.spellings(made.at))
 				this.places.set(keyOf(at), [...this.madeAt(at), {...made, at}]);
-		this.complete = true;
 		// What is put through one of these links can be anywhere.
-		for (const made of this.made.values()) {
+		for (const made of this.made) {
 			if (this.namedAnywhere) break;
 			if (made.twin) continue;
 			const passed = await this.passed(made.at, true);
@@ -130,7 +161,7 @@ export class WrittenLinks {
 
 	/** The links on the way to `target`, and with `followLast` at it. */
 	async passed(target: string, followLast: boolean): Promise<Passed[]> {
-		if (!this.complete) return [];
+		if (this.none) return [];
 		const passed: Passed[] = [];
 		for (const spelled of await this.spellings(target)) {
 			const way = wayTo(spelled);
@@ -163,7 +194,7 @@ export class WrittenLinks {
 	/** The last part of `target` that may be a link the command made. */
 	async reach(target: string, followLast: boolean): Promise<string | null> {
 		const passed = await this.passed(target, followLast);
-		if (passed.length > 0 || !this.complete) return passed.at(-1)?.at ?? null;
+		if (passed.length > 0 || this.none) return passed.at(-1)?.at ?? null;
 		for (const spelled of await this.spellings(target)) {
 			const way = wayTo(spelled);
 			const at = (followLast ? way : way.slice(0, -1)).findLast(each =>
@@ -175,23 +206,8 @@ export class WrittenLinks {
 		return null;
 	}
 
-	private record(made: readonly Made[] | null, named = false): void {
-		for (const each of made ?? []) {
-			// The shell writes at what a glob matches.
-			const known: Made = isGlob(each.at)
-				? {
-						kind: 'unpacked',
-						at: wayTo(each.at).findLast(at => !isGlob(at)) || '/',
-						inUse: null,
-					}
-				: each;
-			if (this.made.size >= MAX_MADE) return this.record(null, true);
-			this.made.set(JSON.stringify(known), known);
-			this.anywhere ||= !known.at.startsWith('/');
-		}
-
-		this.anywhere ||= made === null;
-		this.namedAnywhere ||= made === null && named;
+	private get none(): boolean {
+		return this.made.length === 0 && !this.anywhere;
 	}
 
 	private madeAt(at: string): readonly Made[] {
@@ -231,7 +247,7 @@ export class WrittenLinks {
 		const seen = new Set<string>();
 		let sources = [target];
 		// What a copy made can be copied again, once by each of the others.
-		for (let round = 0; round <= this.made.size; round++) {
+		for (let round = 0; round <= this.made.length; round++) {
 			const before: string[] = [];
 			for (const source of sources) {
 				if (seen.has(source)) continue;

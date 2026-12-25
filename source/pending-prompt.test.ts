@@ -39,7 +39,7 @@ function bash(command: string, cwd = '/Users/someone/project'): Approval {
 		tool: 'Bash',
 		subagent: null,
 		description: '',
-		action: {kind: 'command', command, cwd, joined: null},
+		action: {kind: 'command', command, cwd},
 	};
 }
 
@@ -84,7 +84,7 @@ const asked = (questions: AskedQuestion[]): PendingPrompt => ({
 	questions,
 });
 
-test('the screen reads a command with no cwd, joined only where it may wrap', () => {
+test('the screen reads a command with no cwd', () => {
 	expect(promptFromScreen(shown('claude-permission-multiline'), 'x')).toEqual({
 		kind: 'approval',
 		source: screen('x'),
@@ -95,31 +95,7 @@ test('the screen reads a command with no cwd, joined only where it may wrap', ()
 			kind: 'command',
 			command: 'SP=/tmp/q-sasrepro2/scratch\nrm -rf "$SP/old"\necho done',
 			cwd: null,
-			joined: null,
 		},
-	});
-
-	const codex = shown('codex-permission-command');
-	const wrapped = {
-		...codex,
-		permission: {
-			...codex.permission!,
-			command: 'git commit -m "a long\nmessage"',
-		},
-	};
-	expect(promptFromScreen(wrapped, 'x')).toMatchObject({
-		action: {
-			kind: 'command',
-			command: 'git commit -m "a long\nmessage"',
-			joined: 'git commit -m "a long message"',
-		},
-	});
-	const heredoc = {
-		...codex,
-		permission: {...codex.permission!, command: 'cat <<EOF\nhi\nEOF'},
-	};
-	expect(promptFromScreen(heredoc, 'x')).toMatchObject({
-		action: {kind: 'command', joined: null},
 	});
 });
 
@@ -588,8 +564,8 @@ test('a break the pane could have made is read as a break, a space and nothing',
 
 	// A .. and a path segment, each split where the line ran out of room.
 	expect(readings('rm -rf /tmp/q-a/.\n./../home', {width: 25})).toStrictEqual([
-		'rm -rf /tmp/q-a/.\n./../home',
 		'rm -rf /tmp/q-a/. ./../home',
+		'rm -rf /tmp/q-a/.\n./../home',
 		'rm -rf /tmp/q-a/../../home',
 	]);
 	expect(readings('rm -rf /tmp/q-a/lo\nng/x', {width: 20})).toContain(
@@ -597,8 +573,8 @@ test('a break the pane could have made is read as a break, a space and nothing',
 	);
 	// Claude would have put a word this short on a line of its own.
 	expect(readings('git push origin sd-x\nls', {width: 25})).toStrictEqual([
-		'git push origin sd-x\nls',
 		'git push origin sd-x ls',
+		'git push origin sd-x\nls',
 	]);
 	// A shell may run what comes before a heredoc with no end, so it is judged.
 	expect(readings('cat <<EOF\nrm -rf /tmp/q-a/x', {width: 25})).toContain(
@@ -609,8 +585,8 @@ test('a break the pane could have made is read as a break, a space and nothing',
 		readings('echo pppppppp #\nrm -rf /tmp/q-a\n)', {width: 25}),
 	).toContain('echo pppppppp #\nrm -rf /tmp/q-a');
 	expect(readings('cat /tmp/q-a/log.txt\n| head', {width: 25})).toStrictEqual([
-		'cat /tmp/q-a/log.txt',
 		'cat /tmp/q-a/log.txt | head',
+		'cat /tmp/q-a/log.txt',
 		'cat /tmp/q-a/log.txt| head',
 	]);
 	// There was room for the next word, so the command has this break.
@@ -619,8 +595,8 @@ test('a break the pane could have made is read as a break, a space and nothing',
 	]);
 	// With no width, the longest line says how much room there was at least.
 	expect(readings('ls\ncat a-longer-line\nls', {})).toStrictEqual([
-		'ls\ncat a-longer-line\nls',
 		'ls\ncat a-longer-line ls',
+		'ls\ncat a-longer-line\nls',
 		'ls\ncat a-longer-linels',
 	]);
 	// Codex's indent is taken off the command, but it took up room.
@@ -630,4 +606,6 @@ test('a break the pane could have made is read as a break, a space and nothing',
 	expect(
 		readings(Array.from({length: 9}, () => 'abc').join('\n'), {}),
 	).toBeNull();
+	// No reading of it is a whole command, so its last line would go unjudged.
+	expect(readings('ls\nrm -rf /home/u/x; fi', {width: 80})).toBeNull();
 });

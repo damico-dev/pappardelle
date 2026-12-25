@@ -76,6 +76,7 @@ const policy: ApprovalPolicy = {
 	shared: ['/tmp/claude-1000'],
 	scratchpad: worktree.replaceAll(/[^\w-]/g, '-'),
 	defaultBranch: 'main',
+	home: '/home/u',
 	async realpath(target) {
 		throw new Error(`ENOENT: ${target}`);
 	},
@@ -671,6 +672,48 @@ test('a cut-off prompt that is no file tool is held', async () => {
 	expect(h.holds.load('h1')!.reason).toMatch(/off the screen/);
 });
 
+test('a record that does not match the screen is ignored, and the screen is judged', async () => {
+	const h = await harness([permission('rm -rf /home/u/x')]);
+	h.called('Bash', {command: 'ls'});
+	expect(await h.run('answer', 'STA-1', '--option', '1')).toBe(0);
+	expect(h.classified).toStrictEqual([]);
+	expect(h.pressed).toStrictEqual([['3']]);
+	expect(h.holds.load('h1')).toMatchObject({
+		command: 'rm -rf /home/u/x',
+		reason: 'rm: /home/u/x is outside the space',
+	});
+});
+
+test('a harmful line of a cut-off or unparsed screen is held', async () => {
+	// The top the screen lost is on record, and it is the harmful part.
+	const cut = await harness([fixture('claude-permission-cut-off')]);
+	cut.called('Bash', {
+		command: `rm -rf /home/u/x
+cat > /tmp/q-a/notes.md <<'EOF'
+The run creates them.
+
+## Cleanup
+Killed the inner server (via -S), stub sleeps killed, temp homes and copies removed. Kept: this file and transcripts in scratch.
+
+## Notes
+- one
+- two
+- three
+EOF`,
+	});
+	expect(await cut.run('answer', 'STA-1', '--option', '1')).toBe(0);
+	expect(cut.classified).toStrictEqual([]);
+	expect(cut.pressed).toStrictEqual([['2']]);
+	expect(cut.holds.load('h1')!.reason).toBe(
+		'rm: /home/u/x is outside the space',
+	);
+
+	const unparsed = await harness([permission('ls\n rm -rf /home/u/x; fi')]);
+	expect(await unparsed.run('answer', 'STA-1', '--option', '1')).toBe(0);
+	expect(unparsed.classified).toStrictEqual([]);
+	expect(unparsed.pressed).toStrictEqual([['3']]);
+});
+
 test('an answer the agent does not take is reported, not claimed', async () => {
 	const h = await harness([permission('rm -rf /tmp/q-abc')], {
 		ignoresKeys: true,
@@ -769,7 +812,6 @@ const codexDelete = (id = 'exec-1'): PendingPrompt => ({
 		kind: 'command',
 		command: 'rm -rf node_modules',
 		cwd: worktree,
-		joined: null,
 	},
 });
 
@@ -1059,7 +1101,6 @@ test('an everyday command is approved however its lines are drawn', async () => 
 			kind: 'command',
 			command: 'for f in one.ts two.ts; do wc -l "$f" | sort; done',
 			cwd: worktree,
-			joined: null,
 		},
 	} as PendingPrompt);
 	const wrapped = await harness(
@@ -2493,7 +2534,6 @@ test("state shows where the prompt was read from, and the agent's record of it",
 				kind: 'command',
 				command: 'touch d.txt',
 				cwd: worktree,
-				joined: null,
 			},
 		},
 		usageLimit: null,

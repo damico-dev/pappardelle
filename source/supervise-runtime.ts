@@ -267,6 +267,7 @@ async function approvalPolicy(
 		]),
 		scratchpad: (worktree ?? mainRoot).replaceAll(/[^\w-]/g, '-'),
 		defaultBranch: worktree ? defaultBranch(worktree) : null,
+		home: homedir(),
 		realpath: async target => realpath(target),
 	};
 }

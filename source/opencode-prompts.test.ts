@@ -69,7 +69,7 @@ test('a pending shell permission is a command in the session directory', async (
 			tool: 'shell',
 			subagent: null,
 			description: '',
-			action: {kind: 'command', command: 'touch d.txt', cwd: CWD, joined: null},
+			action: {kind: 'command', command: 'touch d.txt', cwd: CWD},
 		},
 	});
 });

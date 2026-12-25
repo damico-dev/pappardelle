@@ -7,12 +7,22 @@ import {
 	extracts,
 	gitDirectory,
 	HERE,
+	LinkRecorder,
 	makesLinks,
 	WrittenLinks,
 } from './approve-links.ts';
 import {
+	isState,
+	namesState,
+	onlyQuotes,
+	onlyReads,
+	StateUse,
+} from './approve-state.ts';
+import {
 	approve,
 	approvedPlace,
+	ASSIGNMENT,
+	bare,
 	below,
 	DELETES,
 	entersLink,
@@ -28,6 +38,7 @@ import {
 	mayClimb,
 	movesBranch,
 	namesHardStop,
+	pastRtk,
 	placeOf,
 	programName,
 	pushToMain,
@@ -168,9 +179,24 @@ type Surroundings = {
 	cwd: Values;
 	/** Whether its input is a pipe, a heredoc or another command. */
 	fed?: boolean;
-	/** The command this one is part of, for what its environment can hold. */
-	whole?: string;
 	depth?: number;
+};
+
+/** What is known of the whole command while a part of it is checked. */
+type Whole = {
+	/** As written, for what its environment can hold. */
+	command: string;
+	/**
+	 * Where it begins: the worktree when no record says, as an agent's prompt
+	 * nearly always does.
+	 */
+	start: Values;
+	links: WrittenLinks;
+	state: StateUse;
+	/** The functions it defines, any of which may have a reader's name. */
+	functions: Set<string>;
+	/** What the first reading finds, for the second to judge by. */
+	found: {links: LinkRecorder; state: StateUse} | null;
 };
 
 export async function checkTree(
@@ -187,24 +213,37 @@ export async function checkTree(
 			return found;
 		},
 	};
-	const links = new WrittenLinks(
+	const found = {links: new LinkRecorder(once), state: new StateUse()};
+	const whole: Whole = {
+		command,
+		start:
+			surroundings.cwd || !policy.worktree || MOVES.test(command)
+				? null
+				: [policy.worktree],
+		links: new WrittenLinks(once),
+		state: new StateUse(),
+		functions: new Set(),
+		found,
+	};
+	const verdict = await checkScript(command, once, whole, surroundings);
+	if (verdict.kind === 'hold' || (found.links.none && !found.state.named))
+		return verdict;
+	// Again, now that every link it can make and every mention of the state is
+	// known, whichever part runs first.
+	const links = await found.links.finish();
+	return checkScript(
+		command,
 		once,
-		surroundings.cwd || !policy.worktree || MOVES.test(command)
-			? null
-			: [policy.worktree],
+		{...whole, links, state: found.state, found: null},
+		surroundings,
 	);
-	const verdict = await checkScript(command, once, links, surroundings);
-	if (verdict.kind === 'hold' || links.none) return verdict;
-	// Again, now that every link it can make is known, whichever runs first.
-	await links.finish();
-	return checkScript(command, once, links, surroundings);
 }
 
 async function checkScript(
 	command: string,
 	policy: ApprovalPolicy,
-	links: WrittenLinks,
-	{cwd, fed = false, whole = command, depth = 0}: Surroundings,
+	whole: Whole,
+	{cwd, fed = false, depth = 0}: Surroundings,
 ): Promise<ApprovalVerdict> {
 	if (depth > MAX_NESTING)
 		return hold('shells inside shells, too deep to read');
@@ -216,16 +255,22 @@ async function checkScript(
 	if (reading.kind === 'unreadable')
 		return hold(`it can't be read for certain: ${reading.reason}`);
 
+	const config = reading.words.find(({source, spelled, values}) =>
+		[source, spelled, ...(values ?? [])].some(text =>
+			WRITES_AGENT_CONFIG.test(bare(text)),
+		),
+	);
+	if (config)
+		return hold(`${config.source} writes agent configuration when it runs`);
+	whole.found?.state.add(reading);
+	for (const name of reading.functions) whole.functions.add(name);
 	const checked = new Set<string>();
 	for (const invocation of reading.invocations) {
 		// A loop runs the same command in the same state more than once.
 		const seen = JSON.stringify(invocation);
 		if (checked.has(seen)) continue;
 		checked.add(seen);
-		const verdict = await new Check(policy, links, invocation, {
-			whole,
-			depth,
-		}).run();
+		const verdict = await new Check(policy, whole, invocation, depth).run();
 		if (verdict.kind === 'hold') return verdict;
 	}
 
@@ -237,9 +282,9 @@ class Check {
 
 	constructor(
 		private readonly policy: ApprovalPolicy,
-		private readonly links: WrittenLinks,
+		private readonly whole: Whole,
 		private readonly invocation: Invocation,
-		private readonly script: {whole: string; depth: number},
+		private readonly depth: number,
 	) {
 		this.cwd = invocation.cwd;
 	}
@@ -248,18 +293,24 @@ class Check {
 	private get anywhere(): Check {
 		return new Check(
 			this.policy,
-			this.links,
+			this.whole,
 			{...this.invocation, cwd: null},
-			this.script,
+			this.depth,
 		);
 	}
 
 	async run(): Promise<ApprovalVerdict> {
-		const {words, redirects} = this.invocation;
+		const {words, redirects, assigns} = this.invocation;
 		for (const {op, target} of redirects) {
+			const kill = killIn(target);
+			if (kill) return hold(`${kill} in a redirect, for a program to run`);
 			if (!op.includes('>')) continue;
+			// 2>&1 and >&- name no file.
+			if (op.endsWith('&') && /^(?:\d+|-)$/.test(target.spelled)) continue;
 			const verdict = await this.writes([target], 'a redirect');
 			if (verdict.kind === 'hold') return verdict;
+			const state = await this.writesState([target], 'a redirect');
+			if (state.kind === 'hold') return state;
 		}
 
 		const spelled = words.map(word => word.spelled);
@@ -269,8 +320,32 @@ class Check {
 		)
 			return approve;
 		const start = invocationStart(spelled);
+		// EDITOR='tmux kill-server' git commit runs it.
+		const carried = [
+			...assigns.map(({value}) => value),
+			...words.slice(0, start),
+		].find(word => killIn(word));
+		if (carried)
+			return hold(
+				`${killIn(carried)} in ${carried.source}, for a program to run`,
+			);
+		const path = [
+			...assigns,
+			...words.map(value => ({name: value.spelled.split('=')[0], value})),
+		].find(
+			({name, value}) =>
+				name === 'PATH' && /"\$\([^"]*"\$\(/.test(value.source),
+		);
+		if (path)
+			return hold(`PATH is set to ${path.value.source}, which can't be read`);
 		const wrappers = spelled.slice(0, start);
 		const moved = wrappers.some(word => MOVES_FIRST.test(word));
+		// env -C ~/.pappardelle x, flock ~/.pappardelle/x, script -O ~/….
+		const wrapped = words
+			.slice(0, start)
+			.find(word => !ASSIGNMENT.test(word.spelled) && this.mayBeState(word));
+		if (wrapped)
+			return hold(`${wrappers[0]} is given ${wrapped.source}, ${MAYBE_STATE}`);
 		const at: Check = moved ? this.anywhere : this;
 		const wraps = words.slice(0, start).map(word => envScript(word));
 		const verdict = await at.scripts(wraps.filter(script => script !== null));
@@ -285,20 +360,15 @@ class Check {
 
 	/** Checks a program and its arguments, past any wrapper. */
 	private async program(
-		words: readonly ExpandedWord[],
+		given: readonly ExpandedWord[],
 		chain = 0,
 	): Promise<ApprovalVerdict> {
+		const words = pastRtk(given);
 		const [first, ...args] = words;
 		if (!first) return approve;
 		if (chain > MAX_CHAIN) return hold('too many programs that run another');
 		const spelled = words.map(word => word.spelled);
 		const name = programName(first.spelled);
-		// rtk git … and rtk proxy git … are that git.
-		if (name === 'rtk' && args.length > 0)
-			return this.program(
-				/^(?:bypass|proxy)$/.test(spelled[1]!) ? args.slice(1) : args,
-				chain + 1,
-			);
 		const stopped = hardStop(spelled);
 		if (stopped) return hold(stopped);
 		// r{m,} and /bin/r[m] run rm.
@@ -316,13 +386,127 @@ class Check {
 		if (sourced?.fromCommand || STDIN.test(sourced?.spelled ?? ''))
 			return hold(`${name} runs a script made by another command`);
 
+		const kill = args.find(word => killIn(word));
+		const quoted = !this.isFunction(first) && onlyQuotes(first.spelled, args);
+		if (kill && !quoted && !TMUX.has(name))
+			return hold(`${killIn(kill)} given to ${name}, which may run it`);
+
 		const own = await this.ownRules(name, words, chain);
 		if (own.kind === 'hold') return own;
 		// GIT_WORK_TREE and GIT_DIR put its files somewhere else.
-		const elsewhere = name === 'git' && GIT_ELSEWHERE.test(this.script.whole);
-		await this.links.add(words, elsewhere ? null : this.runsIn);
-		const written = await this.writes(filesWritten(name, args), name);
-		return written.kind === 'hold' ? written : this.inner(name, words, chain);
+		const elsewhere = name === 'git' && GIT_ELSEWHERE.test(this.whole.command);
+		await this.whole.found?.links.add(words, elsewhere ? null : this.runsIn);
+		const files = filesWritten(name, args);
+		const written = await this.writes(files, name);
+		if (written.kind === 'hold') return written;
+		const state = await this.state(words, files);
+		return state.kind === 'hold' ? state : this.inner(name, words, chain);
+	}
+
+	/** cat() { ./x; }; cat y runs ./x. */
+	private isFunction({spelled}: ExpandedWord): boolean {
+		return this.whole.functions.has(spelled);
+	}
+
+	/** Holds a program that may write Pappardelle's own state. */
+	private async state(
+		words: readonly ExpandedWord[],
+		files: readonly ExpandedWord[],
+	): Promise<ApprovalVerdict> {
+		const [first, ...args] = words;
+		const program = first!.spelled;
+		const name = programName(program);
+		const {state} = this.whole;
+		const here = this.cwd?.some(at => isState(at)) ?? false;
+		const replaced = this.isFunction(first!);
+		const near = here || state.named || words.some(word => namesState(word));
+		if (near && !replaced && onlyReads(program, args)) {
+			const changed =
+				state.loads ?? (name === 'sqlite3' ? await this.sqliteConfig() : null);
+			return changed
+				? hold(`${name} reads ${STATE}, and ${changed} can make it write`)
+				: approve;
+		}
+
+		// What these run is checked as a command of its own.
+		if (name === 'qenv' && args.length > 1) {
+			const run = pastRtk(args.slice(1));
+			const program = programName(run[0]!.spelled);
+			return this.state(run, filesWritten(program, run.slice(1)));
+		}
+
+		const script = shellScriptAt(words.map(word => word.spelled));
+		const writesOnly = WRITES_ONLY.has(name);
+		const verdict = await this.writesState(
+			script === null ? (writesOnly ? args : files) : [],
+			name,
+			{surely: writesOnly},
+		);
+		if (verdict.kind === 'hold' || !near || writesOnly) return verdict;
+		const given = words
+			.slice(0, script ?? undefined)
+			.find(word => this.mayBeState(word));
+		if (given) return hold(`${name} is given ${given.source}, ${MAYBE_STATE}`);
+		if (script !== null)
+			return this.invocation.reads
+				? hold(`${name} may be fed a path in ${STATE}`)
+				: approve;
+		if (name === 'cd')
+			return args[0]?.spelled === '-'
+				? hold(`cd is given -, ${MAYBE_STATE}`)
+				: approve;
+		if (state.variable)
+			return hold(`${name} may read ${state.variable}, which names ${STATE}`);
+		if (here) return hold(`${name} runs in ${STATE}`);
+		if (runsAFile(program, args))
+			return hold(`${name} runs a script, which may write ${STATE}`);
+		return this.invocation.fed || this.invocation.reads
+			? hold(`${name} may be fed a path in ${STATE}`)
+			: approve;
+	}
+
+	/** The file sqlite3 runs commands from before its arguments, if there is one. */
+	private async sqliteConfig(): Promise<string | null> {
+		for (const name of ['.sqliterc', '.config/sqlite3/sqliterc']) {
+			const config = `${this.policy.home}/${name}`;
+			if (await this.policy.realpath(config).catch(() => null)) return config;
+		}
+
+		return null;
+	}
+
+	/** Whether a word names the state, or can be anything once the command does. */
+	private mayBeState(word: ExpandedWord): boolean {
+		return (
+			namesState(word) ||
+			(this.whole.state.named &&
+				!word.values &&
+				!/^~[\w./-]*$/.test(word.spelled))
+		);
+	}
+
+	/**
+	 * Holds when one of the files written is the state's, or may be. `surely`:
+	 * whether `words` are files, not only words that may name one.
+	 */
+	private async writesState(
+		words: readonly ExpandedWord[],
+		what: string,
+		{surely = true} = {},
+	): Promise<ApprovalVerdict> {
+		for (const word of words) {
+			const held = hold(`${what} writes ${word.source}, ${MAYBE_STATE}`);
+			if (this.mayBeState(word)) return held;
+			const values = word.values?.filter(value => value !== '') ?? [];
+			const paths = this.absolute(values);
+			if (!paths && surely && this.whole.state.named) return held;
+			for (const target of paths ?? [])
+				// Through a link, the real path is written.
+				if (isState(target) || isState(await resolveReal(target, this.policy)))
+					return held;
+		}
+
+		return approve;
 	}
 
 	/** The rules for the programs that have some of their own. */
@@ -369,14 +553,14 @@ class Check {
 				return hold(`git ${sub} ${source} reaches state every space shares`);
 		}
 		if (sub === 'push') {
-			if (GIT_ELSEWHERE.test(this.script.whole))
+			if (GIT_ELSEWHERE.test(this.whole.command))
 				return hold("a push from another repository's git directory");
 			// A='origin main'; git push $A is a push to main in bash.
 			const unread = words.find(word => word.several);
 			if (unread)
 				return hold(`a push with ${unread.source}, which can't be read`);
 			for (const from of gitDirectory(words, this.cwd) ?? []) {
-				const [link] = await this.links.passed(from, true);
+				const [link] = await this.whole.links.passed(from, true);
 				if (link)
 					return hold(
 						`a push through ${link.at}, which the command may make a link`,
@@ -389,11 +573,10 @@ class Check {
 
 	private async scripts(scripts: readonly string[]): Promise<ApprovalVerdict> {
 		for (const script of scripts) {
-			const verdict = await checkScript(script, this.policy, this.links, {
+			const verdict = await checkScript(script, this.policy, this.whole, {
 				cwd: this.cwd,
 				fed: this.invocation.fed,
-				whole: this.script.whole,
-				depth: this.script.depth + 1,
+				depth: this.depth + 1,
 			});
 			if (verdict.kind === 'hold') return verdict;
 		}
@@ -439,7 +622,7 @@ class Check {
 				if (verdict.kind === 'approve') continue;
 				if (runs) return verdict;
 				// Text such as "won't mv files", or a script that can't be read.
-				this.links.addIn(null);
+				this.whole.found?.links.addIn(null);
 			} else if (runsWhenNamed(named)) {
 				const verdict = await anywhere.program(words.slice(index), chain + 1);
 				// That read the words after it too, unless they are its text.
@@ -449,7 +632,7 @@ class Check {
 				!WORDS.has(named) &&
 				index < words.length - 1
 			) {
-				await this.links.add(words.slice(index), null);
+				await this.whole.found?.links.add(words.slice(index), null);
 			}
 		}
 
@@ -482,6 +665,24 @@ class Check {
 		const unread = name === 'tmux' && command && !command.values;
 		if (at === -1 && !unread) return approve;
 		const acts = at === -1 ? "a tmux command that can't be read" : spelled[at]!;
+		// A name such as x/.. would put the socket directory at /tmp itself.
+		if (name !== 'tmux' && !/^[\w-]+$/.test(words[1]?.spelled ?? ''))
+			return hold(`${acts} with a name that isn't plain`);
+		if (candidates[at]?.some(value => KILL.test(value))) {
+			// env tmux … and /x/tmux ….
+			if (!TMUX.has(this.invocation.words[0]!.spelled))
+				return hold(`${acts} through ${this.invocation.words[0]!.source}`);
+			// tmux takes the last socket it is given, not qtmux's own.
+			if (name === 'qtmux' && spelled.some(word => /^-[SL]/.test(word)))
+				return hold(`${acts} on another socket than qtmux's`);
+			if (name === 'qenv' && words[2]?.spelled !== 'tmux')
+				return hold(`${acts} given to ${words[2]?.spelled}, which may run it`);
+		}
+
+		// Typing into QA's own Rex: qenv NAME rex send-key.
+		if (name === 'qenv' && words[2]?.spelled === 'rex')
+			return hold(`${acts} into Rex`);
+
 		// $A or {-S,/x} before the command can name another socket.
 		if (args.slice(0, Math.max(at, 0)).some(word => word.several))
 			return hold(`${acts} on a socket that can't be read`);
@@ -496,8 +697,10 @@ class Check {
 	private async isolated(sockets: Values): Promise<boolean> {
 		if (!sockets) return false;
 		for (const socket of sockets) {
+			// What a glob finds may be a link to the user's own.
+			if (/[*?[{]/.test(socket)) return false;
 			if (!(await isIsolatedSocket(socket, this.policy))) return false;
-			if (await this.links.reach(socket, true)) return false;
+			if (await this.whole.links.reach(socket, true)) return false;
 		}
 
 		return true;
@@ -540,7 +743,7 @@ class Check {
 			const followLast = entersLink(target) || what === 'shred';
 			const place = await placeOf(target, this.policy, {followLast});
 			if (place.kind === 'hold') return hold(`${what}: ${place.reason}`);
-			const link = await this.links.reach(target, followLast);
+			const link = await this.whole.links.reach(target, followLast);
 			if (link)
 				return hold(
 					`${what} of ${source} through ${link}, which the command may make a link`,
@@ -590,6 +793,10 @@ class Check {
 			const names = command.map(({spelled}) =>
 				/\s/.test(spelled.trim()) ? '' : programName(spelled),
 			);
+			// It runs on what is there, or in the directory with -execdir.
+			const state = args.find(word => this.mayBeState(word));
+			if (state && !onlyReads(names[0] ?? '', command.slice(1)))
+				return hold(`${names[0]} may be given ${state.source}, ${STATE}`);
 			// Behind any wrapper: -exec nice rm {} +.
 			const at = takesText(names[0] ?? '', names)
 				? -1
@@ -599,7 +806,7 @@ class Check {
 				// {} may be a link, or in any directory under a start.
 				const links = names.findIndex(name => makesLinks(name));
 				if (links !== -1)
-					await this.links.add(
+					await this.whole.found?.links.add(
 						command
 							.slice(links)
 							.map(word =>
@@ -664,7 +871,8 @@ class Check {
 				!(await approvedPlace(target, this.policy))
 			)
 				return false;
-			if (await this.links.reach(target, entersLink(target))) return false;
+			if (await this.whole.links.reach(target, entersLink(target)))
+				return false;
 		}
 
 		return true;
@@ -676,10 +884,20 @@ class Check {
 		what: string,
 	): Promise<ApprovalVerdict> {
 		const {worktree} = this.policy;
-		if (!worktree) return approve;
-		const roots = [worktree, await resolveReal(worktree, this.policy)];
+		const roots = worktree
+			? [worktree, await resolveReal(worktree, this.policy)]
+			: [];
 		for (const {spelled, values, source} of words) {
 			const held = hold(`${what} writes ${source}, agent configuration`);
+			// These are held in any directory, the main checkout's too.
+			if (
+				/^(?:a redirect|tee)$/.test(what) &&
+				[source, spelled, ...(values ?? [])].some(each =>
+					AGENT_CONFIG.test(bare(each)),
+				)
+			)
+				return held;
+			if (!worktree) continue;
 			if (!values) {
 				// What follows the last expansion is the path inside what it names.
 				if (namesAgentConfig(spelled.replace(/^.*[$)}][^/]*\/+/, '')))
@@ -706,7 +924,7 @@ class Check {
 
 	/** Where the links a program makes are placed from. */
 	private get runsIn(): Values {
-		return this.cwd ?? this.links.start;
+		return this.cwd ?? this.whole.start;
 	}
 
 	/** Whether a link the command makes can lead a write to agent config. */
@@ -719,7 +937,7 @@ class Check {
 		const paths = new Set([target]);
 		for (const each of paths) {
 			if (paths.size > MAX_LINKS) return true;
-			for (const link of await this.links.passed(each, true)) {
+			for (const link of await this.whole.links.passed(each, true)) {
 				const {at, rest, to} = link;
 				if (to === null) {
 					// As for a write to $X/rest.
@@ -762,6 +980,43 @@ class Check {
 		});
 	}
 }
+
+const STATE = "Pappardelle's own state";
+const MAYBE_STATE = `which may be ${STATE}`;
+/** Programs that write the files they are given, and no others. */
+const WRITES_ONLY = new Set([
+	'chmod',
+	'cp',
+	'mkdir',
+	'mv',
+	'rm',
+	'rmdir',
+	'tee',
+	'touch',
+]);
+
+/** Whether a program is a script, or runs one: ./x, sh x, source x, sed -f x. */
+const runsAFile = (program: string, args: readonly ExpandedWord[]): boolean => {
+	const name = programName(program);
+	return (
+		(program.includes('/') && !/^\/(?:usr\/)?bin\//.test(program)) ||
+		RUNS_INPUT.test(name) ||
+		['source', '.'].includes(name) ||
+		(/^(?:[gm]?awk|sed)$/.test(name) &&
+			args.some(({spelled}) => /^-(?:\w*[fEi]|-file)/.test(spelled)))
+	);
+};
+
+/** A redirect or tee into the files isAgentConfig names, in any text. */
+const WRITES_AGENT_CONFIG =
+	/(?:>[>|]?|\btee\b(?:\s+-a)?)\s*(?:\S*\/)?(?:\.claude\/+settings\S*\.json|\.mcp\.json(?![\w.])|\.codex\/|\.git\/)/i;
+
+/** The tmux command in a word that ends a session, a pane or a server. */
+const killIn = ({source, spelled, values}: ExpandedWord): string | undefined =>
+	// X=(tmux kill-server) is only read as written.
+	[spelled, ...(values ?? []), source.startsWith('(') ? source : '']
+		.map(value => KILL.exec(value)?.[0])
+		.find(Boolean);
 
 /** Settings whose value git runs as a command. */
 const GIT_RUNS =
@@ -953,6 +1208,10 @@ function mayBeAgentConfig(relative: string): boolean {
 		name => glob.match(name) && isAgentConfig([name, ...rest].join('/')),
 	);
 }
+
+/** The files isAgentConfig names, wherever they are. */
+const AGENT_CONFIG =
+	/(?:^|\/)(?:\.claude\/+settings[^\s"']*\.json|\.mcp\.json(?![\w.])|\.codex\/|\.git\/)/i;
 
 /** Link makers that are more often only a word: npm version patch. */
 const WORDS = new Set(['link', 'patch', 'rename']);

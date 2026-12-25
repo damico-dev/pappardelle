@@ -96,7 +96,6 @@ test("a call Claude's hook kept is the prompt, with the call's cwd", async () =>
 				kind: 'command',
 				command: 'touch x',
 				cwd: '/Users/someone/project',
-				joined: null,
 			},
 		},
 	});

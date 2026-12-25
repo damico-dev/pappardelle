@@ -50,7 +50,6 @@ function permissionAction(permission: Permission, cwd: string): ApprovalAction {
 				kind: 'command',
 				command: resources.join('\n'),
 				cwd,
-				joined: null,
 			};
 		}
 

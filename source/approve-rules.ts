@@ -30,6 +30,8 @@ export type ApprovalPolicy = {
 	scratchpad: string;
 	/** origin's default branch, which pushes never reach without the chef. */
 	defaultBranch: string | null;
+	/** The user's home, where programs look for their config files. */
+	home: string;
 	realpath: (target: string) => Promise<string>;
 };
 
@@ -271,6 +273,17 @@ export function invocationStart(words: string[]): number {
 	}
 
 	return index;
+}
+
+/** rtk git … and rtk proxy git … are that git. */
+export function pastRtk<Word extends {spelled: string}>(
+	words: readonly Word[],
+): readonly Word[] {
+	const [first, second] = words;
+	if (!first || !second || programName(first.spelled) !== 'rtk') return words;
+	return pastRtk(
+		words.slice(/^(?:bypass|proxy)$/.test(second.spelled) ? 2 : 1),
+	);
 }
 
 export function programName(word: string): string {

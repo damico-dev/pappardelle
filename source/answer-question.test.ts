@@ -138,6 +138,7 @@ function harness(
 			shared: [],
 			scratchpad: '-repo',
 			defaultBranch: null,
+			home: '/home/u',
 			realpath: async target => target,
 		}),
 		holds: () => ({

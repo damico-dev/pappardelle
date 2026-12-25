@@ -64,7 +64,6 @@ export function agyCallPrompt(
 				kind: 'command',
 				command: text(args['CommandLine']),
 				cwd: text(args['Cwd']) || call.cwd,
-				joined: null,
 			},
 		};
 	if (call.tool === 'edit_file' && text(args['Path']))

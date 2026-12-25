@@ -84,7 +84,6 @@ function requestPrompt(
 					kind: 'command',
 					command: bareCommand(text(params['command'])),
 					cwd: text(params['cwd']) || null,
-					joined: null,
 				},
 				text(params['reason']),
 			);

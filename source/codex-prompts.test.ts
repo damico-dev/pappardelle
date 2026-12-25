@@ -170,7 +170,6 @@ test("a command approval is the bare command in its cwd, described by Codex's re
 				kind: 'command',
 				command: 'touch b.txt',
 				cwd: '/Users/someone/project',
-				joined: null,
 			},
 		},
 	});
