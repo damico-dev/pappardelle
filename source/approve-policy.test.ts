@@ -2198,6 +2198,9 @@ test('a program elsewhere with a known name is not the known one', async () => {
 
 test('a redirect made of joined words, and tee behind another program, hold', async () => {
 	for (const command of [
+		'P=.mcp.json; echo x > $P$X',
+		'echo x > .git/hooks$X/pre-push',
+		'echo x > .claude$X/settings.json',
 		"watch rg x ';' tmux kill-server",
 		"watch echo ';' rm -rf ~/.pappardelle",
 		"watch echo x '>' ~/.pappardelle/y",
