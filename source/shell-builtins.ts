@@ -154,8 +154,8 @@ export function setByBuiltin(
 		}
 
 		case 'wait': {
-			// wait -p NAME; what else it may be given is a process.
-			return args.some(arg => arg?.startsWith('-')) ? null : [];
+			// wait -p NAME
+			return args.some(arg => arg === null || arg.startsWith('-')) ? null : [];
 		}
 
 		case 'read': {

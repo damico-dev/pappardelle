@@ -118,6 +118,7 @@ test('nothing is known after what is not followed', () => {
 		'pushd /b',
 		'break 2',
 		'exit x y',
+		'wait "$X" D',
 		'setopt cdablevars',
 		'export -f f',
 		'printf "$X" D /b',
