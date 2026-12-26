@@ -40,24 +40,46 @@ function matchesName(text: string): boolean {
 		});
 }
 
-/** Whether `text` names the state, or is a glob that may match it. */
-function names(text: string): boolean {
+/**
+ * Whether `text` names the state, or is a glob that may match it. In a
+ * `pattern` a lone dot before the glob is any character: rg ".*foo".
+ */
+function names(text: string, pattern: boolean): boolean {
 	const plain = bare(text);
 	return (
 		STATE.test(plain) ||
 		AFTER_GLOB.test(plain) ||
 		matchesName(plain) ||
-		[...plain.matchAll(BEFORE_GLOB)].some(([, before]) =>
-			'.pappardelle'.startsWith(before!.toLowerCase()),
+		[...plain.matchAll(BEFORE_GLOB)].some(
+			([, before]) =>
+				!(pattern && before === '.') &&
+				'.pappardelle'.startsWith(before!.toLowerCase()),
 		)
 	);
 }
 
-/** Whether a word names the state, by any of the values it can have. */
-export const namesState = ({source, spelled, values}: ExpandedWord): boolean =>
+/**
+ * Whether a word names the state, by any of the values it can have.
+ * `pattern`: whether what it is given to reads a quoted one as a pattern.
+ */
+export const namesState = (
+	{source, spelled, values, several}: ExpandedWord,
+	pattern = false,
+): boolean =>
 	[source, unescaped(source), spelled, ...(values ?? [])].some(text =>
-		names(text),
+		names(text, pattern && !several),
 	);
+
+/**
+ * Whether a program reads a quoted .* as a pattern or as text, and passes it to
+ * nothing that would take it for file names.
+ */
+export const takesPatterns = (
+	program: string,
+	args: readonly ExpandedWord[],
+): boolean =>
+	!/^(?:echo|fd|find|printf)$/.test(programName(program)) &&
+	(onlyReads(program, args) || onlyQuotes(program, args));
 
 export const isState = (target: string): boolean => STATE.test(target);
 
@@ -84,7 +106,10 @@ export class StateUse {
 	loads: string | null = null;
 
 	add({words, invocations, sets}: ReadCommand) {
-		this.named ||= words.some(word => namesState(word) || startsState(word));
+		// What a program does with a pattern is judged with its arguments below.
+		this.named ||= words.some(
+			word => namesState(word, true) || startsState(word),
+		);
 		// sqlite3 runs what its own config file says first.
 		this.loads ??= words.some(({spelled}) => spelled.includes('sqliterc'))
 			? '.sqliterc'
@@ -96,8 +121,9 @@ export class StateUse {
 			const name = program?.spelled ?? '';
 			// bash -c's script is read as a command of its own.
 			const script = shellScriptAt([name, ...args.map(word => word.spelled)]);
+			const patterns = takesPatterns(name, args);
 			this.named ||= args.some(
-				(word, index) => index + 1 !== script && namesState(word),
+				(word, index) => index + 1 !== script && namesState(word, patterns),
 			);
 			// env A=1 x and export A=1 set A for what runs.
 			const set = [

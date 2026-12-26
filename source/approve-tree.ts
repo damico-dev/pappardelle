@@ -18,6 +18,7 @@ import {
 	leavesStateAlone,
 	onlyReads,
 	StateUse,
+	takesPatterns,
 } from './approve-state.ts';
 import {
 	approve,
@@ -25,6 +26,7 @@ import {
 	ASSIGNMENT,
 	bare,
 	below,
+	CONFIG_NAMES,
 	DELETES,
 	entersLink,
 	GIT_ELSEWHERE,
@@ -38,6 +40,7 @@ import {
 	KILL,
 	mayClimb,
 	movesBranch,
+	namesConfigAnywhere,
 	namesHardStop,
 	pastRtk,
 	placeOf,
@@ -264,7 +267,7 @@ async function checkScript(
 		read: [spelled, ...(values ?? [])],
 	}));
 	const config = texts.find(({all}) =>
-		all.some(text => WRITES_AGENT_CONFIG.test(bare(text))),
+		all.some(text => redirectsToConfig(bare(text))),
 	);
 	if (config)
 		return hold(`${config.source} writes agent configuration when it runs`);
@@ -279,6 +282,20 @@ async function checkScript(
 		.find(Boolean);
 	if (kill && reading.invocations.some(each => keepsOutput(each)))
 		return hold(`${kill} in a command that passes it on, which may run it`);
+	// The shell this script is for may write a heredoc to a file and run it.
+	for (const {text, nested} of reading.heredocs) {
+		if (depth === 0 && !nested) continue;
+		const stopped = KILL.exec(text)?.[0];
+		if (stopped)
+			return hold(`${stopped} in a script's heredoc, which it may run`);
+		if (!namesIn(text).some(name => runsWhenNamed(name))) continue;
+		const verdict = await checkScript(text, policy, whole, {
+			cwd,
+			depth: depth + 1,
+		});
+		if (verdict.kind === 'hold') return verdict;
+	}
+
 	whole.found?.state.add(reading);
 	for (const name of reading.functions) whole.functions.add(name);
 	const checked = new Set<string>();
@@ -355,12 +372,6 @@ class Check {
 					: [];
 			}),
 		];
-		const path = set.find(
-			({name, value}) =>
-				name === 'PATH' && /"\$\([^"]*"\$\(/.test(value.source),
-		);
-		if (path)
-			return hold(`PATH is set to ${path.value.source}, which can't be read`);
 		const runs = set.find(({name, value}) => runsItsValue(name, value));
 		if (runs) return hold(`${runs.name} is set, which the shell may run`);
 		const wrappers = spelled.slice(0, start);
@@ -423,11 +434,19 @@ class Check {
 			return hold('it moves a branch on GitHub directly');
 		if (runsItsInput(name, args, this.invocation.fed))
 			return hold(`${name} runs a script from its input`);
-		const [sourced] = ['source', '.'].includes(name) ? args : [];
-		if (sourced?.fromCommand || STDIN.test(sourced?.spelled ?? ''))
-			return hold(`${name} runs a script made by another command`);
+		// qenv NAME source file
+		const [reads, sourced] = name === 'qenv' ? args.slice(1) : words;
+		if (
+			/^(?:source|\.)$/.test(reads?.spelled ?? '') &&
+			(sourced?.fromCommand || STDIN.test(sourced?.spelled ?? ''))
+		)
+			return hold(`${reads!.spelled} runs a script made by another command`);
 
-		const kill = args.find(word => killIn(word));
+		// bash -c's script is checked as one of its own.
+		const script = shellScriptAt(spelled);
+		const kill = args.find(
+			(word, index) => index + 1 !== script && killIn(word),
+		);
 		const quoted = !this.isFunction(first) && onlyQuotes(first.spelled, args);
 		if (kill && !quoted && !TMUX.has(name))
 			return hold(`${killIn(kill)} given to ${name}, which may run it`);
@@ -460,7 +479,9 @@ class Check {
 		const {state} = this.whole;
 		const here = this.cwd?.some(at => isState(at)) ?? false;
 		const replaced = this.isFunction(first!);
-		const near = here || state.named || words.some(word => namesState(word));
+		const patterns = !replaced && takesPatterns(program, args);
+		const near =
+			here || state.named || words.some(word => namesState(word, patterns));
 		if (near && !replaced && onlyReads(program, args)) {
 			const changed =
 				state.loads ?? (name === 'sqlite3' ? await this.sqliteConfig() : null);
@@ -660,9 +681,7 @@ class Check {
 				const code =
 					TAKES_CODE.test(name) ||
 					(RUNS_INPUT.test(name) && !name.endsWith('sh'));
-				const names = code
-					? [named]
-					: word.spelled.split(/[\s;&|()`]+/).map(each => programName(each));
+				const names = code ? [named] : namesIn(word.spelled);
 				const runs = names.some(each => runsWhenNamed(each));
 				if (!runs && !names.some(each => makesLinks(each) && !WORDS.has(each)))
 					continue;
@@ -717,8 +736,8 @@ class Check {
 		if (name !== 'tmux' && !/^[\w-]+$/.test(words[1]?.spelled ?? ''))
 			return hold(`${acts} with a name that isn't plain`);
 		if (candidates[at]?.some(value => KILL.test(value))) {
-			// env tmux … and /x/tmux ….
-			if (!TMUX.has(this.invocation.words[0]!.spelled))
+			const runner = programName(this.invocation.words[0]!.spelled);
+			if (runner !== 'env' && !TMUX.has(runner))
 				return hold(`${acts} through ${this.invocation.words[0]!.source}`);
 			// tmux takes the last socket it is given, not qtmux's own.
 			if (name === 'qtmux' && spelled.some(word => /^-[SL]/.test(word)))
@@ -732,10 +751,6 @@ class Check {
 		)
 			// Which directory the label is looked up in isn't shown.
 			return hold(`${acts} on a socket named only by its label`);
-
-		// Typing into QA's own Rex: qenv NAME rex send-key.
-		if (name === 'qenv' && words[2]?.spelled === 'rex')
-			return hold(`${acts} into Rex`);
 
 		// $A or {-S,/x} before the command can name another socket.
 		if (args.slice(0, Math.max(at, 0)).some(word => word.several))
@@ -951,7 +966,7 @@ class Check {
 			if (
 				/^(?:a redirect|tee)$/.test(what) &&
 				[source, spelled, ...(values ?? [])].some(each =>
-					AGENT_CONFIG.test(bare(each)),
+					namesConfigAnywhere(bare(each)),
 				)
 			)
 				return held;
@@ -1009,7 +1024,7 @@ class Check {
 				if (
 					led.startsWith('/')
 						? (what !== 'ln' &&
-								HOME_CONFIG.test(led) &&
+								namesConfigAnywhere(led) &&
 								!this.policy.roots.some(root => led.startsWith(root))) ||
 							(await this.isAgentConfig(led, roots))
 						: namesAgentConfig(led.replace(/^(?:\.\.\/)+/, ''))
@@ -1060,9 +1075,12 @@ const ENV_SPLITS = /^(?:-[a-z0]*S|--s(?:p|$|=))/i;
 const RUN_BY_OTHERS =
 	/^(?:BROWSER|EDITOR|LESSOPEN|LESSCLOSE|MANPAGER|PAGER|VISUAL|SSH_ASKPASS|SUDO_ASKPASS|GIT_(?:ASKPASS|EDITOR|EXTERNAL_DIFF|PAGER|PROXY_COMMAND|SEQUENCE_EDITOR|SSH|SSH_COMMAND))$/;
 
-/** A redirect or tee into the files isAgentConfig names, in any text. */
-const WRITES_AGENT_CONFIG =
-	/(?:>[>|]?|\btee\b(?:\s+-a)?)\s*(?:\S*\/)?(?:\.claude\/+settings\S*\.json|\.mcp\.json(?![\w.])|\.codex\/|\.git\/)/i;
+/** Whether any text has a redirect or a tee into agent configuration. */
+const redirectsToConfig = (text: string): boolean =>
+	[...text.matchAll(/(?:>[>|]?|\btee\b(?:\s+-a)?)\s*(\S+)/g)].some(match =>
+		// > $(pwd)/.codex/x; ls
+		match[1]!.split(/[;&|()<>,]+/).some(each => namesConfigAnywhere(each)),
+	);
 
 /** The tmux command in a word that ends a session, a pane or a server. */
 const killIn = ({source, spelled, values}: ExpandedWord): string | undefined =>
@@ -1267,25 +1285,21 @@ function mayBeAgentConfig(relative: string): boolean {
 	// A glob matches a leading dot only by naming it.
 	if (!/^\..*[*?[]/.test(first)) return isAgentConfig(relative);
 	const glob = new Bun.Glob(first);
-	return ['.claude', '.codex', '.git', '.mcp.json'].some(
+	return CONFIG_NAMES.some(
 		name => glob.match(name) && isAgentConfig([name, ...rest].join('/')),
 	);
 }
 
-/** The files isAgentConfig names, wherever they are. */
-const AGENT_CONFIG =
-	/(?:^|\/)(?:\.claude\/+settings[^\s"']*\.json|\.mcp\.json(?![\w.])|\.codex\/|\.git\/)/i;
-
 /** Link makers that are more often only a word: npm version patch. */
 const WORDS = new Set(['link', 'patch', 'rename']);
-
-/** Agent configuration in a home directory: ~/.claude/settings.json. */
-const HOME_CONFIG =
-	/\/(?:\.claude(?:\/settings[^/]*\.json)?|\.codex(?:\/.*)?|\.mcp\.json)$/i;
 
 /** The same for a path from a directory that isn't known. */
 const namesAgentConfig = (relative: string): boolean =>
 	mayBeAgentConfig(relative) || /^settings[\w.*-]*\.json$/.test(relative);
+
+/** What each word of a script may name as a program. */
+const namesIn = (script: string): string[] =>
+	script.split(/[\s;&|()`]+/).map(each => programName(each));
 
 /** Whether a program is worth checking wherever an argument names it. */
 const runsWhenNamed = (name: string) =>

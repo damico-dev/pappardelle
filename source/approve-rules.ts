@@ -542,19 +542,29 @@ export function below(target: string, directory: string): string | null {
  * there would let the agent rewrite its own permissions.
  */
 export function isAgentConfig(relative: string): boolean {
-	// macOS file systems ignore case: .Claude is .claude.
-	const [first, second] = path.posix
-		.normalize(relative)
-		.toLowerCase()
-		.split('/');
-	// A stale lock left by a crashed git is the agent's to clear.
+	// The one part of .git an agent may change: a crashed git leaves its lock
+	// behind, and every git command then fails until that is deleted.
 	if (/^\.git\/(?:[\w.-]+\/)*[\w.-]+\.lock$/.test(relative)) return false;
-	if (first === '.git' || first === '.codex' || first === '.mcp.json')
-		return true;
-	return (
-		first === '.claude' &&
-		(second === undefined || /^settings.*\.json$|[*?[]/.test(second))
-	);
+	return startsWithConfig(path.posix.normalize(relative).split('/'));
+}
+
+/**
+ * Whether a path leads into agent configuration in any directory. A lock in
+ * .git counts here: nothing but git has a reason to write one.
+ */
+export function namesConfigAnywhere(target: string): boolean {
+	const parts = path.posix.normalize(target).split('/');
+	return parts.some((_, index) => startsWithConfig(parts.slice(index)));
+}
+
+/** What agent configuration starts with, in the worktree or a home. */
+export const CONFIG_NAMES = ['.claude', '.codex', '.git', '.mcp.json'];
+
+function startsWithConfig(parts: readonly string[]): boolean {
+	// macOS file systems ignore case: .Claude is .claude.
+	const [first = '', second = ''] = parts.map(part => part.toLowerCase());
+	if (first !== '.claude') return CONFIG_NAMES.includes(first);
+	return second === '' || /^settings.*\.json$|[*?[]/.test(second);
 }
 
 export async function approvedPlace(

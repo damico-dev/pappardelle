@@ -452,6 +452,7 @@ class Walker {
 	readonly sets = new Set<string>();
 	private readonly searched = new Set<Script>();
 	readonly functions = new Map<string, ShellFunction[]>();
+	readonly heredocs: Heredoc[] = [];
 	private readonly called = new Set<string>();
 	private readonly texts = new Map<string, Script>();
 	/** What may run between any two commands: a trap's script, or a hook. */
@@ -527,18 +528,21 @@ class Walker {
 		);
 	}
 
-	/** The functions a script defines, however deep. */
-	private collect(node: ShellNode) {
+	/** The functions and heredocs in a script, however deep. */
+	private collect(node: ShellNode, nested = false) {
 		if (node.kind === 'function')
 			this.functions.set(node.name, [
 				...(this.functions.get(node.name) ?? []),
 				node,
 			]);
 		const {nodes, words} = insideOf(node);
-		const bodies =
+		const redirects =
 			node.kind === 'simple' || node.kind === 'redirected'
-				? node.redirects.flatMap(({body}) => body)
+				? node.redirects
 				: [];
+		for (const {text} of redirects)
+			if (text) this.heredocs.push({text, nested});
+		const bodies = redirects.flatMap(({body}) => body);
 		const scripts = [...words.flatMap(({parts}) => parts), ...bodies].flatMap(
 			part => scriptsOf(part),
 		);
@@ -546,7 +550,7 @@ class Walker {
 			...nodes,
 			...scripts.flatMap(script => script.map(({node}) => node)),
 		])
-			this.collect(inner);
+			this.collect(inner, nested);
 	}
 
 	/** Reads the text of an eval or a trap, with the functions it defines. */
@@ -555,7 +559,7 @@ class Walker {
 		if (known) return known;
 		const script = parseShell(text);
 		this.texts.set(text, script);
-		for (const {node} of script) this.collect(node);
+		for (const {node} of script) this.collect(node, true);
 		return script;
 	}
 
@@ -1327,6 +1331,9 @@ function keepsMeaning(program: string, args: ReadonlyArray<string | null>) {
 	return true;
 }
 
+/** `nested`: whether it is in the text of an eval or a trap. */
+export type Heredoc = {text: string; nested: boolean};
+
 /** What a command that could be read may do. */
 export type ReadCommand = {
 	invocations: readonly Invocation[];
@@ -1336,6 +1343,7 @@ export type ReadCommand = {
 	sets: ReadonlySet<string>;
 	/** The functions it defines, which run in place of a program of that name. */
 	functions: readonly string[];
+	heredocs: readonly Heredoc[];
 };
 
 export type Reading =
@@ -1356,6 +1364,7 @@ export function invocationsOf(command: string, options: WalkOptions): Reading {
 			words: walker.words,
 			sets: walker.sets,
 			functions: [...walker.functions.keys()],
+			heredocs: walker.heredocs,
 		};
 	} catch (error) {
 		if (error instanceof UnreadableShell)

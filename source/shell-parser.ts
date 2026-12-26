@@ -45,6 +45,8 @@ export type Redirect = {
 	target: Word;
 	/** What a heredoc feeds in: the expansions of an unquoted one. */
 	body: WordPart[];
+	/** A heredoc's body as written. */
+	text?: string;
 };
 
 export type SimpleCommand = {
@@ -235,10 +237,9 @@ class Parser {
 			)
 				this.fail('a heredoc whose end line is joined to another');
 			if (candidate === heredoc.delimiter) {
-				if (!heredoc.quoted)
-					heredoc.redirect.body = this.expansionsIn(
-						this.source.slice(start, lineStart),
-					);
+				const text = this.source.slice(start, lineStart);
+				heredoc.redirect.text = text;
+				if (!heredoc.quoted) heredoc.redirect.body = this.expansionsIn(text);
 				return;
 			}
 

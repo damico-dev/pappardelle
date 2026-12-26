@@ -1463,16 +1463,35 @@ test('deletes, pushes and scripts that can’t be placed hold', async () => {
 	}
 });
 
-test('PATH from a command, and tmux behind another program, hold', async () => {
+test('a quoted pattern is no path, and a QA socket is one behind env or bash -c', async () => {
 	for (const command of [
 		"gh pr list --jq '.[0]'",
+		'rg ".*foo" source && make',
 		'export PATH="$(dirname "$(mise which gh)"):$PATH"; gh pr view 1',
 		"bash -c 'qtmux x kill-session -t y'",
 		'env -u TMUX tmux -S /tmp/q-a/s kill-server',
 		'/usr/bin/tmux -S /tmp/q-a/s kill-server',
 		'qenv x rex send-key q',
+		'qtmux x -S /tmp/q-a/s send-keys q',
+	]) {
+		expect(await approved(command), command).toBe(true);
+	}
+
+	for (const command of [
+		'make ~/.*',
+		"make '.*'",
+		"rg x '.pap*'; make",
+		"rg '.[p]appardelle'; make",
+		"echo '.*' | xargs make",
+		"P='.*'; cp x ~/$P/state.db",
+		"find ~ -name '.*' -exec make {} +",
+		"bash -c 'tmux kill-session -t y'",
+		"bash -c 'env -u TMUX tmux kill-server'",
+		'env -u TMUX tmux -S /tmp/tmux-1000/default kill-server',
+		'nohup tmux -S /tmp/q-a/s kill-server',
 		'qtmux x -L qa send-keys q',
 		'qenv x tmux -L qa send-keys q',
+		'export PATH="$(dirname "$(mise which gh)"):$PATH"; cat ~/.pappardelle/x',
 	]) {
 		expect(await approved(command), command).toBe(false);
 	}
@@ -2073,6 +2092,12 @@ test('a script holds in the text another program or shell reads', async () => {
 		'strace rm${IFS}-rf${IFS}/home/u/x',
 		'{tmux,-S,/tmp/tmux-1000/default,kill-server}',
 		'{/bin/rm,-rf,/home/u/x}',
+		"script -c 'cat > x.sh <<E\ntmux kill-server\nE\nsh x.sh'",
+		"script -c 'cat > x.sh <<'\\''E'\\''\ntmux kill-server\nE\nsh x.sh'",
+		"bash -c 'cat > x.sh <<E\nrm -rf /home/u/x\nE\nsh x.sh'",
+		'V=\'cat > x.sh <<E\ngit push origin main\nE\nsh x.sh\'; eval "$V"',
+		"trap 'cat > x.sh <<E\nrm -rf /home/u/x\nE\nsh x.sh' EXIT",
+		"qenv x source <(cat <<'E'\nrm -rf /home/u/x\nE\n)",
 	]) {
 		expect(await approved(command), command).toBe(false);
 	}
@@ -2082,6 +2107,8 @@ test('a script holds in the text another program or shell reads', async () => {
 		'GIT_EDITOR=true git rebase --continue',
 		'bash -c "ls ${D:-x}"',
 		'${B%/}/x --version',
+		"bash -c 'cat <<E\nhello (world\nE'",
+		"bash -c 'cat > x.sh <<E\nrm -rf /tmp/q-a/x\nE'",
 	]) {
 		expect(await approved(command), command).toBe(true);
 	}
