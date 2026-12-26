@@ -173,7 +173,8 @@ const WRITES_SECOND = new Set(['uniq', 'xxd']);
 /** A [ ] in a sed pattern without its delimiter, where seds don't agree. */
 function bracket(delimiter: string): string {
 	const start = String.raw`\[(?:\^\]|\^(?!\])|\]|(?![\^\]]))`;
-	return String.raw`${start}(?:(?!${delimiter})[^\]\n])*\]`;
+	// [[:alpha:] is only closed in some seds.
+	return String.raw`${start}(?:\[:[a-z]+:\]|(?!\[[:.=]|${delimiter})[^\]\n])*\]`;
 }
 
 /** An address in a sed script: 5, $ or /x/. */
@@ -338,7 +339,10 @@ export function onlyQuotes(
 			return (
 				GIT_QUOTES.test(sub) &&
 				!before.includes('-c') &&
-				!rest.some(word => GIT_RUNS.test(word))
+				// An editor may be a shell.
+				!rest.some(
+					word => GIT_RUNS.test(word) || /^(?:-[a-z]*e|--edit)/.test(word),
+				)
 			);
 		}
 

@@ -28,8 +28,7 @@ test('a word is every string the paths to it allow', () => {
 		['/a', '/b'],
 	]);
 	expect(targets('for D in /a/*; do rm $D; done')).toStrictEqual([null]);
-	// The shell expands $D before the assignment in front of rm.
-	expect(targets('D=/a; D=/b rm $D')).toStrictEqual([['/a']]);
+	expect(targets('D=/a; D=/b rm $D')).toStrictEqual([['/a', '/b']]);
 	// bash splits this into two words.
 	expect(targets('D="/a /b"; rm $D')).toStrictEqual([null]);
 	expect(targets('D="/a /b"; rm "$D"')).toStrictEqual([['/a /b']]);
@@ -45,7 +44,7 @@ test('mktemp gives a new path when it works and nothing when it fails', () => {
 		[`${made}/x`],
 	]);
 	expect(targets('if ! D=$(mktemp -d); then rm $D/x; fi')).toStrictEqual([
-		['/x'],
+		['/x', `${made}/x`],
 	]);
 	expect(targets('D=$(mktemp -d -p /b n.XXX) && rm $D')).toStrictEqual([
 		['/b/n.XXX'],
@@ -64,18 +63,113 @@ test('a loop is followed until nothing changes, or forgotten', () => {
 	]);
 	expect(
 		targets('D=/a; for i in 1 2; do D=/b; break; D=/c; done; rm $D'),
-	).toStrictEqual([['/a', '/b']]);
+	).toStrictEqual([['/a', '/b', '/c']]);
+});
+
+test('a variable is every value the command gives it anywhere', () => {
+	// What would skip or undo the last value, in one of the shells or in both.
+	for (const command of [
+		'D=/b; { D=/a; } < missing; rm "$D"',
+		'D=/a; while b; do while b; do D=/b; break 2; done; D=/a; done; rm "$D"',
+		'D=/a; while b; do D=/b; ls | break; D=/a; done; rm "$D"',
+		'D=/b; export D=/a > /nope/x; rm "$D"',
+		'D=/a; F=/b; F=$D; D=$F; rm "$D"',
+	]) {
+		const values = targets(command)[0];
+		expect(values?.includes('/b') ?? true, command).toBe(true);
+	}
+
+	for (const command of [
+		'f() { D=/b; local D=/a; }; D=/a; f; rm "$D"',
+		'D=/a; readonly D; rm "$D"',
+		'D=/a; read D < f; rm "$D"',
+		'D=/a; D+=/b; rm "$D"',
+		'D=/a; (( D = 1 )); rm "$D"',
+		'D=; case x in ${D:=/b}) :;; esac; rm "$D"',
+		'rm "$D"; D=/a',
+	])
+		expect(targets(command), command).toStrictEqual([null]);
+});
+
+test('a word that both shells read the same way is known, and no other', () => {
+	// An empty word is dropped, so the next one is the program.
+	expect(read('E=; $E rm x')[1]!.words.map(({spelled}) => spelled)).toEqual([
+		'rm',
+		'x',
+	]);
+	expect(targets('E=; if b; then E=x; fi; rm $E')).toStrictEqual([null]);
+	expect(targets('D=/a; Da=/b; rm $D{a,b}')).toStrictEqual([null]);
+	expect(targets("D='/a/*'; rm $D")).toStrictEqual([null]);
+	expect(targets('D=\'/a/*\'; rm "$D"')).toStrictEqual([['/a/*']]);
+	// bash sets D to /ax and then to /ay.
+	expect(targets('export D=/a{x,y}; rm "$D"')).toStrictEqual([null]);
+});
+
+test('nothing is known after what is not followed', () => {
+	for (const command of [
+		'. ./x.sh',
+		"eval 'D=/a'",
+		'jobs -x declare D=/b',
+		'mapfile -C f D < x',
+		'command cd /b',
+		'command eval D=/b',
+		'nocorrect D=/b',
+		'"$X" D=/b',
+		'pushd /b',
+		'break 2',
+		'exit x y',
+		'setopt cdablevars',
+		'export -f f',
+		'printf "$X" D /b',
+		'cd() { :; }; unset -f cd',
+	])
+		for (const after of ['rm "$D"', 'cd /a && rm "$D"']) {
+			const found = read(`D=/a; ${command}; ${after}`).findLast(
+				({words}) => words[0]?.spelled === 'rm',
+			);
+			expect(found!.words.at(-1)!.values, command).toBeNull();
+			expect(found!.cwd, command).toBeNull();
+		}
+});
+
+test('what a jump or a timed command skips is counted', () => {
+	expect(
+		targets(
+			'D=/a; for i in 1; do while :; do break 2; exit; done; done; rm "$D"',
+		),
+	).toStrictEqual([null]);
+	// zsh times it in a shell of its own.
+	expect(targets('time D=/a; rm "$D"')).toStrictEqual([null]);
+	expect(places('time cd /a; ls')).toStrictEqual(['/w', '/a']);
+});
+
+test('a command with a redirect may not have run', () => {
+	expect(places('cd /a < missing; ls')).toStrictEqual(['/a', '/w']);
+	expect(places('{ cd /a || exit; } < missing; ls')).toStrictEqual([
+		'/a',
+		'/w',
+	]);
+	expect(places('cd /a || exit > /nope/x; ls')).toStrictEqual(['/a', '/w']);
+	expect(places('cd /a >/dev/null 2>&1 && ls')).toStrictEqual(['/a']);
 });
 
 test('a function runs with what is set at each call', () => {
-	expect(targets('f() { rm $D; }; D=/a; f; D=/b; f')).toStrictEqual([
-		['/a'],
-		['/b'],
+	expect(targets('f() { rm $D/$E; }; D=/a; f; E=b; f')).toStrictEqual([
+		null,
+		['/a/b'],
 	]);
 	expect(targets('f() { D=/b; return; D=/c; }; D=/a; f; rm $D')).toStrictEqual([
-		['/a', '/b'],
+		['/b', '/a', '/c'],
 	]);
 	expect(targets('D=/a; f() { rm $D; }')).toStrictEqual([null]);
+	// Before its definition there is no f.
+	expect(places('f; ls; f() { cd /a; }')).toStrictEqual(['/w', '/a']);
+	// Another shell, or zsh itself, calls these with anything set.
+	for (const command of [
+		'f() { rm "$D"; }; D=/a; f; export -f f',
+		'TRAPZERR() { rm "$D"; }; D=/a; TRAPZERR',
+	])
+		expect(targets(command), command).toContainEqual(null);
 });
 
 test('a trap can run in every state from where it is set', () => {
@@ -89,7 +183,11 @@ test('a trap can run in every state from where it is set', () => {
 			"for i in 1 2; do D=$(mktemp -d) || exit; trap 'rm $D/x' EXIT; done",
 		),
 	).toStrictEqual([null]);
-	expect(targets("(D=/a; trap 'rm $D' EXIT); D=/b")).toStrictEqual([['/a']]);
+	expect(targets("(D=/a; trap 'rm $D' EXIT); D=/b")).toStrictEqual([
+		['/a', '/b'],
+	]);
+	// With functrace or errtrace a subshell runs these too.
+	expect(targets("D=/a; trap 'rm $D' ERR")).toStrictEqual([null]);
 });
 
 test('the directory is each one the shell may be in', () => {

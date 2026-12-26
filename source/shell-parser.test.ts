@@ -37,6 +37,18 @@ test('a syntax only one shell has, or that never ends, is refused', () => {
 		'echo $[1+1]',
 		'echo $((a) | (b))',
 		'echo "${x%\'}"',
+		// zsh reads each of these in its own way.
+		'rm "$~D"',
+		'rm $=D',
+		'rm <1-9>',
+		'rm dist/<->/x',
+		'rm $Dé',
+		'echo ${x:-{}; rm y; echo }',
+		'echo ${=x}',
+		// bash joins the lines first.
+		'D+\\\n=x',
+		// The bash of macOS and bash 5 read the subscript differently.
+		': ${B[a[0]]:=x}',
 		'echo $(cat <<EOF)\na\nEOF',
 		'( '.repeat(100) + 'a' + ')'.repeat(100),
 	]) {

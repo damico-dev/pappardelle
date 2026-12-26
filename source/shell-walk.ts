@@ -1,12 +1,22 @@
 // Follows a parsed shell command the way the shell runs it, to say which
 // commands it can run and what each word, variable and directory can be by
 // then. A value is every string it may be, or null where that isn't known.
-// Where paths meet (a branch that may not run, a loop, a pipe) the values of
-// each are kept, so what is known holds whichever way the command goes.
+//
+// Only what is written out here is followed. After anything else, such as a
+// builtin that isn't in shell-builtins.ts, a break that may leave more than its
+// loop or a program that can't be read, no variable and no directory is known.
+// A variable stands for every value the command gives it anywhere, so that no
+// mistake about the order things run in can hide one.
 
 import path from 'node:path';
 import {
-	DECLARES,
+	BUILTINS,
+	functionKey,
+	PRECOMMANDS,
+	setByBuiltin,
+	type Argument,
+} from './shell-builtins.ts';
+import {
 	parseShell,
 	scriptsOf,
 	UnreadableShell,
@@ -66,13 +76,16 @@ const MAX_VALUES = 64;
 const MAX_LOOP_PASSES = 4;
 const MAX_CALL_DEPTH = 8;
 const MAX_STEPS = 20_000;
+/** Readings after which a variable that keeps growing stops being known. */
+const MAX_READINGS = 4;
 
 type State = {
-	/** What the shell has set, where that is known. */
+	/**
+	 * The variables set on every way here, with what they were set to, and the
+	 * functions defined, by functionKey.
+	 */
 	variables: ReadonlyMap<string, readonly string[]>;
-	/** Variables that can no longer be followed: readonly, namerefs. */
-	unfollowed: ReadonlySet<string>;
-	/** Whether something unread, such as a sourced file, can set any variable. */
+	/** Whether something that isn't followed ran: nothing is known from here. */
 	lost: boolean;
 	cwd: Values;
 };
@@ -105,7 +118,6 @@ function joinTwo(left: State, right: State): State {
 
 	return {
 		variables,
-		unfollowed: new Set([...left.unfollowed, ...right.unfollowed]),
 		lost: left.lost || right.lost,
 		cwd: union(left.cwd, right.cwd),
 	};
@@ -121,7 +133,6 @@ function same(left: State, right: State): boolean {
 	return (
 		left.lost === right.lost &&
 		equal(left.cwd, right.cwd) &&
-		left.unfollowed.size === right.unfollowed.size &&
 		left.variables.size === right.variables.size &&
 		[...left.variables].every(([name, values]) =>
 			equal(values, right.variables.get(name) ?? null),
@@ -129,18 +140,11 @@ function same(left: State, right: State): boolean {
 	);
 }
 
-function assign(state: State, name: string, values: Values): State {
+/** Without some names, which may have been set to anything by now. */
+function without(state: State, names: Iterable<string>): State {
 	const variables = new Map(state.variables);
-	if (values && !state.lost && !state.unfollowed.has(name))
-		variables.set(name, values);
-	else variables.delete(name);
+	for (const name of names) variables.delete(name);
 	return {...state, variables};
-}
-
-function forget(state: State, names: Iterable<string>): State {
-	let left = state;
-	for (const name of names) left = assign(left, name, null);
-	return left;
 }
 
 const loseAll = (state: State): State => ({
@@ -172,47 +176,9 @@ function expandBraces(text: string, most: number): string[] | null {
 // Characters a bare word may hold and still be read here. Anything else
 // ([ ] classes, ~, zsh glob operators) isn't followed.
 const PLAIN_BARE = /^[\w./@%+=:,*?{}-]*$/;
+// What an unquoted variable may hold for bash and zsh to read it the same way.
+const PLAIN_VALUE = /^[\w./@%+=:,-]*$/;
 
-// Builtins that set the variables named in their arguments. The zsh ones
-// come with its modules.
-const SETS_ARGUMENTS = new Set([
-	'read',
-	'mapfile',
-	'readarray',
-	'unset',
-	'getopts',
-	'let',
-	'getln',
-	'vared',
-	'zparseopts',
-	'zstyle',
-	'zformat',
-	'strftime',
-	'sysread',
-	'zstat',
-	'zselect',
-	'integer',
-	'float',
-	'private',
-]);
-/** Builtins that set a variable only through the option given. */
-const SETS_BY_OPTION = new Map([
-	['printf', /^-v/],
-	['print', /^-\w*v/],
-	['wait', /^-\w*p/],
-	['set', /^[-+]A/],
-	['compgen', /^-V/],
-	['stat', /^-[AH]/],
-]);
-/** Words before a command that leave it the shell's own to run. */
-const PRECOMMANDS = new Set([
-	'command',
-	'builtin',
-	'noglob',
-	'nocorrect',
-	'-',
-	'exec',
-]);
 /** The index of the program, past any precommand and its options. */
 function programAt(words: ReadonlyArray<string | null>): number {
 	let at = 0;
@@ -224,7 +190,13 @@ function programAt(words: ReadonlyArray<string | null>): number {
 	return at;
 }
 
-const MOVES = new Set(['cd', 'chdir', 'pushd', 'popd']);
+const MOVES = new Set(['cd', 'chdir']);
+/** Builtins that run text, which one that isn't theirs would hide. */
+const RUNS_TEXT = new Set([...PRECOMMANDS, 'eval', 'source', '.', 'trap']);
+/** Signals of a trap that may run between any two commands, or in a subshell. */
+const RUNS_ANYWHERE = /^(?:SIG)?(?:DEBUG|ERR|RETURN|ZERR)$/;
+/** A program's name that zsh would take for an assignment: Dé=x. */
+const LIKE_ASSIGNMENT = /^[\p{L}_][^\s=/]*=/u;
 /** Precommands that leave a function's name to the function. */
 const KEEPS_FUNCTIONS = new Set(['noglob', 'nocorrect', '-']);
 /** Variables the shell sets itself, whatever the command gave them. */
@@ -256,26 +228,6 @@ const HOOK =
 	/^(?:TRAP[A-Z]\w*|chpwd|periodic|precmd|preexec|zshaddhistory|zshexit|command_not_found_handler?)$/;
 /** zsh modules that add neither a way to write files nor a program's name. */
 const PLAIN_MODULE = /^zsh\/(?:datetime|mathfunc|zselect)$/;
-// Shell options that change neither what a word expands to beyond what is
-// followed here nor which variables are set.
-const PLAIN_OPTIONS = new Set([
-	'allexport',
-	'errexit',
-	'errtrace',
-	'functrace',
-	'noclobber',
-	'nounset',
-	'pipefail',
-	'verbose',
-	'xtrace',
-	'extglob',
-	'failglob',
-	'globstar',
-	'inherit_errexit',
-	'lastpipe',
-	'nullglob',
-	'shwordsplit',
-]);
 const isText = (word: Word) => word.parts.every(part => part.kind === 'text');
 
 const textOf = (word: Word): string | null =>
@@ -390,7 +342,7 @@ function changesIn(node: ShellNode, before?: Changes): Changes {
 		const at = programAt(texts);
 		const program = texts[at] ?? '';
 		const byBuiltin = setByBuiltin(program, texts.slice(at + 1));
-		set.push(...(byBuiltin ?? []));
+		set.push(...(byBuiltin ?? []).filter(name => !name.endsWith('()')));
 		const unread = ['eval', 'source', '.'].includes(program);
 		changes.all ||= unread || byBuiltin === null;
 		changes.moves ||= unread || MOVES.has(program);
@@ -431,56 +383,54 @@ const leaves = (args: readonly ExpandedWord[]): boolean =>
 		(/^"?\$\?"?$/.test(args[0]!.source) ||
 			(args[0]!.values?.every(value => /^\d+$/.test(value)) ?? false)));
 
-/** Whether an option may have the name of a variable joined to it. */
-const joinsName = (program: string, option: string): boolean =>
-	/^-\w*[Aapv]\w/.test(option) &&
-	!DECLARES.has(program) &&
-	!/^-[Eenrs]+[Aadinptuv]?$/.test(option);
-
 /**
- * The variables a builtin sets by the names in its arguments, null `args`
- * being words that aren't known. Null when it can set any variable.
+ * Whether a redirect may fail, and its command then not run. Those that only
+ * send output on to where it already goes can't.
  */
-function setByBuiltin(
-	program: string,
-	args: ReadonlyArray<string | null>,
-): string[] | null {
-	const option = SETS_BY_OPTION.get(program);
-	const declares = DECLARES.has(program);
-	if (
-		!SETS_ARGUMENTS.has(program) &&
-		!declares &&
-		!(option && args.some(arg => arg !== null && option.test(arg)))
-	)
-		return [];
-	const names = args.flatMap(arg => {
-		if (arg === null) return [null];
-		if (program === 'let') return arg.match(/[A-Za-z_]\w*/g) ?? [];
-		// read -aB sets B, but -vB is printf's.
-		if (arg.startsWith('-'))
-			return /^-v[A-Za-z_]\w*$/.test(arg)
-				? [arg.slice(2)]
-				: joinsName(program, arg)
-					? [null]
-					: [];
-		// NAME, NAME=value and NAME[1]; A{B,C}=x is two of them.
-		if (/^[A-Za-z_][^\s=[]*\{/.test(arg)) return [null];
-		return /^([A-Za-z_]\w*)/.exec(arg)?.slice(1, 2) ?? [];
-	});
-	// printf -v D "$x" and read D < "$x" name what they set.
-	const known = names.filter(name => name !== null);
-	const mayNameAny = option
-		? args[args.findIndex(arg => arg !== null && option.test(arg)) + 1] ===
-				null ||
-			args.some(
-				arg => arg !== null && !arg.startsWith('-v') && joinsName(program, arg),
-			)
-		: names.length > known.length;
-	return mayNameAny ? null : known;
+const mayFail = ({op, target}: Redirect): boolean =>
+	!op.startsWith('<<') && !/^(?:[12-]|\/dev\/null)$/.test(target.source);
+
+/** Whether some of a word is quoted, so that the shell keeps it when empty. */
+const isKept = ({parts}: Word): boolean =>
+	parts.some(
+		part => part.kind === 'process' || part.kind === 'opaque' || part.quoted,
+	);
+
+/** Whether a program's name may turn out to be a builtin or a function. */
+function mayBeBuiltin({values, several, spelled}: ExpandedWord): boolean {
+	// "$D/bin/x" is a file whatever $D is.
+	return values === null
+		? several || !spelled.includes('/')
+		: values.length > 1 && values.some(value => !value.includes('/'));
 }
 
 /** How the last $(…) of an assignment ended, where that decides the path. */
 type Ended = 'ok' | 'failed' | 'either';
+
+/** Every value the command gives each variable, wherever it does. */
+class GivenValues {
+	/** Whether a value was added since this was last false. */
+	grew = false;
+	/** Whether a variable that gets another value stops being known. */
+	settles = false;
+	private readonly values = new Map<string, Values>();
+
+	add(name: string, values: Values) {
+		const known = this.values.has(name) ? this.values.get(name)! : [];
+		const all = union(known, values);
+		if (known === null || all?.length === known.length) {
+			if (!this.values.has(name)) this.values.set(name, known);
+			return;
+		}
+
+		this.values.set(name, this.settles ? null : all);
+		this.grew = true;
+	}
+
+	of(name: string): Values {
+		return this.values.get(name) ?? null;
+	}
+}
 
 class Walker {
 	readonly invocations: Invocation[] = [];
@@ -510,12 +460,19 @@ class Walker {
 	private breaks: State[] | null = null;
 	/** The states a return leaves the function with. */
 	private returns: State[] | null = null;
+	/** The breaks and returns of every loop and function it is in. */
+	private readonly ways: State[][] = [];
+	/** Whether it is in a pipe, whose last command zsh runs in the shell itself. */
+	private piped = false;
+	/** Whether another shell, or something not followed, may call a function. */
+	private exposed = false;
 	private calls = 0;
 	private steps = 0;
 
 	constructor(
 		command: string,
 		private readonly options: WalkOptions,
+		private readonly given: GivenValues,
 	) {
 		this.fed = options.fed ?? false;
 		const text = unquoted(command);
@@ -527,19 +484,22 @@ class Walker {
 	walk(script: Script) {
 		for (const {node} of script) this.collect(node);
 
-		const start: State = {
+		const known: State = {
 			variables: new Map(),
-			unfollowed: new Set(),
 			lost: false,
 			cwd: this.options.cwd,
 		};
+		// unset -f brings back the builtin a function replaces.
+		const start = [...this.functions.keys()].some(name => BUILTINS.has(name))
+			? loseAll(known)
+			: known;
 		const {ok, failed} = this.isolated(() => this.script(script, start));
 		// One that is never called may still run some other way, such as from a
 		// hook, so its body is read with only what it sets itself known.
 		const end = join(ok, failed) ?? loseAll(start);
 		const later: State = {...end, variables: new Map(), cwd: null};
 		for (const [name, definitions] of this.functions)
-			if (!this.called.has(name))
+			if (this.exposed || HOOK.test(name) || !this.called.has(name))
 				for (const {body} of definitions)
 					this.isolated(() => this.inCall(() => this.node(body, later)));
 		for (const [name, definitions] of this.functions)
@@ -571,11 +531,15 @@ class Walker {
 
 	/** The functions and heredocs in a script, however deep. */
 	private collect(node: ShellNode, nested = false) {
-		if (node.kind === 'function')
+		if (node.kind === 'function') {
+			if (RUNS_TEXT.has(node.name) || (nested && BUILTINS.has(node.name)))
+				throw new UnreadableShell(`a function named ${node.name}`);
 			this.functions.set(node.name, [
 				...(this.functions.get(node.name) ?? []),
 				node,
 			]);
+		}
+
 		const {nodes, words} = insideOf(node);
 		const redirects =
 			node.kind === 'simple' || node.kind === 'redirected'
@@ -661,6 +625,7 @@ class Walker {
 				let after: State | null = state;
 				for (const [index, each] of node.nodes.entries()) {
 					const outcome = this.isolated(() => {
+						this.piped = true;
 						this.fed ||= index > 0;
 						return this.node(each, state);
 					});
@@ -705,7 +670,9 @@ class Walker {
 				const outcome = this.node(node.node, before);
 				this.fed = fed;
 				this.reads = reads;
-				return outcome;
+				return node.redirects.some(redirect => mayFail(redirect))
+					? {ok: outcome.ok, failed: join(outcome.failed, before)}
+					: outcome;
 			}
 
 			case 'if': {
@@ -737,17 +704,26 @@ class Walker {
 						(all, word) => union(all, literalValues(word)),
 						[],
 					) ?? null;
-				const before = forget(state, setByExpanding(node.words ?? []));
+				const before = this.forget(state, setByExpanding(node.words ?? []));
 				return this.repeated(before, head => {
-					const body = this.script(node.body, assign(head, node.name, values));
+					const body = this.script(
+						node.body,
+						this.assign(head, node.name, values),
+					);
 					return {next: join(body.ok, body.failed), done: head};
 				});
 			}
 
 			case 'case': {
 				this.compares([node.subject], state);
-				let after = forget(state, setByExpanding([node.subject]));
-				const before = after;
+				const before = this.forget(
+					state,
+					setByExpanding([
+						node.subject,
+						...node.branches.flatMap(({patterns}) => patterns),
+					]),
+				);
+				let after = before;
 				let falls: State | null = null;
 				for (const {patterns, body, continues} of node.branches) {
 					this.compares(patterns, before);
@@ -762,7 +738,7 @@ class Walker {
 
 			case 'test': {
 				this.compares(node.words, state);
-				return either(forget(state, setByExpanding(node.words)));
+				return either(this.forget(state, setByExpanding(node.words)));
 			}
 
 			case 'function': {
@@ -770,7 +746,7 @@ class Walker {
 				const changes = changesIn(node.body);
 				const after = changes.all
 					? loseAll(state)
-					: forget(state, changes.names);
+					: this.define(without(state, changes.names), node.name);
 				return {
 					ok: changes.moves ? {...after, cwd: null} : after,
 					failed: null,
@@ -787,6 +763,7 @@ class Walker {
 		const outer = this.breaks;
 		const breaks: State[] = [];
 		this.breaks = breaks;
+		this.ways.push(breaks);
 		let head = start;
 		let done: State | null = null;
 		for (let index = 0; ; index++) {
@@ -800,6 +777,7 @@ class Walker {
 		}
 
 		this.breaks = outer;
+		this.ways.pop();
 		return either(done);
 	}
 
@@ -808,7 +786,7 @@ class Walker {
 	 * own traps, and then reads those.
 	 */
 	private isolated(run: () => Outcome): Outcome {
-		const {breaks, returns, traps, fed} = this;
+		const {breaks, returns, traps, fed, piped} = this;
 		this.breaks = null;
 		this.returns = null;
 		this.traps = new Map();
@@ -819,6 +797,7 @@ class Walker {
 		this.returns = returns;
 		this.traps = traps;
 		this.fed = fed;
+		this.piped = piped;
 		return outcome;
 	}
 
@@ -829,7 +808,9 @@ class Walker {
 		const returned: State[] = [];
 		this.breaks = null;
 		this.returns = returned;
+		this.ways.push(returned);
 		const {ok, failed} = run();
+		this.ways.pop();
 		this.breaks = breaks;
 		this.returns = returns;
 		this.calls--;
@@ -864,7 +845,7 @@ class Walker {
 			parts: body,
 		}));
 		this.expansions([...targets, ...bodies], state);
-		const after = forget(state, setByExpanding([...targets, ...bodies]));
+		const after = this.forget(state, setByExpanding([...targets, ...bodies]));
 		if (redirects.length > 0)
 			this.invocations.push({
 				words: [],
@@ -887,9 +868,16 @@ class Walker {
 		this.expansions([...values, ...node.words], start);
 		const state = this.redirects(
 			node.redirects,
-			forget(start, setByExpanding([...values, ...node.words])),
+			this.forget(start, setByExpanding([...values, ...node.words])),
 		);
-		const words = node.words.map(word => this.expand(word, state));
+		const expanded = node.words
+			.map(word => ({written: word, word: this.expand(word, state)}))
+			// The shell drops an unquoted word that is empty: E=; $E rm x runs rm.
+			.filter(
+				({written, word}) =>
+					isKept(written) || word.values?.length !== 1 || word.values[0] !== '',
+			);
+		const words = expanded.map(({word}) => word);
 		this.invocations.push({
 			words,
 			assigns: node.assignments.map(({name, value}) => ({
@@ -902,17 +890,74 @@ class Walker {
 			fed: this.fed || node.redirects.some(redirect => feeds(redirect)),
 			reads: this.reads || node.redirects.some(({op}) => op === '<'),
 		});
-		if (words.length === 0) return this.assignments(node, state);
+		const outcome =
+			node.words.length === 0
+				? this.assignments(node, state)
+				: this.command(node, expanded, state);
+		return node.redirects.some(redirect => mayFail(redirect))
+			? {ok: outcome.ok, failed: join(outcome.failed, state)}
+			: outcome;
+	}
+
+	/** What a program, a function or a builtin leaves behind. */
+	private command(
+		node: SimpleCommand,
+		expanded: ReadonlyArray<{written: Word; word: ExpandedWord}>,
+		state: State,
+	): Outcome {
 		// D=x f sets D for f, and in some shells after it.
 		const inner = this.assignAll(node, state);
 		const names = node.assignments.map(({name}) => name);
-		const outcome = this.shellsOwn(node.words, words, inner, names.length > 0);
+		const outcome = this.shellsOwn(
+			expanded.map(({written}) => written),
+			expanded.map(({word}) => word),
+			inner,
+			names.length > 0,
+		);
 		return names.length === 0
 			? outcome
 			: {
-					ok: outcome.ok && forget(outcome.ok, names),
-					failed: outcome.failed && forget(outcome.failed, names),
+					ok: outcome.ok && without(outcome.ok, names),
+					failed: outcome.failed && without(outcome.failed, names),
 				};
+	}
+
+	private assign(
+		state: State,
+		name: string,
+		values: Values,
+		/** What it stands for elsewhere, when that isn't all of `values`. */
+		given = values,
+	): State {
+		this.given.add(name, given);
+		if (!values || state.lost) return without(state, [name]);
+		return {
+			...state,
+			variables: new Map([...state.variables, [name, values]]),
+		};
+	}
+
+	private define(state: State, name: string): State {
+		return this.assign(state, functionKey(name), ['']);
+	}
+
+	/** After `names` are set to what isn't known. */
+	private forget(state: State, names: readonly string[]): State {
+		for (const name of names) this.given.add(name, null);
+		return without(state, names);
+	}
+
+	/** Goes on with nothing known, after what isn't followed. */
+	private lose(state: State): Outcome {
+		this.exposed = true;
+		return either(loseAll(state));
+	}
+
+	/** The same for a break or a return that may leave any loop or function. */
+	private leaveSomewhere(state: State): Outcome {
+		const lost = loseAll(state);
+		for (const way of this.ways) way.push(lost);
+		return either(lost);
 	}
 
 	private assignAll(
@@ -921,12 +966,18 @@ class Walker {
 		substitution?: Ended,
 	): State {
 		let after = state;
-		for (const each of assignments)
-			after = assign(
+		for (const each of assignments) {
+			const values = this.assigned(each, after, substitution);
+			// Whether $(mktemp) failed is known where it is used.
+			const made = each.value.parts.some(part => part.kind === 'substitution');
+			after = this.assign(
 				after,
 				each.name,
-				this.assigned(each, after, substitution),
+				values,
+				made ? (values?.filter(value => value !== '') ?? null) : values,
 			);
+		}
+
 		return after;
 	}
 
@@ -938,11 +989,7 @@ class Walker {
 		const after = (substitution: Ended) =>
 			this.assignAll(node, state, substitution);
 		// It fails only when the last $(…) in it does.
-		if (runs.length === 0)
-			return {
-				ok: after('either'),
-				failed: node.redirects.length > 0 ? state : null,
-			};
+		if (runs.length === 0) return {ok: after('either'), failed: null};
 		if (runs.length === 1) return {ok: after('ok'), failed: after('failed')};
 		return either(after('either'));
 	}
@@ -957,7 +1004,6 @@ class Walker {
 			: this.expand(value, state, {assigns: true, substitution}).values;
 	}
 
-	/** What a function, or a builtin that changes the shell, leaves behind. */
 	private shellsOwn(
 		written: readonly Word[],
 		words: readonly ExpandedWord[],
@@ -965,10 +1011,19 @@ class Walker {
 		prefixed: boolean,
 	): Outcome {
 		const at = programAt(words.map(({spelled}) => spelled));
-		const program = words[at]?.spelled ?? '';
+		const [first] = words.slice(at);
+		if (!first) return either(state);
+		const program = first.spelled;
+		if (
+			mayBeBuiltin(first) ||
+			LIKE_ASSIGNMENT.test(program) ||
+			// After a pipe only zsh takes it for its keyword.
+			program === 'time'
+		)
+			return this.lose(state);
 		const args = words.slice(at + 1);
 		const argWords = written.slice(at + 1);
-		const texts = args.map(({values}) =>
+		const texts: Argument[] = args.map(({values}) =>
 			values?.length === 1 ? values[0]! : null,
 		);
 
@@ -978,7 +1033,10 @@ class Walker {
 			words.slice(0, at).every(({spelled}) => KEEPS_FUNCTIONS.has(spelled))
 		) {
 			this.called.add(program);
-			let after = either(state);
+			// Before its definition, or after an unset -f, it isn't there.
+			let after: Outcome = state.variables.has(functionKey(program))
+				? {ok: null, failed: null}
+				: either(state);
 			for (const {body} of definitions) {
 				const outcome = this.inCall(() => this.node(body, state));
 				after = {
@@ -990,34 +1048,33 @@ class Walker {
 			return after;
 		}
 
+		// zsh looks for a program where there is a command or a noglob.
+		if (at > 0 && BUILTINS.has(program)) return this.lose(state);
+
 		switch (program) {
 			case 'cd':
 			case 'chdir': {
-				const cwd = prefixed ? null : this.moved(argWords, state.cwd);
+				const cwd = prefixed ? null : this.moved(argWords, state);
 				return {ok: {...state, cwd}, failed: state};
 			}
 
-			case 'pushd':
-			case 'popd': {
-				return either({...state, cwd: null});
-			}
-
 			case 'exit': {
-				return either(leaves(args) ? null : state);
+				return leaves(args) ? either(null) : this.lose(state);
 			}
 
 			case 'return': {
 				// Outside a function bash reports an error and goes on.
-				if (!this.returns) return either(state);
+				if (!this.returns || !leaves(args)) return this.leaveSomewhere(state);
 				this.returns.push(state);
-				return either(leaves(args) ? null : state);
+				return either(null);
 			}
 
 			case 'break':
 			case 'continue': {
-				if (!this.breaks) return either(state);
+				// break 2, or one in a function or a pipe, may leave another loop.
+				if (!this.breaks || args.length > 0) return this.leaveSomewhere(state);
 				this.breaks.push(state);
-				return either(leaves(args) ? null : state);
+				return either(null);
 			}
 
 			case 'eval': {
@@ -1026,17 +1083,20 @@ class Walker {
 				const script = args.map(arg => scriptIn(arg));
 				if (script.includes(null) || texts.includes(null))
 					throw new UnreadableShell("an eval of words that aren't known");
-				return this.script(this.parsed(script.join(' ')), state);
+				const after = this.script(this.parsed(script.join(' ')), state);
+				return {
+					ok: after.ok && loseAll(after.ok),
+					failed: after.failed && loseAll(after.failed),
+				};
 			}
 
 			case 'source':
 			case '.': {
-				return either(loseAll(state));
+				return this.lose(state);
 			}
 
 			case 'trap': {
-				this.trap(args, state);
-				return either(state);
+				return this.trap(args, state);
 			}
 
 			case 'autoload':
@@ -1045,7 +1105,7 @@ class Walker {
 					throw new UnreadableShell(
 						`${program} changes what a later word runs`,
 					);
-				return either(state);
+				break;
 			}
 
 			case 'alias':
@@ -1060,45 +1120,22 @@ class Walker {
 					throw new UnreadableShell(
 						`${program} changes what a later word runs`,
 					);
-				return either(state);
-			}
-
-			case 'setopt':
-			case 'unsetopt':
-			case 'shopt':
-			case 'emulate':
-			case 'set': {
-				if (!keepsMeaning(program, texts)) return either(loseAll(state));
 				break;
 			}
 
 			default:
 		}
 
-		if (DECLARES.has(program))
-			return either(this.declared(program, argWords, state));
+		// Only a plain export leaves a variable that is followed.
+		if (program === 'export' && !texts.some(text => text?.startsWith('-')))
+			return either(this.exported(argWords, state));
 		const set = setByBuiltin(program, texts);
-		return either(set ? forget(state, set) : loseAll(state));
+		return set ? either(this.forget(state, set)) : this.lose(state);
 	}
 
-	private declared(
-		program: string,
-		args: readonly Word[],
-		start: State,
-	): State {
-		// -x and -g leave a plain variable. -n makes one stand for another,
-		// -i, -l and -u change what is stored, and -r keeps what is there.
-		const options = args.filter(({source}) => /^[-+]/.test(source));
-		const plain = options.every(({source}) => /^-[xgp]+$/.test(source));
-		if (
-			options.some(
-				({source}) => !/^[-+]\w+$/.test(source) || source.includes('n'),
-			)
-		)
-			return loseAll(start);
+	private exported(args: readonly Word[], start: State): State {
 		let state = start;
 		for (const word of args) {
-			if (options.includes(word)) continue;
 			const [first, ...rest] = word.parts;
 			const assigns =
 				first?.kind === 'text' && !first.quoted
@@ -1108,27 +1145,25 @@ class Walker {
 			// export A{B,C}=x sets two of them.
 			if (text && /^[A-Za-z_][^=[]*\{/.test(text))
 				throw new UnreadableShell("a variable whose name can't be read");
-			const name = assigns?.[1] ?? text?.match(/^[A-Za-z_]\w*/)?.[0];
-			// export $(…) can set anything.
-			if (!name) return loseAll(state);
-			if (!plain || program === 'readonly')
-				state = {...state, unfollowed: new Set([...state.unfollowed, name])};
 			if (assigns) {
 				const value: Word = {
 					...word,
 					parts: [{kind: 'text', text: assigns[2]!, quoted: false}, ...rest],
 				};
-				state = assign(
+				const name = assigns[1]!;
+				// bash makes export D=/ax D=/ay of D=/a{x,y}, and reads a glob.
+				const isWord = word.parts.every(
+					part =>
+						part.kind !== 'text' || part.quoted || !/[*?{]/.test(part.text),
+				);
+				state = this.assign(
 					state,
 					name,
-					this.assigned({name, partial: false, value}, state),
+					isWord ? this.assigned({name, partial: false, value}, state) : null,
 				);
-			} else if (
-				program !== 'export' ||
-				textOf(word) !== name ||
-				state.unfollowed.has(name)
-			) {
-				state = assign(state, name, null);
+			} else if (!text || !/^[A-Za-z_]\w*$/.test(text)) {
+				// export $(…) can set anything.
+				return loseAll(state);
 			}
 		}
 
@@ -1136,10 +1171,12 @@ class Walker {
 	}
 
 	/** Where `cd` goes, when that is a path written out in full. */
-	private moved(args: readonly Word[], cwd: Values): Values {
+	private moved(args: readonly Word[], state: State): Values {
 		const target = args.length === 1 ? textOf(args[0]!) : null;
 		if (
 			!target ||
+			// A shell with other rules may be reading this by now.
+			state.lost ||
 			this.mentionsCdpath ||
 			!PLAIN_BARE.test(
 				args[0]!.source.replaceAll(/["']/g, '').replaceAll(' ', ''),
@@ -1151,14 +1188,15 @@ class Walker {
 		)
 			return null;
 		if (target.startsWith('/')) return [path.posix.normalize(target)];
-		return cwd?.map(from => path.posix.join(from, target)) ?? null;
+		return state.cwd?.map(from => path.posix.join(from, target)) ?? null;
 	}
 
 	/** Keeps the command a trap runs, to read once its shell ends. */
-	private trap(args: readonly ExpandedWord[], state: State) {
+	private trap(args: readonly ExpandedWord[], state: State): Outcome {
 		const [first, ...signals] =
 			args[0]?.spelled === '--' ? args.slice(1) : args;
-		if (!first || first.spelled.startsWith('-') || signals.length === 0) return;
+		if (!first || first.spelled.startsWith('-') || signals.length === 0)
+			return either(state);
 		const scripts = scriptsIn(first);
 		if (scripts === null)
 			throw new UnreadableShell("a trap on words that aren't known");
@@ -1169,8 +1207,19 @@ class Walker {
 			signals.some(({spelled}) => !/^(?:(?:SIG)?EXIT|0)$/.test(spelled))
 		)
 			this.interrupts.push(...parsed.map(({node}) => node));
+		const anywhere = signals.some(
+			({spelled, values}) => !values || RUNS_ANYWHERE.test(spelled),
+		);
 		for (const script of scripts)
-			this.traps.set(script, join(this.traps.get(script) ?? null, state)!);
+			this.traps.set(
+				script,
+				join(
+					this.traps.get(script) ?? null,
+					anywhere ? loseAll(state) : state,
+				)!,
+			);
+		// zsh keeps one set at the end of a pipe for the whole shell.
+		return this.piped ? this.lose(state) : either(state);
 	}
 
 	private expand(
@@ -1193,7 +1242,8 @@ class Walker {
 		for (const [index, part] of word.parts.entries()) {
 			switch (part.kind) {
 				case 'text': {
-					const plain = part.quoted || PLAIN_BARE.test(part.text);
+					const isTest = part.text === '[';
+					const plain = part.quoted || isTest || PLAIN_BARE.test(part.text);
 					// =rm is the path of rm in zsh.
 					const zshPath =
 						index === 0 &&
@@ -1207,7 +1257,7 @@ class Walker {
 								? [part.text]
 								: expandBraces(part.text, MAX_VALUES),
 					);
-					several ||= !part.quoted && /[{*?[]/.test(part.text);
+					several ||= !part.quoted && !isTest && /[{*?[]/.test(part.text);
 					spelled += part.text;
 					break;
 				}
@@ -1242,6 +1292,20 @@ class Walker {
 			}
 		}
 
+		if (!assigns && !isKept(word)) {
+			// The shell drops the word when it is empty, and only then.
+			const mayBeEmpty = values?.includes('') && values.some(Boolean);
+			// bash makes $Da $Db of $D{a,b}.
+			const names = word.parts.some(part => part.kind === 'parameter');
+			const lists = word.parts.some(
+				part => part.kind === 'text' && part.text.includes('{'),
+			);
+			if (mayBeEmpty || (names && lists)) {
+				values = null;
+				several = true;
+			}
+		}
+
 		return {
 			source: word.source,
 			spelled,
@@ -1258,10 +1322,11 @@ class Walker {
 		state: State,
 		assigns: boolean,
 	): Values {
-		const values = state.variables.get(name) ?? null;
+		const here = state.variables.get(name) ?? null;
+		const values = union(here, this.given.of(name));
 		if (!values || this.splitsAnywhere || setByShell(name)) return null;
-		// bash splits an unquoted value on whitespace; zsh doesn't.
-		return !quoted && !assigns && values.some(value => /\s/.test(value))
+		// bash splits an unquoted value and reads its globs; zsh doesn't.
+		return !quoted && !assigns && values.some(value => !PLAIN_VALUE.test(value))
 			? null
 			: values;
 	}
@@ -1346,7 +1411,6 @@ class Walker {
 
 const EMPTY: State = {
 	variables: new Map(),
-	unfollowed: new Set(),
 	lost: false,
 	cwd: null,
 };
@@ -1386,31 +1450,6 @@ function scriptIn(word: ExpandedWord): string | null {
 	return scripts?.length === 1 ? scripts[0]! : null;
 }
 
-function keepsMeaning(program: string, args: ReadonlyArray<string | null>) {
-	if (program === 'emulate') return false;
-	if (program !== 'set')
-		return args.every(
-			arg =>
-				arg !== null &&
-				(/^-[squ]+$/.test(arg) ||
-					PLAIN_OPTIONS.has(arg.toLowerCase().replaceAll('_', '')) ||
-					PLAIN_OPTIONS.has(arg)),
-		);
-	// Past -- or a first word, they are the positional parameters.
-	for (let index = 0; index < args.length; index++) {
-		const arg = args[index];
-		if (arg === '--') return true;
-		if (arg === null) return index > 0;
-		if (!/^[-+]/.test(arg!)) return true;
-		// zsh's -T is cdablevars.
-		if (!/^[-+][aefhuvxCEo]+$/.test(arg!)) return false;
-		if (arg!.includes('o') && !PLAIN_OPTIONS.has(args[++index] ?? ''))
-			return false;
-	}
-
-	return true;
-}
-
 /** `nested`: whether it is in the text of an eval or a trap. */
 export type Heredoc = {text: string; nested: boolean};
 
@@ -1438,8 +1477,18 @@ export type Reading =
  */
 export function invocationsOf(command: string, options: WalkOptions): Reading {
 	try {
-		const walker = new Walker(command, options);
-		walker.walk(parseShell(command));
+		const script = parseShell(command);
+		const given = new GivenValues();
+		let walker = new Walker(command, options, given);
+		walker.walk(script);
+		// Again, until every value a variable is given is known from the start.
+		for (let reading = 1; given.grew; reading++) {
+			given.grew = false;
+			given.settles = reading >= MAX_READINGS;
+			walker = new Walker(command, options, given);
+			walker.walk(script);
+		}
+
 		return {
 			kind: 'read',
 			invocations: walker.invocations,

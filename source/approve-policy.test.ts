@@ -2429,3 +2429,71 @@ test("shapes the walk could follow, and a copy over the user's own settings, sta
 		expect(await approved(command), command).toBe(true);
 	}
 });
+
+test('a command one shell reads another way, or the walk does not follow, holds', async () => {
+	for (const command of [
+		// An empty word is dropped, so the next word is the command.
+		'E=; $E cd /home/u; rm -rf x',
+		'D=; find $D -delete',
+		'E=; tmux -S /tmp/q-a/s $E -S /tmp/tmux-1000/default kill-server',
+		// Nothing is known after a function named like a builtin.
+		'cd /home/u; rm -rf x; cd() { :; }',
+		// A failed redirect skips the whole command.
+		'cd /home/u; { cd /tmp/q-a || exit; } < missing; rm -rf x',
+		'D=/home/u; export D=/tmp/q-a > /nope/y; rm -rf "$D"',
+		// Jumps, scopes and traps.
+		'D=/tmp/q-a; while :; do while :; do D=/home/u; break 2; done; D=/tmp/q-a; done; rm -rf "$D"',
+		'D=/tmp/q-a; while :; do D=/home/u; ls | break; D=/tmp/q-a; done; rm -rf "$D"',
+		'f() { D=/home/u; local D=/tmp/q-a; }; D=/tmp/q-a; f; rm -rf "$D"',
+		'TRAPZERR() { rm -rf "$D"; }; D=/tmp/q-a; TRAPZERR; (D=/home/u; false)',
+		'cd /tmp/q-a; f() { rm -rf x; }; f; export -f f; cd /home/u; bash -c f',
+		// zsh runs a command after "command", and bash the builtin.
+		'cd /home/u; command cd /tmp/q-a && rm -rf x',
+		'D=/tmp/q-a; nocorrect D=/home/u; rm -rf "$D"',
+		// Expansions only one of them has.
+		'D=/home/u; rm -rf "$~D"',
+		'rm -rf dist/<->/../../../STA-2',
+		'D=/tmp/q-a/; Dé=/home/u; rm -rf "$Dé"',
+		'D=/tmp/q-a/x; Da=/home/u; rm -rf $D{a,b}',
+		'cd /home/u; echo ${X:-{} ; cd /tmp/q-a || exit ; echo } ; rm -rf x',
+		'F=/tmp/q-a/x; F=/home/u/.pappardelle/y > $F',
+		'D=; case x in ${D:=/home/u}) :;; esac; rm -rf "$D"',
+		'S=/tmp/q-a/s; printf {-v,S} /tmp/tmux-1000/default; tmux -S "$S" kill-server',
+		'S=/tmp/q-a/s; S+\\\n=/../../../tmp/tmux-1000/default; tmux -S "$S" kill-server',
+	]) {
+		expect(await approved(command), command).toBe(false);
+	}
+});
+
+test('a quoted kill that a shell, an editor or tmux may run holds', async () => {
+	for (const command of [
+		"GIT_EDITOR=sh git commit -e -m 'tmux kill-server'",
+		"git commit -m 'tmux kill-server'; bash -c 'git log -1 --format=%B > x; sh x'",
+		"git commit -m 'tmux kill-server'; git log -1 --format=%B --output=x.sh; sh x.sh",
+		"exec < <(git log -1 --grep 'tmux kill-server' --format=%B); bash",
+		'read x < f; case $x in kill-server) tmux ls \\; $x;; esac',
+	]) {
+		expect(await approved(command), command).toBe(false);
+	}
+
+	expect(await approved("git commit -m 'tmux kill-server'; git log -1")).toBe(
+		true,
+	);
+});
+
+test('a link, a server or a delete that a word hides holds', async () => {
+	for (const command of [
+		'tar xf a.tar -C .; cd l && git push origin sd-x',
+		'node -e \'require("fs").symlinkSync("/home/u","l")\'; cd l && rm -rf x',
+		'find /tmp/q-a -type d $(echo -follow) -delete',
+		'qenv a env REX_SERVER=/x rex send-key a',
+		"sed -n 's|[[:alpha:]|a|;s|b|]|;s|w /home/u/.pappardelle/x|y|' f",
+	]) {
+		expect(await approved(command), command).toBe(false);
+	}
+
+	expect(
+		await approved('qenv a env REX_SERVER=/tmp/q-a/rex.sock rex send-key a'),
+	).toBe(true);
+	expect(await approved('find /tmp/q-a -name "$N" -delete')).toBe(true);
+});

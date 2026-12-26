@@ -191,14 +191,21 @@ export class WrittenLinks {
 		return passed;
 	}
 
-	/** The last part of `target` that may be a link the command made. */
-	async reach(target: string, followLast: boolean): Promise<string | null> {
+	/**
+	 * The last part of `target` that may be a link the command made. `surely`:
+	 * only one where something was put, not one that could be anywhere.
+	 */
+	async reach(
+		target: string,
+		followLast: boolean,
+		{surely = false} = {},
+	): Promise<string | null> {
 		const passed = await this.passed(target, followLast);
 		if (passed.length > 0 || this.none) return passed.at(-1)?.at ?? null;
 		for (const spelled of await this.spellings(target)) {
 			const way = wayTo(spelled);
 			const at = (followLast ? way : way.slice(0, -1)).findLast(each =>
-				this.mayBeUnpacked(each),
+				this.mayBeUnpacked(each, surely),
 			);
 			if (at) return at;
 		}
@@ -214,11 +221,11 @@ export class WrittenLinks {
 		return this.places.get(keyOf(at)) ?? [];
 	}
 
-	private mayBeUnpacked(at: string): boolean {
+	private mayBeUnpacked(at: string, surely = false): boolean {
 		const key = keyOf(at);
 		if (this.kept.has(key)) return false;
 		return (
-			this.anywhere ||
+			(this.anywhere && !surely) ||
 			wayTo(at)
 				.slice(0, -1)
 				.flatMap(directory => this.madeAt(directory))

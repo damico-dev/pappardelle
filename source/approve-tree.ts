@@ -202,8 +202,10 @@ type Whole = {
 	state: StateUse;
 	/** The functions it defines, any of which may have a reader's name. */
 	functions: Set<string>;
+	/** The tmux kill it quotes in a search or a message, wherever that is. */
+	kill: string | undefined;
 	/** What the first reading finds, for the second to judge by. */
-	found: {links: LinkRecorder; state: StateUse} | null;
+	found: {links: LinkRecorder; state: StateUse; kill?: string} | null;
 };
 
 export async function checkTree(
@@ -220,7 +222,10 @@ export async function checkTree(
 			return found;
 		},
 	};
-	const found = {links: new LinkRecorder(once), state: new StateUse()};
+	const found: NonNullable<Whole['found']> = {
+		links: new LinkRecorder(once),
+		state: new StateUse(),
+	};
 	const whole: Whole = {
 		command,
 		start:
@@ -230,18 +235,22 @@ export async function checkTree(
 		links: new WrittenLinks(once),
 		state: new StateUse(),
 		functions: new Set(),
+		kill: undefined,
 		found,
 	};
 	const verdict = await checkScript(command, once, whole, surroundings);
-	if (verdict.kind === 'hold' || (found.links.none && !found.state.named))
+	if (
+		verdict.kind === 'hold' ||
+		(found.links.none && !found.state.named && !found.kill)
+	)
 		return verdict;
-	// Again, now that every link it can make and every mention of the state is
-	// known, whichever part runs first.
+	// Again, now that every link it can make, every mention of the state and a
+	// kill it quotes are known, whichever part runs first.
 	const links = await found.links.finish();
 	return checkScript(
 		command,
 		once,
-		{...whole, links, state: found.state, found: null},
+		{...whole, links, state: found.state, kill: found.kill, found: null},
 		surroundings,
 	);
 }
@@ -286,9 +295,10 @@ async function checkScript(
 	if (subscript)
 		return hold(`${subscript.source} has a subscript that runs a command`);
 	// rg kill-server source > x.sh; sh x.sh
-	const kill = reading.invocations
-		.map(({words}) => quotedKill(words))
-		.find(Boolean);
+	const kill =
+		whole.kill ??
+		reading.invocations.map(({words}) => quotedKill(words)).find(Boolean);
+	if (kill && whole.found) whole.found.kill = kill;
 	if (kill && reading.invocations.some(each => keepsOutput(each)))
 		return hold(`${kill} in a command that passes it on, which may run it`);
 	// echo 'rm -rf ~/.pappardelle' > x.sh
@@ -302,6 +312,12 @@ async function checkScript(
 		return hold(`${kill} in text another program may be given`);
 	if (kill && SETS_PATH.test(unquoted(whole.command)))
 		return hold(`${kill} given to a program that PATH may change`);
+	// git log -1 --format=%B --output=x; sh x
+	const runs = kill && reading.invocations.find(each => runsFile(each));
+	if (runs)
+		return hold(
+			`${kill} in a command that also runs a script, which may be it`,
+		);
 	const listed = new Set(
 		reading.invocations.flatMap(({words, assigns, redirects}) =>
 			[
@@ -446,6 +462,13 @@ class Check {
 		];
 		const runs = set.find(({name, value}) => runsItsValue(name, value));
 		if (runs) return hold(`${runs.name} is set, which the shell may run`);
+		const shell = set.find(
+			({name, value: {values, spelled}}) =>
+				RUN_BY_OTHERS.test(name) &&
+				(values ?? [spelled]).some(each => RUNS_INPUT.test(programName(each))),
+		);
+		if (shell)
+			return hold(`${shell.name} is a shell, which runs what it is given`);
 		const wrappers = spelled.slice(0, start);
 		const moved = wrappers.some(word => MOVES_FIRST.test(word));
 		// env -C ~/.pappardelle x, flock ~/.pappardelle/x, script -O ~/….
@@ -768,10 +791,12 @@ class Check {
 			if (unread)
 				return hold(`a push with ${unread.source}, which can't be read`);
 			for (const from of gitDirectory(words, this.cwd) ?? []) {
-				const [link] = await this.whole.links.passed(from, true);
+				const link = await this.whole.links.reach(from, true, {
+					surely: true,
+				});
 				if (link)
 					return hold(
-						`a push through ${link.at}, which the command may make a link`,
+						`a push through ${link}, which the command may make a link`,
 					);
 			}
 		}
@@ -825,13 +850,13 @@ class Check {
 		for (const {index, text, rest} of texts) {
 			const isScript = /\s/.test(text.trim());
 			const named = programName(text);
+			const code =
+				TAKES_CODE.test(name) ||
+				(RUNS_INPUT.test(name) && !name.endsWith('sh'));
+			// python3 -c 'import os; os.symlink(a, b)'
+			if (code && /symlink|\blink(?:Sync)?\(/.test(text))
+				this.whole.found?.links.addIn(null);
 			if (isScript) {
-				const code =
-					TAKES_CODE.test(name) ||
-					(RUNS_INPUT.test(name) && !name.endsWith('sh'));
-				// python3 -c 'import os; os.symlink(a, b)'
-				if (code && /\bsymlink|\blink(?:Sync)?\(/.test(text))
-					this.whole.found?.links.addIn(null);
 				const names = code ? [named] : namesIn(text);
 				const runs = names.some(each => runsWhenNamed(each));
 				if (!runs && !names.some(each => makesLinks(each) && !WORDS.has(each)))
@@ -880,7 +905,12 @@ class Check {
 		)
 			return hold('a tmux command that runs a shell command');
 		const {sockets, command, options} = tmuxOptions(args);
-		const unread = name === 'tmux' && command && !command.values;
+		// tmux ls \; "$x" runs a second command.
+		const next = args.find(
+			(word, index) => !word.values && spelled[index - 1]?.endsWith(';'),
+		);
+		const unread =
+			name === 'tmux' && ((command && !command.values) || next !== undefined);
 		if (at === -1 && !unread) return approve;
 		const acts = at === -1 ? "a tmux command that can't be read" : spelled[at]!;
 		// A name such as x/.. would put the socket directory at /tmp itself.
@@ -902,6 +932,15 @@ class Check {
 		)
 			// Which directory the label is looked up in isn't shown.
 			return hold(`${acts} on a socket named only by its label`);
+
+		if (
+			name === 'qenv' &&
+			words[2]?.spelled !== 'tmux' &&
+			/\bREX_SERVER\b|--server\b/.test(
+				unquoted(this.whole.command).replaceAll(QA_REX_SERVER, ''),
+			)
+		)
+			return hold(`${acts} on a Rex server that may not be qenv's`);
 
 		// $A or {-S,/x} before the command can name another socket.
 		if (
@@ -1073,6 +1112,20 @@ class Check {
 		if (patterns[0])
 			return hold(
 				`a find that deletes ${patterns[0].source}, agent configuration`,
+			);
+		// $(x) may be -follow, or an -o with an action of its own.
+		const unread = args.find(
+			({values, source}, index) =>
+				index >= from + given.length &&
+				!values &&
+				/[$`]/.test(source) &&
+				!/^-(?:[ac]?newer|[ac](?:min|time)|group|i?(?:lname|name|path|regex|wholename)|m(?:in|ax)depth|m(?:min|time)|perm|size|type|user)$/.test(
+					spelled[index - 1] ?? '',
+				),
+		);
+		if (unread)
+			return hold(
+				`a find that deletes with ${unread.source}, which can't be read`,
 			);
 		for (const start of starts) {
 			if (isDelete) {
@@ -1649,6 +1702,35 @@ function takesOutput({words, assigns}: Invocation): boolean {
 		[...words, ...assigns.map(({value}) => value)].some(
 			({fromCommand, values}) => fromCommand || !values,
 		)
+	);
+}
+
+/** A Rex server under a /tmp/q-* directory, written out in full. */
+const QA_REX_SERVER =
+	/(?:\bREX_SERVER=|--server[= ])(?:unix:\/\/)?\/tmp\/q-(?!\S*\.\.)[\w./-]+(?=[\s'"]|$)/g;
+
+/** Editors and pagers that run nothing of what they are given. */
+const PLAIN_EDITOR = /^(?:true|:|cat|less|more)?$/;
+
+/** Whether a command runs a file, its input or, as an editor, a message. */
+function runsFile({words, redirects, assigns}: Invocation): boolean {
+	const [first, ...args] = programIn(words);
+	const spelled = first?.spelled ?? '';
+	const name = programName(spelled);
+	const editor = [
+		...assigns.map(({name, value}) => `${name}=${value.spelled}`),
+		...words.map(word => word.spelled),
+	].some(word => {
+		const [, set = '', value = ''] = /^(\w+)=(.*)$/s.exec(word) ?? [];
+		return RUN_BY_OTHERS.test(set) && !PLAIN_EDITOR.test(value);
+	});
+	return (
+		editor ||
+		(name === 'exec' && redirects.some(({op}) => op.startsWith('<'))) ||
+		/^(?:source|\.)$/.test(spelled) ||
+		(/^\.{0,2}\//.test(spelled) && !/^\/(?:usr\/)?bin\//.test(spelled)) ||
+		(SHELL.test(name) &&
+			shellScriptAt([name, ...args.map(word => word.spelled)]) === null)
 	);
 }
 

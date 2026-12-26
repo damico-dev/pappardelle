@@ -2,6 +2,8 @@
 // and throws UnreadableShell for the rest (a syntax only one of them has, an
 // unclosed quote, a heredoc with no end), so a caller never acts on a guess.
 
+import {DECLARES} from './shell-builtins.ts';
+
 export class UnreadableShell extends Error {
 	constructor(
 		message: string,
@@ -110,14 +112,6 @@ const ENDS_WORD = new Set([
 	'<',
 	'>',
 ]);
-/** Builtins whose arguments may be array assignments. */
-export const DECLARES = new Set([
-	'declare',
-	'typeset',
-	'local',
-	'export',
-	'readonly',
-]);
 /** Words that only make sense after another. */
 const ENDS_BLOCK = new Set(['else', 'elif', 'fi', 'do', 'done', 'esac']);
 /** Words that start a syntax of one shell: coproc is bash's, the rest zsh's. */
@@ -131,6 +125,9 @@ const MISPLACED = new Set([
 	'repeat',
 ]);
 const MAX_DEPTH = 40;
+/** What may be in ${…}: a parameter, an element of it, then an operator. */
+const EXPANSION =
+	/^[#!]?(?:([A-Za-z_]\w*)(?:\[(?:[@*]|\$?\w+|-\d+)\])?|\d+|[@*#?$!-]|…)(:?[-=+?]|[#%/^,@*]|:(?!:)(?!.*=)|$)/s;
 
 /** Whether text runs a command where the shell reads it as a number: 'a[$(x)]'. */
 export function runsSubscript(text: string): boolean {
@@ -405,7 +402,8 @@ class Parser {
 			const option = this.match(/-p(?=\s)/y);
 			if (option) this.at += option[0].length;
 			this.blanks();
-			return this.pipeline();
+			// zsh times it in a shell of its own, as it runs one end of a pipe.
+			return {kind: 'pipeline', nodes: [this.pipeline()]};
 		}
 
 		const nodes = [this.command()];
@@ -710,12 +708,9 @@ class Parser {
 				});
 			} else {
 				const word = this.word();
-				// bash reads on to the ] of a[ #], and joins D\⏎=x.
-				if (words.length === 0 || DECLARES.has(words[0]!.source)) {
+				// bash reads on to the ] of a[ #].
+				if (words.length === 0 || DECLARES.has(words[0]!.source))
 					this.closesSubscript(word);
-					if (/^[A-Za-z_]\w*\\\n[^=\s]*=/.test(word.source))
-						this.fail('a name split by a line break');
-				}
 
 				words.push(word);
 			}
@@ -740,6 +735,8 @@ class Parser {
 	private redirect(): Redirect | null {
 		const match = this.match(REDIRECT);
 		if (!match) return null;
+		// zsh's glob for a file with a number for a name.
+		if (this.matches(/<\d*-\d*>/y)) this.fail('a <1-9> glob');
 		const [descriptor] = /^\d*/.exec(match[0])!;
 		const op = match[0].slice(descriptor.length);
 		if (op.endsWith('>>|')) this.fail('a >>| redirect');
@@ -818,8 +815,15 @@ class Parser {
 				case '\\': {
 					if (this.at + 1 >= this.source.length)
 						this.fail('a backslash with nothing after it');
-					if (!this.looking('\\\n'))
+					if (!this.looking('\\\n')) {
 						addText(parts, this.source[this.at + 1]!, true);
+					} else if (
+						parts.length > 0 &&
+						!ENDS_WORD.has(this.source[this.at + 2] ?? ' ')
+					) {
+						this.fail('a word split by a line break');
+					}
+
 					this.at += 2;
 					break;
 				}
@@ -980,6 +984,8 @@ class Parser {
 		} else {
 			const name = this.match(NAME)?.[0];
 			if (!name) {
+				// zsh expands $~D, $=D and $^D.
+				if (/[~=^]/.test(char)) this.fail(`a $${char} expansion`);
 				// $"…" is a quoted string, and a $ before anything else is itself.
 				if (char !== '"' || quoted) addText(parts, '$', true);
 				return;
@@ -987,6 +993,9 @@ class Parser {
 
 			this.at += name.length;
 			this.unbroken();
+			// zsh takes it for more of the name.
+			if (/[\p{L}\p{N}]/u.test(this.char))
+				this.fail("a variable's name with a letter outside ASCII");
 			// zsh reads $D[1] and $D:h as part of the expansion.
 			parts.push(
 				this.char === '[' || this.matches(/:[a-zA-Z&]/y)
@@ -1021,6 +1030,9 @@ class Parser {
 				this.at++;
 			} else if (!quoted && this.matches(/[<>=]\(/y)) {
 				this.fail('a process substitution inside ${…}');
+			} else if (this.char === '{') {
+				// zsh looks for a } of its own for it.
+				this.fail('a { inside ${…}');
 			} else {
 				this.quotedPart(inner);
 			}
@@ -1034,9 +1046,13 @@ class Parser {
 		// ${x@P} and ${(e)x} run what x holds; ${!x:=v} sets what x names.
 		if (text.endsWith('@P') || text.startsWith('(') || /^!.*=/.test(text))
 			this.fail('an expansion that evaluates a variable');
+		const known = EXPANSION.exec(text);
+		if (!known) this.fail("an expansion that isn't known");
 		const part = opaque(inner);
-		const sets = /^\W*([A-Za-z_]\w*)(?:\[[^\]]*\])?:{0,2}=/.exec(text)?.[1];
-		return sets ? {...part, sets: [...part.sets, sets]} : part;
+		const [, name, operator] = known;
+		return name && /^:?=$/.test(operator!)
+			? {...part, sets: [...part.sets, name]}
+			: part;
 	}
 
 	/** Past ((, through the )) that closes it. */
