@@ -62,6 +62,8 @@ export type PermissionPrompt = {
 	 * agy hid lines inside the command block): the full call cannot be read.
 	 */
 	cutOff: boolean;
+	/** Set when lines of the command read as the question or as options. */
+	unclear?: boolean;
 };
 
 export type QuestionDialog = {
@@ -533,7 +535,8 @@ function parseCodexApproval(lines: string[]): PermissionPrompt | null {
 		options,
 		choose: 'shortcut',
 		...(files ? {files} : {}),
-		cutOff: isUnclear,
+		cutOff: false,
+		...(isUnclear ? {unclear: true} : {}),
 	};
 }
 

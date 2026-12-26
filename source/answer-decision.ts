@@ -21,6 +21,7 @@ import {holdFor, type HeldPrompt, type Hold} from './holds.ts';
 import {
 	screenAction,
 	screenReadings,
+	type ScreenReadings,
 	unwrapped,
 	type ApprovalAction,
 } from './pending-prompt.ts';
@@ -454,22 +455,21 @@ export async function decideAnswer(
 
 		case 'command': {
 			const {cwd} = action;
-			const readings = structured
-				? [action.command]
+			const readings: ScreenReadings = structured
+				? {kind: 'commands', commands: [action.command]}
 				: screenReadings(permission);
-			if (!readings) {
-				// On one line, it is the command itself that can't be read.
-				const verdict = permission.command.includes('\n')
-					? null
-					: await checkApproval(permission.command, policy, {startDir: cwd});
+			// On one line, it is the command itself that can't be read.
+			const isWrapped = permission.command.includes('\n');
+			if (
+				readings.kind === 'too-many' ||
+				(readings.kind === 'no-command' && isWrapped)
+			)
 				return hold(
-					verdict?.kind === 'hold'
-						? verdict.reason
-						: "it wraps on screen, and its wraps can't be told from its line breaks",
+					"it wraps on screen, and its wraps can't be told from its line breaks",
 				);
-			}
-
-			for (const command of readings) {
+			const commands =
+				readings.kind === 'commands' ? readings.commands : [permission.command];
+			for (const command of commands) {
 				const verdict = await checkApproval(command, policy, {startDir: cwd});
 				if (verdict.kind === 'hold') return hold(verdict.reason);
 			}

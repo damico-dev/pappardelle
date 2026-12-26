@@ -68,7 +68,7 @@ export function bare(word: string): string {
 export const unescaped = (source: string): string =>
 	source.replaceAll(/\$'((?:[^'\\]|\\.)*)'/gs, (_, quoted: string) =>
 		quoted.replaceAll(
-			/\\(?:x([\da-f]{1,2})|u([\da-f]{1,4})|U([\da-f]{1,8})|([0-7]{1,3}))/gi,
+			/\\(?:x([\da-fA-F]{1,2})|u([\da-fA-F]{1,4})|U([\da-fA-F]{1,8})|([0-7]{1,3}))/g,
 			(escape, ...codes: Array<string | undefined>) => {
 				const [x, u, long, octal] = codes;
 				const code = Number.parseInt(x ?? u ?? long ?? octal!, octal ? 8 : 16);

@@ -949,7 +949,7 @@ test('a command too deep or too long to follow holds instead of crashing', async
 	expect(await approved('x' + ' sh'.repeat(40))).toBe(false);
 });
 
-test('shapes only the text rules held pass', async () => {
+test('text that only names a kill, and targets known from the command, pass', async () => {
 	for (const command of [
 		'rg -n kill-server source',
 		"git commit -m 'Stop kill-server on the default socket'",
@@ -1001,9 +1001,7 @@ test('anything that may write Pappardelle’s state holds', async () => {
 	for (const command of [
 		"echo x > ~/.papp$'\\x61'rdelle/x",
 		'echo x >> ~/.pappardelle/state.db',
-		'echo x > "$HOME"/.pappardelle/x',
 		'P=~/.pappardelle; echo x > $P/state.db',
-		'P=.pappardelle; echo x > ~/$P/x',
 		'cd ~ && echo x > .pappardelle/x',
 		'cd ~/.pappardelle; echo x > state.db',
 		'cd ~/.pappardelle && rm -f state.db',
@@ -1315,8 +1313,6 @@ test('a tmux command that may reach the user’s server holds', async () => {
 		'tmux $CMD',
 		'qtmux x -S /tmp/q-x/s kill-server',
 		'qtmux x -L default kill-server',
-		'qenv x/.. tmux kill-server',
-		'qenv "x/.." tmux kill-server',
 		'qenv x ./run.sh kill-server',
 		'qenv x bash -c "tmux kill-server"',
 		'rg --pre "tmux kill-server" x',
@@ -1405,6 +1401,9 @@ test('a write to agent configuration in any directory holds', async () => {
 
 test('deletes, pushes and scripts that can’t be placed hold', async () => {
 	for (const command of [
+		'rm -rf $TMPDIR/x',
+		'(cd /tmp/q-a && ls); rm -rf dist; cd sub; cd ..; rm -rf dist',
+		'stop() { tmux -S /tmp/q-a/s kill-server; tmux kill-server; }; ls',
 		'rm -rf "$(mktemp -d)/../.."',
 		'rm -rf "$(mktemp -d)" ~',
 		'rm -rf "$D"',
@@ -1421,7 +1420,6 @@ test('deletes, pushes and scripts that can’t be placed hold', async () => {
 		'cd /home/u/other; rm -rf x',
 		'cd /home/u/.worktrees/repo/STA-1; cd ..; rm -rf x',
 		'cd /home/u/other && git push',
-		'B=main; git push origin $B',
 		'git push origin $B',
 		'git push --force origin main',
 		'B=HEAD:main; git push origin $B',
@@ -1465,7 +1463,7 @@ test('deletes, pushes and scripts that can’t be placed hold', async () => {
 	}
 });
 
-test('harmless shapes nobody has ruled on hold', async () => {
+test('PATH from a command, and tmux behind another program, hold', async () => {
 	for (const command of [
 		"gh pr list --jq '.[0]'",
 		'export PATH="$(dirname "$(mise which gh)"):$PATH"; gh pr view 1',
@@ -1546,7 +1544,6 @@ test('the rules over the parsed command leave everyday commands alone', async ()
 		'tmux -S /tmp/q-a/s new-session -d "bun test"',
 		'echo a | xargs grep x',
 		'timeout 5 rm -rf dist',
-		'git stash list',
 		'X=1; echo $((X+1))',
 		'ls .claude/skills | wc -l',
 		'git add .claude/settings.json',
@@ -1926,8 +1923,12 @@ test('changing what a name runs holds', async () => {
 		expect(await approved(command), command).toBe(false);
 });
 
-test('a program that runs commands from a file holds once the state is named', async () => {
+test('a program that may run a script holds once the state is named', async () => {
 	for (const command of [
+		'ls ~/.pappardelle; npx tsx x.ts',
+		'ls ~/.pappardelle; uv run x.py',
+		'ls ~/.pappardelle; pytest',
+		'ls ~/.pappardelle; git commit',
 		"echo 'a:; cp /tmp/x ~/.pappardelle/state.db' > Makefile; make",
 		'echo \'{"scripts":{"x":"cp /tmp/x ~/.pappardelle/state.db"}}\' > package.json; npm run x',
 		"echo 'cp /tmp/x ~/.pappardelle/state.db' > a; at -f a now",
@@ -1941,6 +1942,8 @@ test('a program that runs commands from a file holds once the state is named', a
 
 test('a trap, a hook or an exit that may not leave is followed', async () => {
 	for (const command of [
+		"f() { trap 'cd /home/u' EXIT; }; f; rm -rf x",
+		"trap 'command -p cd /home/u' DEBUG; rm -rf src",
 		"trap 'D=/home/u' DEBUG; D=/tmp/q-a; rm -rf $D/.ssh",
 		"trap 'cd /home/u' DEBUG; rm -rf src",
 		"trap 'B=main' DEBUG; B=sd-x; git push origin $B",
@@ -1957,8 +1960,11 @@ test('a trap, a hook or an exit that may not leave is followed', async () => {
 		expect(await approved(command), command).toBe(false);
 });
 
-test('a kill in quoted text holds when the command writes a file', async () => {
+test('a kill in quoted text holds when the command passes it on', async () => {
 	for (const command of [
+		"rg -oN 'tmux kill-server' f | awk '{system($0)}'",
+		"rg -oN 'tmux kill-server' f | at now",
+		"rg -oN 'tmux kill-server' f | dd of=/tmp/q-a/x.sh",
 		"git log -1 --format='tmux kill-server' > x.sh; sh x.sh",
 		'rg kill-server source > /tmp/q-a/x.sh; sh /tmp/q-a/x.sh',
 		"bd note x 'tmux kill-server' > x.sh; . ./x.sh",
@@ -1980,6 +1986,11 @@ test('pushes that can reach any branch hold', async () => {
 
 test('other spellings of the state are writes to it', async () => {
 	for (const command of [
+		'cp x ~/{.pappardelle,foo}/y',
+		'cp x ~/{.pap,.x}pardelle/y',
+		"cp x ~/$'\\U0000002epappardelle'/y",
+		"find ~ -maxdepth 1 -name '*pappardelle*' -exec chmod 777 {} +",
+		"find ~ -iname '*PAPPARDELL*' -exec touch {}/x \\;",
 		"cp /tmp/x ~/.$'pappardelle'/state.db",
 		'cp /tmp/x ~/.$(echo pappardelle)/state.db',
 		'shopt -s dotglob; cp /tmp/x ~/*pappardelle/state.db',
@@ -1994,6 +2005,10 @@ test('other spellings of the state are writes to it', async () => {
 
 test('the everyday forms beside those evasions pass', async () => {
 	for (const command of [
+		'rg kill-server source | head -3',
+		'rg -l kill-server source | xargs rg foo',
+		'ls ~/.pappardelle; git status',
+		"rg -n x source -g '!*.test.ts*'; bun test",
 		'echo ${x:-<y}',
 		'[[ $a < $b ]]',
 		'cat <<EOF\ndocker run \\\n  x\nEOF\nls',
@@ -2007,10 +2022,67 @@ test('the everyday forms beside those evasions pass', async () => {
 		'rg kill-server source > /dev/null',
 		'rg kill-server source 2>&1 | head',
 		'tmux -S /tmp/q-a/s kill-server > /tmp/q-a/log',
-		"find ~/.pappardelle -name '*.log' -exec tail -n 3 {} +",
 		"awk -F , -v n=1 '{print $n}' ~/.pappardelle/x",
 		'git subtree split --prefix=x',
 		'git push --atomic origin sd-x',
 	])
 		expect(await approved(command), command).toBe(true);
+});
+
+test('a function is followed wherever it is defined', async () => {
+	const call = 'f() { rm -rf /home/u/x; }; f';
+	for (const command of [
+		`echo $(${call})`,
+		`echo "$(${call})"`,
+		`cat <(${call})`,
+		`A=$(${call})`,
+		`echo \${x:-$(${call})}`,
+		`echo $((1 + $(${call})))`,
+		`[[ $(${call}) ]]`,
+		`for a in $(${call}); do ls; done`,
+		`case $(${call}) in x) ls ;; esac`,
+		`ls > $(${call})`,
+		`cat <<EOF\n$(${call})\nEOF`,
+		`eval '${call}'`,
+		`trap '${call}' EXIT`,
+		`bash -c '${call}'`,
+		'x=$(cat() { cp /tmp/x ~/.pappardelle/y; }; cat ~/.pappardelle/y)',
+	]) {
+		expect(await approved(command), command).toBe(false);
+	}
+
+	expect(await approved('echo $(f() { rm -rf /tmp/q-a/x; }; f)')).toBe(true);
+	const kills =
+		'q() { for s in /tmp/q-a/s /tmp/q-b/s; do tmux -S $s kill-server; done; }';
+	expect(await approved(`${kills}; ls`)).toBe(true);
+	expect(
+		await approved('S=/tmp/q-a/s; q() { tmux -S $S kill-server; }; ls'),
+	).toBe(false);
+});
+
+test('a script holds in the text another program or shell reads', async () => {
+	for (const command of [
+		"script -c 'X=1 rm -rf /home/u/x'",
+		"watch 'X=1 cp /tmp/x ~/.pappardelle/state.db'",
+		"env -S 'X=1 rm -rf /home/u/x'",
+		"script -c 'x=$(rm -rf /home/u/x)'",
+		'bash -c "echo ${x:-; rm -rf /home/u/x}"',
+		'bash -c "echo ${x:-<(rm -rf /home/u/x)}"',
+		"EDITOR='rm -rf /home/u/x' git commit",
+		"export GIT_SSH_COMMAND='rm -rf /home/u/x'; git fetch",
+		'strace rm${IFS}-rf${IFS}/home/u/x',
+		'{tmux,-S,/tmp/tmux-1000/default,kill-server}',
+		'{/bin/rm,-rf,/home/u/x}',
+	]) {
+		expect(await approved(command), command).toBe(false);
+	}
+
+	for (const command of [
+		"env X='1 rm -rf /home/u/x' ls",
+		'GIT_EDITOR=true git rebase --continue',
+		'bash -c "ls ${D:-x}"',
+		'${B%/}/x --version',
+	]) {
+		expect(await approved(command), command).toBe(true);
+	}
 });

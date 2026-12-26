@@ -15,6 +15,7 @@ import {
 	isState,
 	namesState,
 	onlyQuotes,
+	leavesStateAlone,
 	onlyReads,
 	StateUse,
 } from './approve-state.ts';
@@ -277,7 +278,7 @@ async function checkScript(
 		.map(({words}) => quotedKill(words))
 		.find(Boolean);
 	if (kill && reading.invocations.some(each => keepsOutput(each)))
-		return hold(`${kill} in a command that writes a file, which may run it`);
+		return hold(`${kill} in a command that passes it on, which may run it`);
 	whole.found?.state.add(reading);
 	for (const name of reading.functions) whole.functions.add(name);
 	const checked = new Set<string>();
@@ -373,7 +374,21 @@ class Check {
 		const at: Check = moved ? this.anywhere : this;
 		if (splitsMore(words.slice(0, start), words.length > start))
 			return hold("env -S, whose words can't be read");
-		const wraps = words.slice(0, start).map(word => envScript(word));
+		const wraps = [
+			...words.slice(0, start).map(word => envScript(word)),
+			// script -c 'X=1 rm y' runs it: env's own X='1 rm y' is only a value.
+			...(wrappers.every(word => /^(?:env$|-|\w+=)/.test(programName(word))) &&
+			!wrappers.some(word => ENV_SPLITS.test(word))
+				? []
+				: words
+						.slice(0, start)
+						.filter(({spelled}) => ASSIGNMENT.test(spelled))
+						.map(word => scriptIn(word) ?? word.spelled)),
+			// EDITOR='rm x' git commit runs it.
+			...set
+				.filter(({name}) => RUN_BY_OTHERS.test(name))
+				.map(({value}) => scriptIn(value) ?? value.spelled),
+		];
 		const verdict = await at.scripts(wraps.filter(script => script !== null));
 		if (verdict.kind === 'hold') return verdict;
 		const program = words.slice(start);
@@ -398,7 +413,7 @@ class Check {
 		const stopped = hardStop(spelled);
 		if (stopped) return hold(stopped);
 		// r{m,} and /bin/r[m] run rm.
-		if (first.several && /[{*?]|\[./.test(name))
+		if (first.several && /[{*?]|\[./.test(first.spelled.replace('${…}/', '')))
 			return hold("the program it runs can't be read");
 		// watch 'cd /x; rm y' runs its argument as a script.
 		if (/\s/.test(first.spelled.trim()))
@@ -484,8 +499,8 @@ class Check {
 		if (state.variable)
 			return hold(`${name} may read ${state.variable}, which names ${STATE}`);
 		if (here) return hold(`${name} runs in ${STATE}`);
-		if (runsAFile(program, args))
-			return hold(`${name} runs a script, which may write ${STATE}`);
+		if (!replaced && !leavesStateAlone(program, args))
+			return hold(`${name} may run a script, which may write ${STATE}`);
 		return this.invocation.fed || this.invocation.reads
 			? hold(`${name} may be fed a path in ${STATE}`)
 			: approve;
@@ -1038,23 +1053,12 @@ const WRITES_ONLY = new Set([
 	'touch',
 ]);
 
-/** Run commands kept in a file where they start: a Makefile, package.json. */
-const RUNS_FROM_FILE =
-	/^(?:at|batch|bmake|cargo|g?make|go|gradle|just|mvn|ninja|npm|pnpm|rake|task|yarn)$/;
-/** Whether a program is a script, or runs one: ./x, sh x, source x, sed -f x. */
-const runsAFile = (program: string, args: readonly ExpandedWord[]): boolean => {
-	const name = programName(program);
-	return (
-		(program.includes('/') && !/^\/(?:usr\/)?bin\//.test(program)) ||
-		RUNS_INPUT.test(name) ||
-		RUNS_FROM_FILE.test(name) ||
-		['source', '.'].includes(name) ||
-		(name === 'sqlite3' &&
-			args.some(({spelled}) => /\.(?:read|shell|system)\b/.test(spelled))) ||
-		(/^(?:[gm]?awk|sed)$/.test(name) &&
-			args.some(({spelled}) => /^-(?:\w*[fEi]|-file)/.test(spelled)))
-	);
-};
+/** env's option that splits a word into a command: -S, --split-string. */
+const ENV_SPLITS = /^(?:-[a-z0]*S|--s(?:p|$|=))/i;
+
+/** Variables whose value another program runs as a command. */
+const RUN_BY_OTHERS =
+	/^(?:BROWSER|EDITOR|LESSOPEN|LESSCLOSE|MANPAGER|PAGER|VISUAL|SSH_ASKPASS|SUDO_ASKPASS|GIT_(?:ASKPASS|EDITOR|EXTERNAL_DIFF|PAGER|PROXY_COMMAND|SEQUENCE_EDITOR|SSH|SSH_COMMAND))$/;
 
 /** A redirect or tee into the files isAgentConfig names, in any text. */
 const WRITES_AGENT_CONFIG =
@@ -1356,9 +1360,7 @@ function splitsMore(
 	const at = wrappers.findIndex(({spelled}) => programName(spelled) === 'env');
 	const split =
 		at !== -1 &&
-		wrappers
-			.slice(at + 1)
-			.find(({spelled}) => /^(?:-[a-z0]*S|--s(?:p|$|=))/i.test(spelled));
+		wrappers.slice(at + 1).find(({spelled}) => ENV_SPLITS.test(spelled));
 	if (!split) return false;
 	return envScript(split) === null
 		? !/^(?:-S|--split-string)$/.test(split.spelled)
@@ -1397,14 +1399,25 @@ function quotedKill(words: readonly ExpandedWord[]): string | undefined {
 		: undefined;
 }
 
-/** Whether a command puts text in a file, where another may run it. */
-const keepsOutput = ({words, redirects}: Invocation): boolean =>
-	programName(words[0]?.spelled ?? '') === 'tee' ||
-	redirects.some(
-		({op, target}) =>
-			op.includes('>') &&
-			!/^(?:\d+|-|\/dev\/(?:null|stdout|stderr))$/.test(target.spelled),
+/**
+ * Whether a command puts text in a file, where another may run it, or is fed
+ * text and may be what runs it.
+ */
+function keepsOutput({words, redirects, fed, reads}: Invocation): boolean {
+	const start = invocationStart(words.map(word => word.spelled));
+	const [first, ...args] = pastRtk(words.slice(start));
+	return (
+		((fed || reads) &&
+			first !== undefined &&
+			!onlyReads(first.spelled, args) &&
+			!onlyQuotes(first.spelled, args)) ||
+		redirects.some(
+			({op, target}) =>
+				op.includes('>') &&
+				!/^(?:\d+|-|\/dev\/(?:null|stdout|stderr))$/.test(target.spelled),
+		)
 	);
+}
 
 /** The words of a script in an argument, such as sed's or vim's. */
 const scriptWords = (word: ExpandedWord): ExpandedWord[] =>

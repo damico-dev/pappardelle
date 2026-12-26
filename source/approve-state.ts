@@ -14,15 +14,31 @@ import {
 } from './approve-rules.ts';
 import type {ExpandedWord, ReadCommand} from './shell-walk.ts';
 
-const STATE = /\.pappardelle(?:\/|$|[\s"';:&|()])/i;
+const STATE = /\.pappardelle(?:\/|$|[\s"';:&|(),}])/i;
 /**
  * The part of a name before its first glob, brace or expansion: .pap in
  * ~/.pap* and ~/.pap$'\x70'….
  */
 const BEFORE_GLOB =
-	/(?:^|[\s/='"])(\.[\w.-]*(?=[*?[{])|\.(?:p[\w.-]*)?(?=[$`]))/g;
+	/(?:^|[\s/='"{,])(\.[\w.-]*(?=[*?[{])|\.p[\w.-]*(?=[,}])|\.(?:p[\w.-]*)?(?=[$`]))/g;
 /** A glob that may match the dot too, with dotglob: ~/*pappardelle. */
-const AFTER_GLOB = /[*?\]}]\.?pappardelle(?:\/|$|[\s"';:&|()])/i;
+const AFTER_GLOB = /[*?\]}]\.?pappardelle(?:\/|$|[\s"';:&|(),}])/i;
+
+/**
+ * Whether a pattern with some of the name in it matches it, as find's -name
+ * and -regex do: *papp*. Theirs match the dot too.
+ */
+function matchesName(text: string): boolean {
+	return text
+		.replaceAll('.*', '*')
+		.replaceAll('\\', '')
+		.split('/')
+		.some(part => {
+			if (!/^[\w.*?[\]-]*[*?[][\w.*?[\]-]*$/.test(part)) return false;
+			if (!/[a-z]{3}/i.test(part)) return false;
+			return new Bun.Glob(part.toLowerCase()).match('.pappardelle');
+		});
+}
 
 /** Whether `text` names the state, or is a glob that may match it. */
 function names(text: string): boolean {
@@ -30,6 +46,7 @@ function names(text: string): boolean {
 	return (
 		STATE.test(plain) ||
 		AFTER_GLOB.test(plain) ||
+		matchesName(plain) ||
 		[...plain.matchAll(BEFORE_GLOB)].some(([, before]) =>
 			'.pappardelle'.startsWith(before!.toLowerCase()),
 		)
@@ -230,6 +247,28 @@ export function onlyReads(
 			return false;
 		}
 	}
+}
+
+/** Git's subcommands that only read the repository. */
+const GIT_READS =
+	/^(?:blame|cat-file|describe|diff|log|ls-files|ls-tree|merge-base|rev-list|rev-parse|show|status)$/;
+
+/**
+ * Whether a program that isn't given the state leaves it alone: one that only
+ * reads, or one that runs nothing the gate can't see. Anything else may be a
+ * script, or run one.
+ */
+export function leavesStateAlone(
+	program: string,
+	args: readonly ExpandedWord[],
+): boolean {
+	if (onlyReads(program, args)) return true;
+	if (program === 'git') {
+		const [sub = '', ...rest] = args.map(word => word.spelled);
+		return GIT_READS.test(sub) && !rest.some(word => GIT_RUNS.test(word));
+	}
+
+	return /^(?:cd|kill|mktemp|popd|pushd|trap|ln)$/.test(program);
 }
 
 /** Git's subcommands that take a message or a pattern, and what git runs. */

@@ -560,7 +560,15 @@ test('a break the pane could have made is read as a break, a space and nothing',
 	const readings = (
 		command: string,
 		more: {width?: number; drawn?: string[]},
-	) => screenReadings({...permission!, width: undefined, ...more, command});
+	) => {
+		const read = screenReadings({
+			...permission!,
+			width: undefined,
+			...more,
+			command,
+		});
+		return read.kind === 'commands' ? read.commands : read.kind;
+	};
 
 	// A .. and a path segment, each split where the line ran out of room.
 	expect(readings('rm -rf /tmp/q-a/.\n./../home', {width: 25})).toStrictEqual([
@@ -603,9 +611,9 @@ test('a break the pane could have made is read as a break, a space and nothing',
 	expect(
 		readings('a b\nccccccccccc', {drawn: ['  $ a b', '    ccccccccccc']}),
 	).toHaveLength(3);
-	expect(
-		readings(Array.from({length: 9}, () => 'abc').join('\n'), {}),
-	).toBeNull();
+	expect(readings(Array.from({length: 9}, () => 'abc').join('\n'), {})).toBe(
+		'too-many',
+	);
 	// No reading of it is a whole command, so its last line would go unjudged.
-	expect(readings('ls\nrm -rf /home/u/x; fi', {width: 80})).toBeNull();
+	expect(readings('ls\nrm -rf /home/u/x; fi', {width: 80})).toBe('no-command');
 });
