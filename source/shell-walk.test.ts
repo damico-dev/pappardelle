@@ -10,7 +10,9 @@ function read(command: string) {
 /** What the last word of each `rm` can be, and where it can run. */
 function targets(command: string) {
 	return read(command)
-		.filter(({words}) => words[0]?.spelled === 'rm')
+		.filter(
+			({words, dropped}) => words[0]?.spelled === 'rm' && dropped.length === 0,
+		)
 		.map(({words}) => words.at(-1)!.values);
 }
 
@@ -32,6 +34,17 @@ test('a word is every string the paths to it allow', () => {
 	// bash splits this into two words.
 	expect(targets('D="/a /b"; rm $D')).toStrictEqual([null]);
 	expect(targets('D="/a /b"; rm "$D"')).toStrictEqual([['/a /b']]);
+});
+
+test('a word that may be empty is read with it and without it', () => {
+	const words = (command: string) =>
+		read(command)
+			.filter(({words}) => words[0]?.spelled === 'git')
+			.map(({words}) => words.slice(1).map(({spelled}) => spelled));
+	expect(words('E=; git $E push')).toStrictEqual([['', 'push'], ['push']]);
+	expect(words('git $E push')).toStrictEqual([['$E', 'push'], ['push']]);
+	expect(words('E=; git "$E" push')).toStrictEqual([['', 'push']]);
+	expect(words('E=a; git $E push')).toStrictEqual([['a', 'push']]);
 });
 
 test('mktemp gives a new path when it works and nothing when it fails', () => {
@@ -93,11 +106,12 @@ test('a variable is every value the command gives it anywhere', () => {
 
 test('a word that both shells read the same way is known, and no other', () => {
 	// An empty word is dropped, so the next one is the program.
-	expect(read('E=; $E rm x')[1]!.words.map(({spelled}) => spelled)).toEqual([
-		'rm',
-		'x',
-	]);
-	expect(targets('E=; if b; then E=x; fi; rm $E')).toStrictEqual([null]);
+	expect(
+		read('E=; $E rm x')
+			.at(-1)!
+			.words.map(({spelled}) => spelled),
+	).toStrictEqual(['rm', 'x']);
+	expect(targets('E=; if b; then E=x; fi; rm $E')).toStrictEqual([['x']]);
 	expect(targets('D=/a; Da=/b; rm $D{a,b}')).toStrictEqual([null]);
 	expect(targets("D='/a/*'; rm $D")).toStrictEqual([null]);
 	expect(targets('D=\'/a/*\'; rm "$D"')).toStrictEqual([['/a/*']]);
@@ -109,7 +123,7 @@ test('nothing is known after what is not followed', () => {
 	for (const command of [
 		'. ./x.sh',
 		"eval 'D=/a'",
-		'jobs -x declare D=/b',
+		'jobs -l',
 		'mapfile -C f D < x',
 		'command cd /b',
 		'command eval D=/b',
@@ -131,6 +145,26 @@ test('nothing is known after what is not followed', () => {
 			expect(found!.words.at(-1)!.values, command).toBeNull();
 			expect(found!.cwd, command).toBeNull();
 		}
+});
+
+test('the guesses keep what is known after what is not followed', () => {
+	for (const command of [
+		'D=/a; . ./x.sh; rm "$D"',
+		'D=/a; eval \'X=y\'; rm "$D"',
+		'D=/a; pushd b; rm "$D"',
+		'D=/a; read D; rm "$D"',
+		'if x; then D=/a; fi; rm "$D"',
+		'f() { D=/a; }; f; rm "$D"; cd() { :; }',
+		'IFS=x; D=/a; rm "$D"',
+	]) {
+		const reading = invocationsOf(command, {cwd: ['/w'], tempDir: '/tmp'});
+		if (reading.kind === 'unreadable') throw new Error(reading.reason);
+		const guess = reading.guesses.find(
+			({words}) => words[0]?.spelled === 'rm',
+		)!;
+		expect(guess.words[1]!.values, command).toStrictEqual(['/a']);
+		expect(guess.cwd, command).toStrictEqual(['/w']);
+	}
 });
 
 test('what a jump or a timed command skips is counted', () => {

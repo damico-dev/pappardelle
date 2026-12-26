@@ -402,6 +402,8 @@ class Parser {
 			const option = this.match(/-p(?=\s)/y);
 			if (option) this.at += option[0].length;
 			this.blanks();
+			// bash skips a -- here, and other shells run it.
+			if (this.char === '-') this.fail('an option of time');
 			// zsh times it in a shell of its own, as it runs one end of a pipe.
 			return {kind: 'pipeline', nodes: [this.pipeline()]};
 		}
@@ -859,6 +861,15 @@ class Parser {
 		}
 
 		if (this.at === start) this.unexpected();
+		const [only, ...more] = parts;
+		// zsh ends a group at a bare }, so { a } always { b } runs b.
+		if (
+			more.length === 0 &&
+			only?.kind === 'text' &&
+			!only.quoted &&
+			/^[{}]$/.test(only.text)
+		)
+			this.fail(`a ${only.text} that may start or end a block`);
 		return {
 			source: this.source.slice(start, this.at),
 			parts,

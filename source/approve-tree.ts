@@ -9,6 +9,7 @@ import {
 	HERE,
 	LinkRecorder,
 	makesLinks,
+	valuesAfter,
 	WrittenLinks,
 } from './approve-links.ts';
 import {
@@ -59,6 +60,7 @@ import {
 	type ApprovalPolicy,
 	type ApprovalVerdict,
 } from './approve-rules.ts';
+import {DECLARES} from './shell-builtins.ts';
 import {runsSubscript} from './shell-parser.ts';
 import {bare, unescaped, unquoted} from './shell-quote.ts';
 import {
@@ -152,6 +154,22 @@ const TAKES_TEXT = new Set([
 ]);
 const ONLY_LOOKS_UP = new Set(['type', 'which', 'whereis']);
 const READS_INPUT = new Set(['xargs', 'parallel']);
+/** What rex does to a terminal or a session: rex send-key, rex block close. */
+const REX_ACTS =
+	/^(?:(?:block |session |window )?(?:send-key|send|kill|close)|server (?:stop|uninstall))\b/;
+const REX_GROUPS = new Set(['block', 'session', 'window', 'server']);
+const REX_TAKES_VALUE = /^(?:-\w*[SC]|--(?:server|client|timeout|color))$/;
+/** A script that gives rex another server, or sources a file that may. */
+const MOVES_REX =
+	/\b(?:REX_SERVER|XDG_RUNTIME_DIR|HOME)=["']?(?:unix:\/\/)?\/tmp\/(?!tmux-)|(?:^|[;&|('"\n]|\b(?:then|do|else))\s*(?:source|\.)\s+[^\s;&|]/;
+/** Code that may make a link: symlinkSync(…), os.symlink(…), system("ln …"). */
+const CODE_LINKS =
+	/symlink|hardlink_to|ln_s|\bln\b|\blink(?:Sync)?\b|extractall|unpack_archive/;
+/** The options that take code: node -e, python3 -c, perl -pe. */
+const CODE_OPTION = /^(?:-\w*[ceEp]|--(?:eval|print))$/;
+/** What git, gh and others open a file to edit with, and its value. */
+const EDITOR_SET =
+	/^(?:GIT_EDITOR|GIT_SEQUENCE_EDITOR|GH_EDITOR|VISUAL|EDITOR)=(.+)$/s;
 /** Take code of their own as an argument, besides the interpreters. */
 const TAKES_CODE = /^(?:psql|sqlite3|mysql|[gm]?awk|sed)$/;
 // Of the programs in TAKES_TEXT, those that write files they are given.
@@ -176,6 +194,8 @@ const READERS = new Set([
 const EDITORS = new Set(['vi', 'vim', 'nvim', 'ex', 'ed', 'emacs']);
 /** Change the files they are given, and put them where the last one says. */
 const MOVES_FILES = new Set(['mv', 'ln']);
+/** Take where from and where to by their place in the arguments. */
+const COPIES = new Set(['cp', 'install', 'ln', 'mv', 'rsync', 'scp']);
 /** Write only their last argument, or the directory an option names. */
 const WRITES_LAST = new Set(['cp', 'install', 'rsync', 'scp']);
 // tmux commands that keep another command to run later.
@@ -271,6 +291,8 @@ async function checkScript(
 	if (reading.kind === 'unreadable')
 		return hold(`it can't be read for certain: ${reading.reason}`);
 
+	// What it can run, and what it would if nothing unread changed a value.
+	const invocations = [...reading.invocations, ...reading.guesses];
 	const texts = reading.words.map(({source, spelled, values}) => ({
 		source,
 		all: [unescaped(source), spelled, ...(values ?? [])],
@@ -282,7 +304,7 @@ async function checkScript(
 	if (config)
 		return hold(`${config.source} writes agent configuration when it runs`);
 	// watch echo x '>' .mcp.json joins its words into a script.
-	const joined = reading.invocations
+	const joined = invocations
 		.map(({words}) => words.map(word => mayRead(word)[0]).join(' '))
 		.find(
 			text => redirectsToConfig(bare(text)) || redirectsToState(bare(text)),
@@ -296,30 +318,29 @@ async function checkScript(
 		return hold(`${subscript.source} has a subscript that runs a command`);
 	// rg kill-server source > x.sh; sh x.sh
 	const kill =
-		whole.kill ??
-		reading.invocations.map(({words}) => quotedKill(words)).find(Boolean);
+		whole.kill ?? invocations.map(({words}) => quotedKill(words)).find(Boolean);
 	if (kill && whole.found) whole.found.kill = kill;
-	if (kill && reading.invocations.some(each => keepsOutput(each)))
+	if (kill && invocations.some(each => keepsOutput(each)))
 		return hold(`${kill} in a command that passes it on, which may run it`);
 	// echo 'rm -rf ~/.pappardelle' > x.sh
-	const script = reading.invocations
+	const script = invocations
 		.map(({words}) => writtenAboutState(words))
 		.find(Boolean);
-	if (script && reading.invocations.some(each => keepsOutput(each)))
+	if (script && invocations.some(each => keepsOutput(each)))
 		return hold(`${script.source} may be a script that writes ${STATE}`);
 	// strace $(git log -1 --format=%s), and a bd that isn't the known one.
-	if (kill && reading.invocations.some(each => takesOutput(each)))
+	if (kill && invocations.some(each => takesOutput(each)))
 		return hold(`${kill} in text another program may be given`);
 	if (kill && SETS_PATH.test(unquoted(whole.command)))
 		return hold(`${kill} given to a program that PATH may change`);
 	// git log -1 --format=%B --output=x; sh x
-	const runs = kill && reading.invocations.find(each => runsFile(each));
+	const runs = kill && invocations.find(each => runsFile(each));
 	if (runs)
 		return hold(
 			`${kill} in a command that also runs a script, which may be it`,
 		);
 	const listed = new Set(
-		reading.invocations.flatMap(({words, assigns, redirects}) =>
+		invocations.flatMap(({words, assigns, redirects}) =>
 			[
 				...words,
 				...assigns.map(({value}) => value),
@@ -335,7 +356,7 @@ async function checkScript(
 		return hold(`${killIn(unlisted)} in a word that a program may be given`);
 	const arrays = [
 		...reading.words.map(({source}) => source),
-		...reading.invocations.flatMap(({assigns}) =>
+		...invocations.flatMap(({assigns}) =>
 			assigns.map(({name, value}) => `${name}=${value.source}`),
 		),
 	];
@@ -361,7 +382,7 @@ async function checkScript(
 	whole.found?.state.add(reading);
 	for (const name of reading.functions) whole.functions.add(name);
 	const checked = new Set<string>();
-	for (const invocation of reading.invocations) {
+	for (const invocation of invocations) {
 		// A loop runs the same command in the same state more than once.
 		const seen = JSON.stringify(invocation);
 		if (checked.has(seen)) continue;
@@ -465,6 +486,7 @@ class Check {
 		const shell = set.find(
 			({name, value: {values, spelled}}) =>
 				RUN_BY_OTHERS.test(name) &&
+				!EDITOR_SET.test(`${name}=x`) &&
 				(values ?? [spelled]).some(each => RUNS_INPUT.test(programName(each))),
 		);
 		if (shell)
@@ -492,11 +514,17 @@ class Check {
 						.flatMap(word => scriptsIn(word) ?? [word.spelled])),
 			// EDITOR='rm x' git commit runs it.
 			...set
-				.filter(({name}) => RUN_BY_OTHERS.test(name))
+				.filter(
+					({name, value}) =>
+						// An editor is given a file, not this command's input.
+						!EDITORS.has(value.spelled) && RUN_BY_OTHERS.test(name),
+				)
 				.flatMap(({value}) => scriptsIn(value) ?? [value.spelled]),
 		];
 		const verdict = await at.scripts(wraps.filter(script => script !== null));
 		if (verdict.kind === 'hold') return verdict;
+		const edited = await at.editors(words.slice(0, start + 1));
+		if (edited.kind === 'hold') return edited;
 		const program = words.slice(start);
 		// They join their words into a script: watch ls ';' rm x.
 		if (
@@ -514,6 +542,44 @@ class Check {
 				? [...withInput(program, placeholder(wrappers)), FROM_INPUT]
 				: program,
 		);
+	}
+
+	/** The editors it sets, each run on a file whose text the agent wrote. */
+	private async editors(
+		before: readonly ExpandedWord[],
+	): Promise<ApprovalVerdict> {
+		const {assigns, words, cwd} = this.invocation;
+		const settings = [
+			...assigns.map(({name, value}) => ({
+				spelled: `${name}=${value.spelled}`,
+				values: value.values?.map(each => `${name}=${each}`) ?? null,
+			})),
+			...(DECLARES.has(programName(before.at(-1)?.spelled ?? ''))
+				? words
+				: before),
+		];
+		for (const {spelled, values} of settings) {
+			if (!values && EDITOR_SET.test(spelled))
+				return hold("an editor that can't be read");
+			for (const value of values ?? []) {
+				const editor = EDITOR_SET.exec(value)?.[1];
+				if (!editor) continue;
+				// Its own shell gives it the file as $1.
+				if (/[$`<#]/.test(editor)) return hold("an editor that can't be read");
+				const verdict = await checkScript(
+					edits(editor),
+					this.policy,
+					this.whole,
+					{
+						cwd,
+						depth: this.depth + 1,
+					},
+				);
+				if (verdict.kind === 'hold') return verdict;
+			}
+		}
+
+		return approve;
 	}
 
 	/** Checks a program and its arguments, past any wrapper. */
@@ -568,7 +634,12 @@ class Check {
 		// GIT_WORK_TREE and GIT_DIR put its files somewhere else.
 		const elsewhere =
 			name === 'git' && GIT_ELSEWHERE.test(unquoted(this.whole.command));
-		await this.whole.found?.links.add(words, elsewhere ? null : this.runsIn);
+		// ln -s $X l is not ln -s l: the reading with $X there records it.
+		if (
+			!COPIES.has(name) ||
+			this.invocation.dropped.every(({values}) => values)
+		)
+			await this.whole.found?.links.add(words, elsewhere ? null : this.runsIn);
 		const files = filesWritten(name, args);
 		const written = await this.writes(files, name);
 		if (written.kind === 'hold') return written;
@@ -739,6 +810,7 @@ class Check {
 		const args = words.slice(1);
 		if (name === 'git') return this.git(words);
 		if (TMUX.has(name)) return this.tmux(name, words);
+		if (name === 'rex') return this.rex(args);
 		if (DELETES.has(name)) return this.deletes(name, args);
 		if (name === 'find') return this.finds(args, chain);
 		// It joins its words into a script too: ssh h ls ';' rm x.
@@ -791,9 +863,7 @@ class Check {
 			if (unread)
 				return hold(`a push with ${unread.source}, which can't be read`);
 			for (const from of gitDirectory(words, this.cwd) ?? []) {
-				const link = await this.whole.links.reach(from, true, {
-					surely: true,
-				});
+				const link = await this.whole.links.reach(from, true, {named: true});
 				if (link)
 					return hold(
 						`a push through ${link}, which the command may make a link`,
@@ -827,8 +897,14 @@ class Check {
 		const at = shellScriptAt(spelled);
 		if (at !== null) {
 			const scripts = words[at] ? scriptsIn(words[at]) : null;
-			return scripts === null
-				? hold(`${name} -c runs a script that can't be read`)
+			if (scripts === null)
+				return hold(`${name} -c runs a script that can't be read`);
+			// bash -T -c '…' runs a DEBUG trap in subshells too.
+			const options = spelled.slice(1, at).join(' ');
+			return (/(?:^|\s)-\w*T|functrace|extdebug/.test(options) ||
+				/\b(?:SHELL|BASH)OPTS=/.test(this.whole.command)) &&
+				scripts.some(script => /\btrap\b/.test(script))
+				? hold(`${name} runs a trap in subshells too`)
 				: this.scripts(scripts);
 		}
 
@@ -848,14 +924,19 @@ class Check {
 			})),
 		);
 		for (const {index, text, rest} of texts) {
+			const isCode =
+				CODE_OPTION.test(spelled[index - 1] ?? '') || /^-[ceE]./.test(text);
 			const isScript = /\s/.test(text.trim());
 			const named = programName(text);
 			const code =
 				TAKES_CODE.test(name) ||
 				(RUNS_INPUT.test(name) && !name.endsWith('sh'));
-			// python3 -c 'import os; os.symlink(a, b)'
-			if (code && /symlink|\blink(?:Sync)?\(/.test(text))
-				this.whole.found?.links.addIn(null);
+			// python3 -c 'import os; os.symlink(a, b)', deno eval '…'
+			if (
+				(isCode && CODE_LINKS.test(text)) ||
+				(code && /(?:symlink|\blink)\w*\(/.test(text))
+			)
+				this.whole.found?.links.addAnywhere();
 			if (isScript) {
 				const names = code ? [named] : namesIn(text);
 				const runs = names.some(each => runsWhenNamed(each));
@@ -866,7 +947,11 @@ class Check {
 				if (runs) return verdict;
 				// Text such as "won't mv files", or a script that can't be read.
 				this.whole.found?.links.addIn(null);
-			} else if (runsWhenNamed(named)) {
+			} else if (
+				runsWhenNamed(named) &&
+				// A script of its own that wraps rex gives it a server.
+				!(named === 'rex' && (name === 'qenv' || this.isLocal(spelled[0]!)))
+			) {
 				const verdict = await anywhere.program(rest, chain + 1);
 				// That read the words after it too, unless they are its text.
 				if (verdict.kind === 'hold' || !TAKES_TEXT.has(named)) return verdict;
@@ -905,12 +990,17 @@ class Check {
 		)
 			return hold('a tmux command that runs a shell command');
 		const {sockets, command, options} = tmuxOptions(args);
-		// tmux ls \; "$x" runs a second command.
-		const next = args.find(
-			(word, index) => !word.values && spelled[index - 1]?.endsWith(';'),
-		);
+		const commands = [
+			command,
+			// tmux ls $s $c: $s may be the ; before $c.
+			...args.filter(
+				({source, values, several}, index) =>
+					(index > 0 && mayEndCommand(args[index - 1]!)) ||
+					(!values && several && source.includes(';')),
+			),
+		];
 		const unread =
-			name === 'tmux' && ((command && !command.values) || next !== undefined);
+			name === 'tmux' && commands.some(word => word && !word.values);
 		if (at === -1 && !unread) return approve;
 		const acts = at === -1 ? "a tmux command that can't be read" : spelled[at]!;
 		// A name such as x/.. would put the socket directory at /tmp itself.
@@ -955,6 +1045,72 @@ class Check {
 		return isolated ? approve : hold(`${acts} outside an isolated socket`);
 	}
 
+	/** Typing into a Rex server or ending what runs there, as for tmux. */
+	private async rex(words: readonly ExpandedWord[]): Promise<ApprovalVerdict> {
+		const end = words.findIndex(({spelled}) => spelled === '--');
+		const args = end === -1 ? words : words.slice(0, end);
+		const spelled = args.map(word => word.spelled);
+		if (spelled.some(word => /^(?:-h|--help)$/.test(word))) return approve;
+		const operands = args.filter(
+			(word, index) =>
+				!word.spelled.startsWith('-') &&
+				!REX_TAKES_VALUE.test(spelled[index - 1] ?? ''),
+		);
+		const [verb, noun] = operands;
+		const verbs = (verb?.values ?? []).flatMap(value =>
+			(REX_GROUPS.has(value) && noun ? (noun.values ?? [null]) : ['']).map(
+				each => each !== null && `${value} ${each}`.trim(),
+			),
+		);
+		const acts = verbs.find(each => each && REX_ACTS.test(each));
+		if (!acts && (!verb || verb.values) && !verbs.includes(false))
+			return approve;
+		return (await this.hasOwnRex(args))
+			? approve
+			: hold(
+					`${acts ? `rex ${acts}` : "a rex command that can't be read"} outside an isolated server`,
+				);
+	}
+
+	/**
+	 * Whether rex runs on a server in a temporary directory: the one named, or
+	 * the one of the home or runtime directory it is given. Else whether the
+	 * script moves it there, or sources a file, which may.
+	 */
+	private async hasOwnRex(args: readonly ExpandedWord[]): Promise<boolean> {
+		const {assigns, words} = this.invocation;
+		const given = (name: RegExp) => [
+			...assigns
+				.filter(assign => name.test(`${assign.name}=`))
+				.map(({value}) => value.values),
+			...valuesAfter(words, name).map(({values}) => values),
+		];
+		const named = [
+			...given(/^REX_SERVER=/),
+			...valuesAfter(args, /^(?:-\w*S|--server(?:=|$))/).map(
+				({values}) => values,
+			),
+		];
+		const places =
+			named.length > 0 ? named.slice(-1) : given(/^(?:XDG_RUNTIME_DIR|HOME)=/);
+		if (places.length === 0 || (named.length === 0 && places.includes(null)))
+			return MOVES_REX.test(this.whole.command);
+		for (const place of places.flat())
+			if (place === null || !(await this.isTemporary(rexSocket(place))))
+				return false;
+		return true;
+	}
+
+	private async isTemporary(target: string): Promise<boolean> {
+		const {roots, reserved} = this.policy;
+		return (
+			!mayClimb(target) &&
+			roots.some(root => target.startsWith(root)) &&
+			!reserved.some(root => target.startsWith(root)) &&
+			(await this.whole.links.reach(target, true)) === null
+		);
+	}
+
 	/** Whether every value of a socket is under a /tmp/q-* directory. */
 	private async isolated(sockets: Values): Promise<boolean> {
 		if (!sockets) return false;
@@ -976,7 +1132,11 @@ class Check {
 		const targets = args.filter(({spelled}, index) =>
 			end === -1 || index < end ? !spelled.startsWith('-') : index > end,
 		);
-		if (targets.length === 0) return hold(`${what} with no target`);
+		// rm -rf $D deletes nothing when D is empty.
+		if (targets.length === 0)
+			return this.invocation.dropped.length > 0
+				? approve
+				: hold(`${what} with no target`);
 		for (const target of targets) {
 			const verdict = await this.target(what, target);
 			if (verdict.kind === 'hold') return verdict;
@@ -1158,15 +1318,13 @@ class Check {
 		return true;
 	}
 
-	/** Holds when one of `words` is agent configuration in the worktree. */
+	/** Holds when one of `words` is agent configuration in the checkout. */
 	private async writes(
 		words: readonly ExpandedWord[],
 		what: string,
 	): Promise<ApprovalVerdict> {
-		const {worktree} = this.policy;
-		const roots = worktree
-			? [worktree, await resolveReal(worktree, this.policy)]
-			: [];
+		const checkout = this.policy.worktree ?? this.policy.mainRoot;
+		const roots = [checkout, await resolveReal(checkout, this.policy)];
 		for (const {spelled, values, source} of words) {
 			const held = hold(`${what} writes ${source}, agent configuration`);
 			// These are held in any directory, the main checkout's too.
@@ -1177,7 +1335,6 @@ class Check {
 				)
 			)
 				return held;
-			if (!worktree) continue;
 			if (!values) {
 				// What follows the last expansion is the path inside what it names.
 				if (
@@ -1324,7 +1481,7 @@ const killIn = ({
 
 /** Settings whose value git runs as a command. */
 const GIT_RUNS =
-	/^(?:core\.(?:editor|pager|sshcommand|askpass|fsmonitor)|sequence\.editor|pager\..+|diff\.external|.+\.(?:cmd|textconv|clean|smudge|process|driver|helper))$/i;
+	/^(?:core\.(?:pager|sshcommand|askpass|fsmonitor)|pager\..+|diff\.external|.+\.(?:cmd|textconv|clean|smudge|process|driver|helper))$/i;
 /** The subcommands that have rules of their own. */
 const GIT_CHECKED = /^(?:push|stash|worktree|config|rebase|bisect|submodule)$/;
 
@@ -1343,6 +1500,7 @@ function gitScripts(
 		const [, name, value] = /^([^=]*)=(.*)$/s.exec(setting) ?? [];
 		if (!name || !value) return [];
 		if (value.startsWith('!')) return [value.slice(1)];
+		if (/editor$/i.test(name)) return [edits(value)];
 		return GIT_RUNS.test(name) ? [value] : [];
 	});
 	const attached =
@@ -1353,6 +1511,12 @@ function gitScripts(
 			: [];
 	return [...kept, ...attached];
 }
+
+/** An editor as git runs it, on a file that holds text the agent wrote. */
+const edits = (editor: string): string => `${editor} /dev/stdin`;
+
+/** The path of a rex server given as unix:///x. */
+const rexSocket = (server: string): string => server.replace(/^unix:\/\//, '');
 
 /** The word xargs or parallel puts its input in place of. */
 function placeholder(wrappers: readonly string[]): string {
@@ -1549,6 +1713,7 @@ const runsWhenNamed = (name: string) =>
 		'git',
 		'pappardelle',
 		'qkill',
+		'rex',
 		'rsync',
 		'scp',
 		'ssh',
@@ -1573,6 +1738,9 @@ function takesText(name: string, spelled: readonly string[]): boolean {
 		)
 	);
 }
+
+const mayEndCommand = ({values}: ExpandedWord): boolean =>
+	!values || values.some(value => value.endsWith(';'));
 
 const STDIN = /^(?:-|\/dev\/(?:stdin|fd\/.*)|\/proc\/.*)$/;
 /** The options that take a value, by interpreter. */
@@ -1603,9 +1771,18 @@ function runsItsInput(
 			!/^[-+]./.test(word) && !takesValue?.test(spelled[index - 1] ?? ''),
 	);
 	const script = spelled[at];
-	if (script?.startsWith('<(')) return true;
-	if (script && STDIN.test(script)) return true;
+	// bash $OPTS may be bash -s, which runs its input.
 	const options = at === -1 ? spelled : spelled.slice(0, at);
+	if (
+		fed &&
+		(shell || !options.some(word => CODE_OPTION.test(word))) &&
+		args.slice(0, at + 1).some(word => mayBeOption(word))
+	)
+		return true;
+	if (script?.startsWith('<(')) return true;
+	// /dev/std?n and /dev//stdin are the input too.
+	if (script && (STDIN.test(script) || /^\/+(?:\.\/+)*dev\//.test(script)))
+		return true;
 	return (
 		fed && (at === -1 || (shell && options.some(word => /^-\w*s/.test(word))))
 	);
@@ -1735,6 +1912,14 @@ function runsFile({words, redirects, assigns}: Invocation): boolean {
 }
 
 const SETS_PATH = /(?:^|[\s;&|(])(?:PATH|path)\+?=/;
+
+/** Whether a word that isn't known may be an option, or name the input. */
+const mayBeOption = ({spelled, values, several}: ExpandedWord): boolean =>
+	// "$DIR/x.sh" is a file.
+	(!values && (several || !/\/[\w-]+\.\w+$/.test(spelled))) ||
+	(values !== null &&
+		values.length > 1 &&
+		values.some(value => /^(?:[-+]|$)/.test(value) || STDIN.test(value)));
 
 /** The words of a script in an argument, such as sed's or vim's. */
 const scriptWords = (word: ExpandedWord): ExpandedWord[] =>

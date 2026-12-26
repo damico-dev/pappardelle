@@ -89,6 +89,11 @@ export class LinkRecorder {
 		this.record(unpackedIn(directories, null));
 	}
 
+	/** Records that code may have made a link at any path. */
+	addAnywhere(): void {
+		this.record(null, true);
+	}
+
 	/** The links to judge paths with, once the whole command was read. */
 	async finish(): Promise<WrittenLinks> {
 		const links = new WrittenLinks(
@@ -192,20 +197,21 @@ export class WrittenLinks {
 	}
 
 	/**
-	 * The last part of `target` that may be a link the command made. `surely`:
-	 * only one where something was put, not one that could be anywhere.
+	 * The last part of `target` that may be a link the command made. `named`:
+	 * only where the command says it puts files, not where it may put them
+	 * anywhere.
 	 */
 	async reach(
 		target: string,
 		followLast: boolean,
-		{surely = false} = {},
+		{named = false} = {},
 	): Promise<string | null> {
 		const passed = await this.passed(target, followLast);
 		if (passed.length > 0 || this.none) return passed.at(-1)?.at ?? null;
 		for (const spelled of await this.spellings(target)) {
 			const way = wayTo(spelled);
 			const at = (followLast ? way : way.slice(0, -1)).findLast(each =>
-				this.mayBeUnpacked(each, surely),
+				this.mayBeUnpacked(each, named),
 			);
 			if (at) return at;
 		}
@@ -221,11 +227,11 @@ export class WrittenLinks {
 		return this.places.get(keyOf(at)) ?? [];
 	}
 
-	private mayBeUnpacked(at: string, surely = false): boolean {
+	private mayBeUnpacked(at: string, named = false): boolean {
 		const key = keyOf(at);
 		if (this.kept.has(key)) return false;
 		return (
-			(this.anywhere && !surely) ||
+			(this.anywhere && !named) ||
 			wayTo(at)
 				.slice(0, -1)
 				.flatMap(directory => this.madeAt(directory))
@@ -325,7 +331,7 @@ const isOption = ({spelled, values}: ExpandedWord) =>
 	(values ?? [spelled]).some(value => /^-./.test(value));
 
 /** What follows each option: -C dir, -Cdir, -xC dir, --directory=dir. */
-const valuesAfter = (
+export const valuesAfter = (
 	args: readonly ExpandedWord[],
 	option: RegExp,
 ): ExpandedWord[] =>

@@ -7,6 +7,10 @@
 // loop or a program that can't be read, no variable and no directory is known.
 // A variable stands for every value the command gives it anywhere, so that no
 // mistake about the order things run in can hide one.
+//
+// A rule that holds only a value it can read would miss one the walk no longer
+// knows. So the command is also followed as if what isn't followed changed
+// nothing: these are its guesses, which can hold it and never approve it.
 
 import path from 'node:path';
 import {
@@ -62,6 +66,8 @@ export type Invocation = {
 	reads: boolean;
 	/** The variables set in front of it, or all it does when it has no words. */
 	assigns: ReadonlyArray<{name: string; value: ExpandedWord}>;
+	/** Words left out of it, since each may be empty and unquoted. */
+	dropped: readonly ExpandedWord[];
 };
 
 type WalkOptions = {
@@ -78,6 +84,8 @@ const MAX_CALL_DEPTH = 8;
 const MAX_STEPS = 20_000;
 /** Readings after which a variable that keeps growing stops being known. */
 const MAX_READINGS = 4;
+/** How many words that may be empty are each read as there and as not. */
+const MAX_EMPTY = 4;
 
 type State = {
 	/**
@@ -94,6 +102,11 @@ type State = {
 type Outcome = {ok: State | null; failed: State | null};
 
 const either = (state: State | null): Outcome => ({ok: state, failed: state});
+
+const joinOutcomes = (...outcomes: readonly Outcome[]): Outcome => ({
+	ok: join(...outcomes.map(({ok}) => ok)),
+	failed: join(...outcomes.map(({failed}) => failed)),
+});
 
 function union(left: Values, right: Values): Values {
 	if (!left || !right) return null;
@@ -236,11 +249,30 @@ const textOf = (word: Word): string | null =>
 		: null;
 
 /** Whether a redirect gives a command input that isn't a file. */
-const feeds = ({op, target}: Redirect): boolean =>
-	op.includes('<') &&
-	(!op.endsWith('<') ||
-		op.includes('<<') ||
-		target.parts.some(part => part.kind === 'process'));
+const feeds = ({op, descriptor, target}: Redirect): boolean =>
+	// 0>&3 is 0<&3.
+	(op.startsWith('>') && /^0+$/.test(descriptor)) ||
+	(op.includes('<') &&
+		(!op.endsWith('<') ||
+			op.includes('<<') ||
+			target.parts.some(part => part.kind === 'process')));
+
+/** Whether it isn't an option with an x: jobs -lx rm runs rm. */
+const isPlainOption = (value: string): boolean => !/^-\w*x/.test(value);
+
+/** Whether a command is an exec, past what may come before it. */
+function isExec(words: readonly Word[]): boolean {
+	const texts = words.map(word => textOf(word));
+	const at = texts.indexOf('exec');
+	return (
+		at !== -1 &&
+		texts
+			.slice(0, at)
+			.every(
+				text => text === null || PRECOMMANDS.has(text) || text.startsWith('-'),
+			)
+	);
+}
 
 /** The commands and loops directly inside a node, and the words it expands. */
 function insideOf(node: ShellNode): {nodes: ShellNode[]; words: Word[]} {
@@ -338,7 +370,10 @@ function changesIn(node: ShellNode, before?: Changes): Changes {
 	if (node.kind === 'for') set.push(node.name);
 	if (node.kind === 'simple') {
 		set.push(...node.assignments.map(({name}) => name));
-		const texts = node.words.map(word => textOf(word));
+		// printf {-v,D} x sets D.
+		const texts = node.words.map(word =>
+			isPattern(word) && textOf(word) !== '[' ? null : textOf(word),
+		);
 		const at = programAt(texts);
 		const program = texts[at] ?? '';
 		const byBuiltin = setByBuiltin(program, texts.slice(at + 1));
@@ -390,11 +425,43 @@ const leaves = (args: readonly ExpandedWord[]): boolean =>
 const mayFail = ({op, target}: Redirect): boolean =>
 	!op.startsWith('<<') && !/^(?:[12-]|\/dev\/null)$/.test(target.source);
 
-/** Whether some of a word is quoted, so that the shell keeps it when empty. */
-const isKept = ({parts}: Word): boolean =>
+/** A word of a command, and what it can be there. */
+type GivenWord = {written: Word; word: ExpandedWord};
+/** One way the shell may read a command's words. */
+type GivenWords = {given: GivenWord[]; dropped: ExpandedWord[]};
+
+/** "$@" and "${a[@]}", which are no word when there is nothing in them. */
+const NO_WORDS = /^(?:"(?:\$@|\$\{[^"}]*@[^"}]*\})")+$/;
+/** Whether the shell may make other words of what is written. */
+const isPattern = ({parts}: Word): boolean =>
 	parts.some(
-		part => part.kind === 'process' || part.kind === 'opaque' || part.quoted,
+		part => part.kind === 'text' && !part.quoted && /[*?[{]/.test(part.text),
 	);
+
+/** Whether an unquoted word may be empty, and the shell then drops it. */
+function mayBeEmpty({parts}: Word, {values}: ExpandedWord): boolean {
+	if (parts.some(part => 'quoted' in part && part.quoted)) return false;
+	return (
+		values?.includes('') ??
+		parts.every(part =>
+			part.kind === 'text'
+				? /^(?:[{},]*,[{},]*)?$/.test(part.text)
+				: part.kind !== 'process',
+		)
+	);
+}
+
+/** `word` where it isn't empty. */
+function whenNotEmpty(word: ExpandedWord): ExpandedWord {
+	const values = word.values?.filter(Boolean) ?? [];
+	return values.length === 0
+		? word
+		: {
+				...word,
+				values,
+				spelled: values.length === 1 ? values[0]! : word.spelled,
+			};
+}
 
 /** Whether a program's name may turn out to be a builtin or a function. */
 function mayBeBuiltin({values, several, spelled}: ExpandedWord): boolean {
@@ -415,9 +482,13 @@ class GivenValues {
 	settles = false;
 	private readonly values = new Map<string, Values>();
 
+	/** `guesses`: whether to keep what is known when another value isn't. */
+	constructor(private readonly guesses: boolean) {}
+
 	add(name: string, values: Values) {
+		if (this.guesses && (!values || this.settles)) return;
 		const known = this.values.has(name) ? this.values.get(name)! : [];
-		const all = union(known, values);
+		const all = union(known, values) ?? (this.guesses ? known : null);
 		if (known === null || all?.length === known.length) {
 			if (!this.values.has(name)) this.values.set(name, known);
 			return;
@@ -452,6 +523,10 @@ class Walker {
 	/** Whether a pipe or a heredoc is the input of what runs. */
 	private fed = false;
 	private reads = false;
+	/** Whether an exec gives the shell itself another input: exec < <(x). */
+	private refed = false;
+	/** Whether a glob that matches nothing may be no word. */
+	private readonly dropsGlobs: boolean;
 	/** An IFS other than the shell's own splits a value anywhere. */
 	private readonly splitsAnywhere: boolean;
 	private readonly mentionsCdpath: boolean;
@@ -473,10 +548,13 @@ class Walker {
 		command: string,
 		private readonly options: WalkOptions,
 		private readonly given: GivenValues,
+		/** Whether to follow it as if what isn't followed changed nothing. */
+		private readonly guesses: boolean,
 	) {
 		this.fed = options.fed ?? false;
 		const text = unquoted(command);
 		this.splitsAnywhere = /\bIFS\b/.test(text);
+		this.dropsGlobs = /null_?glob/i.test(text);
 		this.mentionsCdpath = /\bcdpath\b/i.test(text);
 		this.mentionsTmpdir = /\bTMPDIR\b/.test(text);
 	}
@@ -491,13 +569,17 @@ class Walker {
 		};
 		// unset -f brings back the builtin a function replaces.
 		const start = [...this.functions.keys()].some(name => BUILTINS.has(name))
-			? loseAll(known)
+			? this.lost(known)
 			: known;
 		const {ok, failed} = this.isolated(() => this.script(script, start));
 		// One that is never called may still run some other way, such as from a
 		// hook, so its body is read with only what it sets itself known.
-		const end = join(ok, failed) ?? loseAll(start);
-		const later: State = {...end, variables: new Map(), cwd: null};
+		const end = join(ok, failed) ?? this.lost(start);
+		const later: State = {
+			...end,
+			variables: new Map(),
+			cwd: this.guesses ? end.cwd : null,
+		};
 		for (const [name, definitions] of this.functions)
 			if (this.exposed || HOOK.test(name) || !this.called.has(name))
 				for (const {body} of definitions)
@@ -547,6 +629,13 @@ class Walker {
 				: [];
 		for (const {text} of redirects)
 			if (text) this.heredocs.push({text, nested});
+		this.refed ||=
+			node.kind === 'simple' &&
+			isExec(node.words) &&
+			redirects.some(
+				({op, descriptor}) =>
+					/^0+$/.test(descriptor) || (op.startsWith('<') && descriptor === ''),
+			);
 		const bodies = redirects.flatMap(({body}) => body);
 		const scripts = [...words.flatMap(({parts}) => parts), ...bodies].flatMap(
 			part => scriptsOf(part),
@@ -607,7 +696,7 @@ class Walker {
 		if (++this.steps > MAX_STEPS)
 			throw new UnreadableShell('too many ways it can run');
 		// Code after an exit doesn't run; what it says is still checked.
-		const state = reached ?? loseAll(EMPTY);
+		const state = reached ?? this.lost({...EMPTY, cwd: this.options.cwd});
 		const outcome = this.reachable(node, state);
 		if (!reached) return either(null);
 		for (const [script, set] of this.traps)
@@ -745,10 +834,10 @@ class Walker {
 				// It can be called at any point from here.
 				const changes = changesIn(node.body);
 				const after = changes.all
-					? loseAll(state)
+					? this.lost(state)
 					: this.define(without(state, changes.names), node.name);
 				return {
-					ok: changes.moves ? {...after, cwd: null} : after,
+					ok: changes.moves && !this.guesses ? {...after, cwd: null} : after,
 					failed: null,
 				};
 			}
@@ -773,7 +862,7 @@ class Walker {
 			const next = join(head, result.next, ...breaks)!;
 			// A trap set in one pass can run in any state of the next.
 			if (same(next, head) && this.traps.size === traps) break;
-			head = index < MAX_LOOP_PASSES ? next : loseAll(next);
+			head = index < MAX_LOOP_PASSES ? next : this.lost(next);
 		}
 
 		this.breaks = outer;
@@ -857,6 +946,7 @@ class Walker {
 				fed: false,
 				reads: false,
 				assigns: [],
+				dropped: [],
 			});
 		return after;
 	}
@@ -870,49 +960,79 @@ class Walker {
 			node.redirects,
 			this.forget(start, setByExpanding([...values, ...node.words])),
 		);
-		const expanded = node.words
-			.map(word => ({written: word, word: this.expand(word, state)}))
-			// The shell drops an unquoted word that is empty: E=; $E rm x runs rm.
-			.filter(
-				({written, word}) =>
-					isKept(written) || word.values?.length !== 1 || word.values[0] !== '',
-			);
-		const words = expanded.map(({word}) => word);
-		this.invocations.push({
-			words,
-			assigns: node.assignments.map(({name, value}) => ({
-				name,
-				value: this.expand(value, state, {assigns: true}),
-			})),
-			// redirects() recorded them.
-			redirects: [],
-			cwd: state.cwd,
-			fed: this.fed || node.redirects.some(redirect => feeds(redirect)),
-			reads: this.reads || node.redirects.some(({op}) => op === '<'),
-		});
+		const readings = this.readings(node.words, state);
+		for (const {given, dropped} of readings)
+			this.invocations.push({
+				words: given.map(({word}) => word),
+				assigns: node.assignments.map(({name, value}) => ({
+					name,
+					value: this.expand(value, state, {assigns: true}),
+				})),
+				// redirects() recorded them.
+				redirects: [],
+				cwd: state.cwd,
+				fed:
+					this.fed ||
+					this.refed ||
+					node.redirects.some(redirect => feeds(redirect)),
+				reads: this.reads || node.redirects.some(({op}) => op === '<'),
+				dropped,
+			});
 		const outcome =
 			node.words.length === 0
 				? this.assignments(node, state)
-				: this.command(node, expanded, state);
+				: this.command(node, readings, state);
 		return node.redirects.some(redirect => mayFail(redirect))
 			? {ok: outcome.ok, failed: join(outcome.failed, state)}
 			: outcome;
 	}
 
+	/**
+	 * The words as written, and again without each that may be empty: the shell
+	 * drops an unquoted one, and the words after it move up.
+	 */
+	private readings(words: readonly Word[], state: State): GivenWords[] {
+		let readings: GivenWords[] = [{given: [], dropped: []}];
+		let empty = 0;
+		for (const written of words) {
+			const word = this.expand(written, state);
+			const mayDrop =
+				mayBeEmpty(written, word) ||
+				NO_WORDS.test(written.source) ||
+				(this.dropsGlobs && isPattern(written));
+			// Past the limit, only the reading without any of them.
+			const without = mayDrop
+				? readings.slice(++empty > MAX_EMPTY ? -1 : 0)
+				: [];
+			const there = mayBeEmpty(written, word) ? whenNotEmpty(word) : word;
+			readings = [
+				...readings.map(({given, dropped}) => ({
+					given: [...given, {written, word: there}],
+					dropped,
+				})),
+				...without.map(({given, dropped}) => ({
+					given,
+					dropped: [...dropped, word],
+				})),
+			];
+		}
+
+		return readings;
+	}
+
 	/** What a program, a function or a builtin leaves behind. */
 	private command(
 		node: SimpleCommand,
-		expanded: ReadonlyArray<{written: Word; word: ExpandedWord}>,
+		readings: readonly GivenWords[],
 		state: State,
 	): Outcome {
 		// D=x f sets D for f, and in some shells after it.
 		const inner = this.assignAll(node, state);
 		const names = node.assignments.map(({name}) => name);
-		const outcome = this.shellsOwn(
-			expanded.map(({written}) => written),
-			expanded.map(({word}) => word),
-			inner,
-			names.length > 0,
+		const outcome = joinOutcomes(
+			...readings.map(({given}) =>
+				this.shellsOwn(given, inner, names.length > 0),
+			),
 		);
 		return names.length === 0
 			? outcome
@@ -947,15 +1067,20 @@ class Walker {
 		return without(state, names);
 	}
 
-	/** Goes on with nothing known, after what isn't followed. */
+	/** What is known after what isn't followed: nothing, unless it guesses. */
+	private lost(state: State): State {
+		return this.guesses ? state : loseAll(state);
+	}
+
+	/** Goes on after what isn't followed. */
 	private lose(state: State): Outcome {
 		this.exposed = true;
-		return either(loseAll(state));
+		return either(this.lost(state));
 	}
 
 	/** The same for a break or a return that may leave any loop or function. */
 	private leaveSomewhere(state: State): Outcome {
-		const lost = loseAll(state);
+		const lost = this.lost(state);
 		for (const way of this.ways) way.push(lost);
 		return either(lost);
 	}
@@ -1005,14 +1130,15 @@ class Walker {
 	}
 
 	private shellsOwn(
-		written: readonly Word[],
-		words: readonly ExpandedWord[],
+		given: readonly GivenWord[],
 		state: State,
 		prefixed: boolean,
 	): Outcome {
+		const words = given.map(({word}) => word);
 		const at = programAt(words.map(({spelled}) => spelled));
 		const [first] = words.slice(at);
-		if (!first) return either(state);
+		// An exec with no program leaves only its redirects.
+		if (!first) return at > 0 ? this.lose(state) : either(state);
 		const program = first.spelled;
 		if (
 			mayBeBuiltin(first) ||
@@ -1022,7 +1148,7 @@ class Walker {
 		)
 			return this.lose(state);
 		const args = words.slice(at + 1);
-		const argWords = written.slice(at + 1);
+		const argWords = given.slice(at + 1).map(({written}) => written);
 		const texts: Argument[] = args.map(({values}) =>
 			values?.length === 1 ? values[0]! : null,
 		);
@@ -1038,11 +1164,10 @@ class Walker {
 				? {ok: null, failed: null}
 				: either(state);
 			for (const {body} of definitions) {
-				const outcome = this.inCall(() => this.node(body, state));
-				after = {
-					ok: join(after.ok, outcome.ok),
-					failed: join(after.failed, outcome.failed),
-				};
+				after = joinOutcomes(
+					after,
+					this.inCall(() => this.node(body, state)),
+				);
 			}
 
 			return after;
@@ -1055,7 +1180,10 @@ class Walker {
 			case 'cd':
 			case 'chdir': {
 				const cwd = prefixed ? null : this.moved(argWords, state);
-				return {ok: {...state, cwd}, failed: state};
+				return {
+					ok: {...state, cwd: cwd ?? (this.guesses ? state.cwd : null)},
+					failed: state,
+				};
 			}
 
 			case 'exit': {
@@ -1085,14 +1213,20 @@ class Walker {
 					throw new UnreadableShell("an eval of words that aren't known");
 				const after = this.script(this.parsed(script.join(' ')), state);
 				return {
-					ok: after.ok && loseAll(after.ok),
-					failed: after.failed && loseAll(after.failed),
+					ok: after.ok && this.lost(after.ok),
+					failed: after.failed && this.lost(after.failed),
 				};
 			}
 
 			case 'source':
 			case '.': {
 				return this.lose(state);
+			}
+
+			case 'jobs': {
+				if (args.some(({values}) => values?.every(isPlainOption) !== true))
+					throw new UnreadableShell('a jobs -x, which runs a command');
+				break;
 			}
 
 			case 'trap': {
@@ -1163,7 +1297,7 @@ class Walker {
 				);
 			} else if (!text || !/^[A-Za-z_]\w*$/.test(text)) {
 				// export $(…) can set anything.
-				return loseAll(state);
+				return this.lost(state);
 			}
 		}
 
@@ -1201,11 +1335,11 @@ class Walker {
 		if (scripts === null)
 			throw new UnreadableShell("a trap on words that aren't known");
 		const parsed = scripts.flatMap(script => this.parsed(script));
+		const atExit = signals.every(({spelled}) =>
+			/^(?:(?:SIG)?EXIT|0)$/.test(spelled),
+		);
 		// zsh runs a function's EXIT trap when the function returns.
-		if (
-			this.calls > 0 ||
-			signals.some(({spelled}) => !/^(?:(?:SIG)?EXIT|0)$/.test(spelled))
-		)
+		if (this.calls > 0 || !atExit)
 			this.interrupts.push(...parsed.map(({node}) => node));
 		const anywhere = signals.some(
 			({spelled, values}) => !values || RUNS_ANYWHERE.test(spelled),
@@ -1215,11 +1349,11 @@ class Walker {
 				script,
 				join(
 					this.traps.get(script) ?? null,
-					anywhere ? loseAll(state) : state,
+					anywhere ? this.lost(state) : state,
 				)!,
 			);
 		// zsh keeps one set at the end of a pipe for the whole shell.
-		return this.piped ? this.lose(state) : either(state);
+		return this.piped || !atExit ? this.lose(state) : either(state);
 	}
 
 	private expand(
@@ -1292,18 +1426,16 @@ class Walker {
 			}
 		}
 
-		if (!assigns && !isKept(word)) {
-			// The shell drops the word when it is empty, and only then.
-			const mayBeEmpty = values?.includes('') && values.some(Boolean);
-			// bash makes $Da $Db of $D{a,b}.
-			const names = word.parts.some(part => part.kind === 'parameter');
-			const lists = word.parts.some(
-				part => part.kind === 'text' && part.text.includes('{'),
-			);
-			if (mayBeEmpty || (names && lists)) {
-				values = null;
-				several = true;
-			}
+		// bash makes $Da $Db of $D{a,b}.
+		if (
+			!assigns &&
+			word.parts.some(part => part.kind === 'parameter' && !part.quoted) &&
+			word.parts.some(
+				part => part.kind === 'text' && !part.quoted && part.text.includes('{'),
+			)
+		) {
+			values = null;
+			several = true;
 		}
 
 		return {
@@ -1323,8 +1455,11 @@ class Walker {
 		assigns: boolean,
 	): Values {
 		const here = state.variables.get(name) ?? null;
-		const values = union(here, this.given.of(name));
-		if (!values || this.splitsAnywhere || setByShell(name)) return null;
+		const given = this.given.of(name);
+		const values =
+			this.guesses && !(here && given) ? (here ?? given) : union(here, given);
+		if (!values || (!this.guesses && this.splitsAnywhere) || setByShell(name))
+			return null;
 		// bash splits an unquoted value and reads its globs; zsh doesn't.
 		return !quoted && !assigns && values.some(value => !PLAIN_VALUE.test(value))
 			? null
@@ -1456,6 +1591,8 @@ export type Heredoc = {text: string; nested: boolean};
 /** What a command that could be read may do. */
 export type ReadCommand = {
 	invocations: readonly Invocation[];
+	/** The same, as if what isn't followed changed nothing. */
+	guesses: readonly Invocation[];
 	/** Every word in it, the ones only a loop or a test reads too. */
 	words: readonly ExpandedWord[];
 	/** Every variable it may set by name. */
@@ -1471,6 +1608,23 @@ export type Reading =
 	| ({kind: 'read'} & ReadCommand)
 	| {kind: 'unreadable'; reason: string};
 
+/** Follows a script until every value a variable is given is known at its start. */
+function walked(
+	command: string,
+	script: Script,
+	options: WalkOptions,
+	guesses: boolean,
+): Walker {
+	const given = new GivenValues(guesses);
+	for (let reading = 1; ; reading++) {
+		given.grew = false;
+		const walker = new Walker(command, options, given, guesses);
+		walker.walk(script);
+		if (!given.grew) return walker;
+		given.settles = reading >= MAX_READINGS;
+	}
+}
+
 /**
  * Every command the shell can run for `command`, more than once where it can
  * run in more than one state, or why it can't be followed.
@@ -1478,20 +1632,11 @@ export type Reading =
 export function invocationsOf(command: string, options: WalkOptions): Reading {
 	try {
 		const script = parseShell(command);
-		const given = new GivenValues();
-		let walker = new Walker(command, options, given);
-		walker.walk(script);
-		// Again, until every value a variable is given is known from the start.
-		for (let reading = 1; given.grew; reading++) {
-			given.grew = false;
-			given.settles = reading >= MAX_READINGS;
-			walker = new Walker(command, options, given);
-			walker.walk(script);
-		}
-
+		const walker = walked(command, script, options, false);
 		return {
 			kind: 'read',
 			invocations: walker.invocations,
+			guesses: walked(command, script, options, true).invocations,
 			words: walker.words,
 			sets: walker.sets,
 			functions: [...walker.functions.keys()],
