@@ -3,6 +3,7 @@
 // paths are inside a space.
 
 import path from 'node:path';
+import {bare} from './shell-quote.ts';
 
 export type ApprovalVerdict =
 	| {kind: 'approve'; reason?: string}
@@ -59,23 +60,6 @@ export const RUNS_INPUT =
 /** A git directory given by the environment, so a push isn't the space's. */
 export const GIT_ELSEWHERE = /\bGIT_(?:DIR|WORK_TREE)=/;
 export const ASSIGNMENT = /^[A-Za-z_]\w*=/;
-/** A word as the shell reads it for a name: r''m and \\rm are rm. */
-export function bare(word: string): string {
-	return word.replaceAll(/["'\\]/g, '');
-}
-
-/** A word as written, with the characters $'\x70' and $'\160' stand for. */
-export const unescaped = (source: string): string =>
-	source.replaceAll(/\$'((?:[^'\\]|\\.)*)'/gs, (_, quoted: string) =>
-		quoted.replaceAll(
-			/\\(?:x([\da-fA-F]{1,2})|u([\da-fA-F]{1,4})|U([\da-fA-F]{1,8})|([0-7]{1,3}))/g,
-			(escape, ...codes: Array<string | undefined>) => {
-				const [x, u, long, octal] = codes;
-				const code = Number.parseInt(x ?? u ?? long ?? octal!, octal ? 8 : 16);
-				return code <= 0x10_ff_ff ? String.fromCodePoint(code) : escape;
-			},
-		),
-	);
 
 // Deploys, cloud and production access, and publishing: what an agent may
 // never do without the chef, whatever the model check would say. Each entry
@@ -303,6 +287,13 @@ export function pastRtk<Word extends {spelled: string}>(
 		: pastRtk(words.slice(from));
 }
 
+/** The program a command runs, past wrappers and rtk, and its arguments. */
+export function programIn<Word extends {spelled: string}>(
+	words: readonly Word[],
+): readonly Word[] {
+	return pastRtk(words.slice(invocationStart(words.map(word => word.spelled))));
+}
+
 export function programName(word: string): string {
 	// npx wrangler@3 deploy, deno run npm:wrangler, /usr/bin/doctl, eval
 	// "doctl apps list"
@@ -475,6 +466,11 @@ export function pushToMain(
 	);
 	// The repository is the first positional unless --repo=<name> gave it.
 	const repoGiven = pushArgs.some(word => word.startsWith('--repo='));
+	// What can't be read before the refs may be an option: --mirror.
+	const unread = pushArgs
+		.filter(word => word.startsWith('-') || word === positionals[0])
+		.find(word => /[$`{*?]/.test(word));
+	if (unread) return `a push with ${unread}, which can't be read`;
 	for (const word of positionals.slice(repoGiven ? 0 : 1)) {
 		const refspec = bare(word);
 		// B=main; git push origin $B, or {HEAD:x,HEAD:main}
@@ -561,8 +557,11 @@ export function namesConfigAnywhere(target: string): boolean {
 export const CONFIG_NAMES = ['.claude', '.codex', '.git', '.mcp.json'];
 
 function startsWithConfig(parts: readonly string[]): boolean {
-	// macOS file systems ignore case: .Claude is .claude.
-	const [first = '', second = ''] = parts.map(part => part.toLowerCase());
+	// macOS file systems ignore case: .Claude is .claude. What a variable adds
+	// to a name may be nothing: settings.json$X.
+	const [first = '', second = ''] = parts.map(part =>
+		part.toLowerCase().replace(/[$`{}].*$/s, ''),
+	);
 	if (first !== '.claude') return CONFIG_NAMES.includes(first);
 	return second === '' || /^settings.*\.json$|[*?[]/.test(second);
 }

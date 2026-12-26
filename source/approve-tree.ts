@@ -18,13 +18,13 @@ import {
 	leavesStateAlone,
 	onlyReads,
 	StateUse,
+	writtenAboutState,
 	takesPatterns,
 } from './approve-state.ts';
 import {
 	approve,
 	approvedPlace,
 	ASSIGNMENT,
-	bare,
 	below,
 	CONFIG_NAMES,
 	DELETES,
@@ -43,6 +43,7 @@ import {
 	namesConfigAnywhere,
 	namesHardStop,
 	pastRtk,
+	programIn,
 	placeOf,
 	programName,
 	pushToMain,
@@ -55,14 +56,14 @@ import {
 	TMUX,
 	TMUX_RUNS,
 	TYPES_INTO,
-	unescaped,
 	type ApprovalPolicy,
 	type ApprovalVerdict,
 } from './approve-rules.ts';
-import {RUNS_SUBSCRIPT} from './shell-parser.ts';
+import {runsSubscript} from './shell-parser.ts';
+import {bare, unescaped, unquoted} from './shell-quote.ts';
 import {
 	invocationsOf,
-	scriptIn,
+	scriptsIn,
 	type ExpandedWord,
 	type Invocation,
 	type Values,
@@ -271,8 +272,16 @@ async function checkScript(
 	);
 	if (config)
 		return hold(`${config.source} writes agent configuration when it runs`);
+	// watch echo x '>' .mcp.json joins its words into a script.
+	const joined = reading.invocations
+		.map(({words}) => words.map(word => mayRead(word)[0]).join(' '))
+		.find(
+			text => redirectsToConfig(bare(text)) || redirectsToState(bare(text)),
+		);
+	if (joined)
+		return hold(`${joined} may write agent configuration or ${STATE}`);
 	const subscript = texts.find(({read}) =>
-		read.some(text => RUNS_SUBSCRIPT.test(text)),
+		read.some(text => runsSubscript(text)),
 	);
 	if (subscript)
 		return hold(`${subscript.source} has a subscript that runs a command`);
@@ -282,6 +291,43 @@ async function checkScript(
 		.find(Boolean);
 	if (kill && reading.invocations.some(each => keepsOutput(each)))
 		return hold(`${kill} in a command that passes it on, which may run it`);
+	// echo 'rm -rf ~/.pappardelle' > x.sh
+	const script = reading.invocations
+		.map(({words}) => writtenAboutState(words))
+		.find(Boolean);
+	if (script && reading.invocations.some(each => keepsOutput(each)))
+		return hold(`${script.source} may be a script that writes ${STATE}`);
+	// strace $(git log -1 --format=%s), and a bd that isn't the known one.
+	if (kill && reading.invocations.some(each => takesOutput(each)))
+		return hold(`${kill} in text another program may be given`);
+	if (kill && SETS_PATH.test(unquoted(whole.command)))
+		return hold(`${kill} given to a program that PATH may change`);
+	const listed = new Set(
+		reading.invocations.flatMap(({words, assigns, redirects}) =>
+			[
+				...words,
+				...assigns.map(({value}) => value),
+				...redirects.map(({target}) => target),
+			].map(({source}) => source),
+		),
+	);
+	const unlisted = reading.words.find(
+		word =>
+			!listed.has(word.source) && !reading.compared.has(word) && killIn(word),
+	);
+	if (unlisted)
+		return hold(`${killIn(unlisted)} in a word that a program may be given`);
+	const arrays = [
+		...reading.words.map(({source}) => source),
+		...reading.invocations.flatMap(({assigns}) =>
+			assigns.map(({name, value}) => `${name}=${value.source}`),
+		),
+	];
+	for (const source of new Set(arrays)) {
+		const verdict = await checkArray(source, policy, whole, depth);
+		if (verdict.kind === 'hold') return verdict;
+	}
+
 	// The shell this script is for may write a heredoc to a file and run it.
 	for (const {text, nested} of reading.heredocs) {
 		if (depth === 0 && !nested) continue;
@@ -309,6 +355,30 @@ async function checkScript(
 	}
 
 	return approve;
+}
+
+/** Judges an array as a command, since strace "${a[@]}" runs it as one. */
+async function checkArray(
+	source: string,
+	policy: ApprovalPolicy,
+	whole: Whole,
+	depth: number,
+): Promise<ApprovalVerdict> {
+	const [, name, elements] = /^([A-Za-z_]\w*)\+?=\((.*)\)$/s.exec(source) ?? [];
+	// {git,push} is a git push.
+	const names = namesIn(elements?.replaceAll(/[{},]/g, ' ') ?? '');
+	if (!elements || !names.some(each => runsWhenNamed(each))) return approve;
+	// One that nothing else names, or could name, runs nothing.
+	const command = unquoted(whole.command);
+	const mentions = command.match(new RegExp(`\\b${name}\\b`, 'g')) ?? [];
+	if (mentions.length === 1 && !/\$\{[!(]/.test(command)) return approve;
+	// Its line breaks end nothing, and a comment would hide what follows them.
+	if (elements.includes('#'))
+		return hold(`${source}, an array that can't be read`);
+	return checkScript(elements.replaceAll('\n', ' '), policy, whole, {
+		cwd: null,
+		depth: depth + 1,
+	});
 }
 
 class Check {
@@ -345,6 +415,8 @@ class Check {
 			if (verdict.kind === 'hold') return verdict;
 			const state = await this.writesState([target], 'a redirect');
 			if (state.kind === 'hold') return state;
+			const outside = await this.writesOutside([target], 'a redirect');
+			if (outside.kind === 'hold') return outside;
 		}
 
 		const spelled = words.map(word => word.spelled);
@@ -394,15 +466,26 @@ class Check {
 				: words
 						.slice(0, start)
 						.filter(({spelled}) => ASSIGNMENT.test(spelled))
-						.map(word => scriptIn(word) ?? word.spelled)),
+						.flatMap(word => scriptsIn(word) ?? [word.spelled])),
 			// EDITOR='rm x' git commit runs it.
 			...set
 				.filter(({name}) => RUN_BY_OTHERS.test(name))
-				.map(({value}) => scriptIn(value) ?? value.spelled),
+				.flatMap(({value}) => scriptsIn(value) ?? [value.spelled]),
 		];
 		const verdict = await at.scripts(wraps.filter(script => script !== null));
 		if (verdict.kind === 'hold') return verdict;
 		const program = words.slice(start);
+		// They join their words into a script: watch ls ';' rm x.
+		if (
+			program.length > 0 &&
+			wrappers.some(word => /^(?:parallel|watch)$/.test(programName(word)))
+		) {
+			const verdict = await at.scripts([
+				program.map(({spelled}) => spelled).join(' '),
+			]);
+			if (verdict.kind === 'hold') return verdict;
+		}
+
 		return at.program(
 			wrappers.some(word => READS_INPUT.has(programName(word)))
 				? [...withInput(program, placeholder(wrappers)), FROM_INPUT]
@@ -438,7 +521,13 @@ class Check {
 		const [reads, sourced] = name === 'qenv' ? args.slice(1) : words;
 		if (
 			/^(?:source|\.)$/.test(reads?.spelled ?? '') &&
-			(sourced?.fromCommand || STDIN.test(sourced?.spelled ?? ''))
+			sourced &&
+			(sourced.fromCommand ||
+				(!sourced.values && (this.invocation.fed || this.invocation.reads)) ||
+				(sourced.values ?? [sourced.spelled]).some(
+					// -- and -p dir come before the file.
+					value => value.startsWith('-') || STDIN.test(path.normalize(value)),
+				))
 		)
 			return hold(`${reads!.spelled} runs a script made by another command`);
 
@@ -454,13 +543,31 @@ class Check {
 		const own = await this.ownRules(name, words, chain);
 		if (own.kind === 'hold') return own;
 		// GIT_WORK_TREE and GIT_DIR put its files somewhere else.
-		const elsewhere = name === 'git' && GIT_ELSEWHERE.test(this.whole.command);
+		const elsewhere =
+			name === 'git' && GIT_ELSEWHERE.test(unquoted(this.whole.command));
 		await this.whole.found?.links.add(words, elsewhere ? null : this.runsIn);
 		const files = filesWritten(name, args);
 		const written = await this.writes(files, name);
 		if (written.kind === 'hold') return written;
 		const state = await this.state(words, files);
-		return state.kind === 'hold' ? state : this.inner(name, words, chain);
+		if (state.kind === 'hold') return state;
+		const outside = await this.writesOutside(
+			!this.isFunction(first) && onlyReads(first.spelled, args) ? [] : files,
+			name,
+		);
+		return outside.kind === 'hold' ? outside : this.inner(name, words, chain);
+	}
+
+	/** Whether a program is a file an agent could have put there: ./bd. */
+	private isLocal(program: string): boolean {
+		const {worktree, roots} = this.policy;
+		return (
+			program.includes('/') &&
+			(!program.startsWith('/') ||
+				[...(worktree ? [`${worktree}/`] : []), ...roots].some(root =>
+					program.startsWith(root),
+				))
+		);
 	}
 
 	/** cat() { ./x; }; cat y runs ./x. */
@@ -573,6 +680,33 @@ class Check {
 		return approve;
 	}
 
+	/**
+	 * Holds a write outside the space once the command names the state: a
+	 * reader may run what it finds there, as git does from ~/.gitconfig.
+	 */
+	private async writesOutside(
+		words: readonly ExpandedWord[],
+		what: string,
+	): Promise<ApprovalVerdict> {
+		if (!this.whole.state.named) return approve;
+		const {worktree, roots} = this.policy;
+		const inside = [...(worktree ? [worktree] : []), ...roots, '/dev'];
+		for (const {source, spelled, values} of words) {
+			const written = values ?? [
+				spelled.replace(/^~(?=\/|$)/, this.policy.home),
+			];
+			for (const target of this.absolute(written) ?? []) {
+				const real = await resolveReal(target, this.policy);
+				if (!inside.some(root => real === root || below(real, root) !== null))
+					return hold(
+						`${what} writes ${source}, outside the space, in a command that names ${STATE}`,
+					);
+			}
+		}
+
+		return approve;
+	}
+
 	/** The rules for the programs that have some of their own. */
 	private async ownRules(
 		name: string,
@@ -584,6 +718,11 @@ class Check {
 		if (TMUX.has(name)) return this.tmux(name, words);
 		if (DELETES.has(name)) return this.deletes(name, args);
 		if (name === 'find') return this.finds(args, chain);
+		// It joins its words into a script too: ssh h ls ';' rm x.
+		if (name === 'ssh' && args.some(({spelled}) => /^[;&|<>()]/.test(spelled)))
+			return this.anywhere.scripts([
+				args.map(({spelled}) => spelled).join(' '),
+			]);
 		if (EDITORS.has(name))
 			// :!cmd runs cmd.
 			return this.anywhere.scripts(
@@ -622,7 +761,7 @@ class Check {
 		)
 			return hold(`git ${sub}, which can push to any branch`);
 		if (sub === 'push') {
-			if (GIT_ELSEWHERE.test(this.whole.command))
+			if (GIT_ELSEWHERE.test(unquoted(this.whole.command)))
 				return hold("a push from another repository's git directory");
 			// A='origin main'; git push $A is a push to main in bash.
 			const unread = words.find(word => word.several);
@@ -662,36 +801,48 @@ class Check {
 		const spelled = words.map(word => word.spelled);
 		const at = shellScriptAt(spelled);
 		if (at !== null) {
-			const script = words[at] ? scriptIn(words[at]) : null;
-			return script === null
+			const scripts = words[at] ? scriptsIn(words[at]) : null;
+			return scripts === null
 				? hold(`${name} -c runs a script that can't be read`)
-				: this.scripts([script]);
+				: this.scripts(scripts);
 		}
 
-		if (takesText(name, spelled)) return approve;
+		if (takesText(name, spelled) && !this.isLocal(spelled[0]!)) return approve;
 		// tmux -c, uv --directory: programs that run another can move it first.
 		const {anywhere} = this;
 		// qenv NAME tmux … was checked as that tmux.
 		const from = name === 'qenv' && spelled[2] === 'tmux' ? 3 : 1;
-		for (const [index, word] of words.entries()) {
-			if (index < from) continue;
-			const isScript = /\s/.test(word.spelled.trim());
-			const named = programName(word.spelled);
+		const texts = words.flatMap((word, index) =>
+			(index < from ? [] : mayRead(word)).map(text => ({
+				index,
+				text,
+				rest: [
+					{...word, spelled: text, values: [text]},
+					...words.slice(index + 1),
+				],
+			})),
+		);
+		for (const {index, text, rest} of texts) {
+			const isScript = /\s/.test(text.trim());
+			const named = programName(text);
 			if (isScript) {
 				const code =
 					TAKES_CODE.test(name) ||
 					(RUNS_INPUT.test(name) && !name.endsWith('sh'));
-				const names = code ? [named] : namesIn(word.spelled);
+				// python3 -c 'import os; os.symlink(a, b)'
+				if (code && /\bsymlink|\blink(?:Sync)?\(/.test(text))
+					this.whole.found?.links.addIn(null);
+				const names = code ? [named] : namesIn(text);
 				const runs = names.some(each => runsWhenNamed(each));
 				if (!runs && !names.some(each => makesLinks(each) && !WORDS.has(each)))
 					continue;
-				const verdict = await anywhere.scripts([word.spelled]);
+				const verdict = await anywhere.scripts([text]);
 				if (verdict.kind === 'approve') continue;
 				if (runs) return verdict;
 				// Text such as "won't mv files", or a script that can't be read.
 				this.whole.found?.links.addIn(null);
 			} else if (runsWhenNamed(named)) {
-				const verdict = await anywhere.program(words.slice(index), chain + 1);
+				const verdict = await anywhere.program(rest, chain + 1);
 				// That read the words after it too, unless they are its text.
 				if (verdict.kind === 'hold' || !TAKES_TEXT.has(named)) return verdict;
 			} else if (
@@ -699,7 +850,7 @@ class Check {
 				!WORDS.has(named) &&
 				index < words.length - 1
 			) {
-				await this.whole.found?.links.add(words.slice(index), null);
+				await this.whole.found?.links.add(rest, null);
 			}
 		}
 
@@ -728,12 +879,12 @@ class Check {
 				.some(value => TMUX_RUNS.test(value) || value.includes('#('))
 		)
 			return hold('a tmux command that runs a shell command');
-		const {sockets, command} = tmuxOptions(args);
+		const {sockets, command, options} = tmuxOptions(args);
 		const unread = name === 'tmux' && command && !command.values;
 		if (at === -1 && !unread) return approve;
 		const acts = at === -1 ? "a tmux command that can't be read" : spelled[at]!;
 		// A name such as x/.. would put the socket directory at /tmp itself.
-		if (name !== 'tmux' && !/^[\w-]+$/.test(words[1]?.spelled ?? ''))
+		if (name !== 'tmux' && !/^\w[\w-]*$/.test(words[1]?.spelled ?? ''))
 			return hold(`${acts} with a name that isn't plain`);
 		if (candidates[at]?.some(value => KILL.test(value))) {
 			const runner = programName(this.invocation.words[0]!.spelled);
@@ -753,7 +904,10 @@ class Check {
 			return hold(`${acts} on a socket named only by its label`);
 
 		// $A or {-S,/x} before the command can name another socket.
-		if (args.slice(0, Math.max(at, 0)).some(word => word.several))
+		if (
+			args.slice(0, Math.max(at, 0)).some(word => word.several) ||
+			options.some(({values}) => values?.length !== 1)
+		)
 			return hold(`${acts} on a socket that can't be read`);
 		const isolated =
 			sockets.length === 0
@@ -1077,15 +1231,28 @@ const RUN_BY_OTHERS =
 
 /** Whether any text has a redirect or a tee into agent configuration. */
 const redirectsToConfig = (text: string): boolean =>
+	redirectsTo(text, namesConfigAnywhere);
+const redirectsToState = (text: string): boolean => redirectsTo(text, isState);
+
+const redirectsTo = (
+	text: string,
+	test: (target: string) => boolean,
+): boolean =>
 	[...text.matchAll(/(?:>[>|]?|\btee\b(?:\s+-a)?)\s*(\S+)/g)].some(match =>
-		// > $(pwd)/.codex/x; ls
-		match[1]!.split(/[;&|()<>,]+/).some(each => namesConfigAnywhere(each)),
+		// > $(pwd)/.codex/x; ls, and `echo x > .mcp.json`
+		match[1]!.split(/[;&|()<>,`]+/).some(each => test(each)),
 	);
 
 /** The tmux command in a word that ends a session, a pane or a server. */
-const killIn = ({source, spelled, values}: ExpandedWord): string | undefined =>
-	// X=(tmux kill-server) is only read as written.
-	[spelled, ...(values ?? []), source.startsWith('(') ? source : '']
+const killIn = ({
+	source,
+	spelled,
+	values,
+	fromCommand,
+}: ExpandedWord): string | undefined =>
+	// X=(tmux kill-server), $'…' and ${X:-…} are only read as written. What a
+	// $(…) runs is a command of its own.
+	[spelled, ...(values ?? []), fromCommand ? '' : unescaped(source)]
 		.map(value => KILL.exec(value)?.[0])
 		.find(Boolean);
 
@@ -1306,9 +1473,17 @@ const runsWhenNamed = (name: string) =>
 	DELETES.has(name) ||
 	TMUX.has(name) ||
 	SHELL.test(name) ||
-	['find', 'gh', 'git', 'pappardelle', 'qkill', 'rsync', 'scp', 'ssh'].includes(
-		name,
-	) ||
+	[
+		'find',
+		'gh',
+		'git',
+		'pappardelle',
+		'qkill',
+		'rsync',
+		'scp',
+		'ssh',
+		'tee',
+	].includes(name) ||
 	namesHardStop(name);
 
 function takesText(name: string, spelled: readonly string[]): boolean {
@@ -1406,8 +1581,7 @@ const optionsLast = (args: readonly ExpandedWord[]): ExpandedWord[] => [
 
 /** The tmux kill in a search or a message, which that program doesn't run. */
 function quotedKill(words: readonly ExpandedWord[]): string | undefined {
-	const start = invocationStart(words.map(word => word.spelled));
-	const [first, ...args] = pastRtk(words.slice(start));
+	const [first, ...args] = programIn(words);
 	return first && onlyQuotes(first.spelled, args)
 		? args.map(word => killIn(word)).find(Boolean)
 		: undefined;
@@ -1418,8 +1592,7 @@ function quotedKill(words: readonly ExpandedWord[]): string | undefined {
  * text and may be what runs it.
  */
 function keepsOutput({words, redirects, fed, reads}: Invocation): boolean {
-	const start = invocationStart(words.map(word => word.spelled));
-	const [first, ...args] = pastRtk(words.slice(start));
+	const [first, ...args] = programIn(words);
 	return (
 		((fed || reads) &&
 			first !== undefined &&
@@ -1432,6 +1605,37 @@ function keepsOutput({words, redirects, fed, reads}: Invocation): boolean {
 		)
 	);
 }
+
+/** What a word may be: $'…' and ${X:-…} are only known as written. */
+const mayRead = ({
+	source,
+	spelled,
+	values,
+	fromCommand,
+}: ExpandedWord): readonly string[] =>
+	values ??
+	(/\$'|\$\{\w+:?[-=+]/.test(source) && !fromCommand
+		? [
+				unescaped(source)
+					.replaceAll(/\$\{\w+:?[-=+]([^}]*)\}/g, '$1')
+					.replaceAll(/^"|"$/g, ''),
+			]
+		: [spelled]);
+
+/** Whether a program that may run it is given another command's output. */
+function takesOutput({words, assigns}: Invocation): boolean {
+	const [first, ...args] = programIn(words);
+	return (
+		first !== undefined &&
+		!onlyReads(first.spelled, args) &&
+		!onlyQuotes(first.spelled, args) &&
+		[...words, ...assigns.map(({value}) => value)].some(
+			({fromCommand, values}) => fromCommand || !values,
+		)
+	);
+}
+
+const SETS_PATH = /(?:^|[\s;&|(])(?:PATH|path)\+?=/;
 
 /** The words of a script in an argument, such as sed's or vim's. */
 const scriptWords = (word: ExpandedWord): ExpandedWord[] =>
@@ -1468,14 +1672,20 @@ function optionValues(word: ExpandedWord): ExpandedWord[] {
  */
 function tmuxOptions(args: readonly ExpandedWord[]): {
 	sockets: Values[];
+	/** Its options, without the values they take. */
+	options: ExpandedWord[];
 	command: ExpandedWord | undefined;
 } {
 	const sockets: Values[] = [];
+	const options: ExpandedWord[] = [];
 	let index = 0;
 	for (; index < args.length; index++) {
 		const {spelled, values} = args[index]!;
 		if (spelled === '--') index++;
-		if (!spelled.startsWith('-') || spelled === '--') break;
+		const mayBeOption =
+			spelled.startsWith('-') || values?.some(value => value.startsWith('-'));
+		if (!mayBeOption || spelled === '--') break;
+		options.push(args[index]!);
 		const option = /^-[^cfLST]*([cfLST])(.*)$/s.exec(spelled);
 		if (!option) continue;
 		const [, letter, attached] = option;
@@ -1486,5 +1696,5 @@ function tmuxOptions(args: readonly ExpandedWord[]): {
 		if (letter === 'S') sockets.push(given);
 	}
 
-	return {sockets, command: args[index]};
+	return {sockets, options, command: args[index]};
 }

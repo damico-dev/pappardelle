@@ -4,14 +4,14 @@
 // when it is given the state, or anything that may turn out to be the state.
 
 import {
-	bare,
 	gitSubcommand,
 	invocationStart,
 	pastRtk,
+	programIn,
 	programName,
 	shellScriptAt,
-	unescaped,
 } from './approve-rules.ts';
+import {bare, unescaped} from './shell-quote.ts';
 import type {ExpandedWord, ReadCommand} from './shell-walk.ts';
 
 const STATE = /\.pappardelle(?:\/|$|[\s"';:&|(),}])/i;
@@ -107,8 +107,11 @@ export class StateUse {
 
 	add({words, invocations, sets}: ReadCommand) {
 		// What a program does with a pattern is judged with its arguments below.
+		const given = new Set(
+			invocations.flatMap(({words}) => words.map(({source}) => source)),
+		);
 		this.named ||= words.some(
-			word => namesState(word, true) || startsState(word),
+			word => namesState(word, given.has(word.source)) || startsState(word),
 		);
 		// sqlite3 runs what its own config file says first.
 		this.loads ??= words.some(({spelled}) => spelled.includes('sqliterc'))
@@ -167,10 +170,16 @@ const ONLY_READ: ReadonlyMap<string, RegExp | null> = new Map([
 /** Take the file they write as their second operand. */
 const WRITES_SECOND = new Set(['uniq', 'xxd']);
 
+/** A [ ] in a sed pattern without its delimiter, where seds don't agree. */
+function bracket(delimiter: string): string {
+	const start = String.raw`\[(?:\^\]|\^(?!\])|\]|(?![\^\]]))`;
+	return String.raw`${start}(?:(?!${delimiter})[^\]\n])*\]`;
+}
+
 /** An address in a sed script: 5, $ or /x/. */
-const ADDRESS = String.raw`(?:\d+|\$|/(?:[^/\\\n]|\\.)*/I?)`;
+const ADDRESS = String.raw`(?:\d+|\$|/(?:[^/\\\n[]|\\.|${bracket('/')})*/I?)`;
 /** A sed command that only prints: p, d, q, = or s/x/y/. */
-const PRINTS = String.raw`\s*(?:${ADDRESS}(?:,\+?${ADDRESS})?\s*!?)?\s*(?:[pdq=]|s([|/,#@:])(?:(?!\1)[^\\\n]|\\.)*\1(?:(?!\1)[^\\\n]|\\.)*\1[gpI\d]*)\s*(?:[;\n]|$)`;
+const PRINTS = String.raw`\s*(?:${ADDRESS}(?:,\+?${ADDRESS})?\s*!?)?\s*(?:[pdq=]|s([|/,#@:])(?:(?!\1)[^\\\n[]|\\.|${bracket(String.raw`\1`)})*\1(?:(?!\1)[^\\\n]|\\.)*\1[gpI\d]*)\s*(?:[;\n]|$)`;
 
 function onlyPrints(script: string): boolean {
 	const command = new RegExp(PRINTS, 'y');
@@ -203,6 +212,10 @@ const mayBeOption = ({source, spelled, values, several}: ExpandedWord) =>
 	(several &&
 		(/[{$`]/.test(source.replaceAll('{}', '')) || /^[*?[]/.test(spelled)));
 
+/** Whether it is some other program of a known name: ./cat or /tmp/x/cat. */
+const isElsewhere = (program: string): boolean =>
+	program.includes('/') && !/^\/(?:usr\/)?bin\/[^/]+$/.test(program);
+
 /**
  * Whether a program is known to only read, whatever its arguments turn out to
  * be.
@@ -211,20 +224,23 @@ export function onlyReads(
 	program: string,
 	args: readonly ExpandedWord[],
 ): boolean {
-	// ./cat and /tmp/x/cat are some other program.
-	if (program.includes('/') && !/^\/(?:usr\/)?bin\/[^/]+$/.test(program))
-		return false;
+	if (isElsewhere(program)) return false;
 	const name = programName(program);
 	const writes = ONLY_READ.get(name);
 	if (writes === null) return true;
 	if (args.some(word => mayBeOption(word))) return false;
 	const valuesOf = ({values, spelled}: ExpandedWord) => values ?? [spelled];
+	// Every word after -- is an operand.
+	const last = args.findIndex(({spelled}) => spelled === '--');
 	const isOption = (word: ExpandedWord) =>
+		(last === -1 || args.indexOf(word) < last) &&
 		valuesOf(word).some(value => /^-./.test(value));
 	const options = args
 		.filter(word => isOption(word))
 		.flatMap(word => valuesOf(word));
-	const operands = args.filter(word => !isOption(word));
+	const operands = args.filter(
+		(word, index) => index !== last && !isOption(word),
+	);
 	if (writes)
 		return (
 			!options.some(option => writes.test(option)) &&
@@ -306,6 +322,7 @@ export function onlyQuotes(
 	program: string,
 	args: readonly ExpandedWord[],
 ): boolean {
+	if (isElsewhere(program)) return false;
 	const spelled = args.map(word => word.spelled);
 	switch (programName(program)) {
 		case 'egrep':
@@ -339,4 +356,17 @@ export function onlyQuotes(
 			return false;
 		}
 	}
+}
+
+/** Text of more than one word that names the state, which a command prints. */
+export function writtenAboutState(
+	words: readonly ExpandedWord[],
+): ExpandedWord | undefined {
+	const [first, ...args] = programIn(words);
+	if (!first || !/^(?:echo|print|printf)$/.test(programName(first.spelled)))
+		return undefined;
+	const text = args.filter(({spelled}) => !/^-\w+$/.test(spelled));
+	return /\S\s+\S/.test(text.map(({spelled}) => spelled).join(' '))
+		? text.find(word => namesState(word))
+		: undefined;
 }

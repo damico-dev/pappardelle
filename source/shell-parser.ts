@@ -42,6 +42,8 @@ export type Assignment = {
 
 export type Redirect = {
 	op: string;
+	/** The number in front of it: 2 in 2>x. */
+	descriptor: string;
 	target: Word;
 	/** What a heredoc feeds in: the expansions of an unquoted one. */
 	body: WordPart[];
@@ -129,9 +131,25 @@ const MISPLACED = new Set([
 	'repeat',
 ]);
 const MAX_DEPTH = 40;
-/** Text that runs a command where the shell reads it as a number: 'a[$(x)]'. */
-export const RUNS_SUBSCRIPT =
-	/\w\[(?:[^\]\n]|\[[^\]\n]*\])*(?:\$\(|`[^`]+`|\$\{[^}\n]*@P)/;
+
+/** Whether text runs a command where the shell reads it as a number: 'a[$(x)]'. */
+export function runsSubscript(text: string): boolean {
+	for (const {index} of text.matchAll(/\w\[/g)) {
+		let depth = 0;
+		let end = index + 1;
+		for (; end < text.length && text[end] !== '\n'; end++) {
+			if (text[end] === '[') depth++;
+			if (text[end] === ']' && --depth === 0) break;
+		}
+
+		if (/\$\(|`[^`]+`|\$\{[^}\n]*@P/.test(text.slice(index, end))) return true;
+	}
+
+	return false;
+}
+
+/** A NAME[ that a word starts with, or an element's [. */
+const SUBSCRIPT = /^(?:[A-Za-z_]\w*)?\[/;
 
 type PendingHeredoc = {
 	redirect: Redirect;
@@ -145,6 +163,8 @@ class Parser {
 	private depth: number;
 	private heredocs: PendingHeredoc[] = [];
 	/** Whether an outer line still waits for its heredoc bodies. */
+	/** Whether it is inside a $(…). */
+	private substituted = false;
 	private outerWaits = false;
 
 	constructor(
@@ -574,6 +594,8 @@ class Parser {
 	}
 
 	private caseOf(): ShellNode {
+		// The bash of macOS ends the $( at the ) of a pattern.
+		if (this.substituted) this.fail('a case inside $(…)');
 		this.blanks();
 		const subject = this.word();
 		this.expect('in');
@@ -607,6 +629,9 @@ class Parser {
 	private test(): ShellNode {
 		const words: Word[] = [];
 		for (;;) {
+			// A # is text in a regex such as ^(#|$), and a comment elsewhere.
+			if (this.char === '#' && !/\s/.test(this.source[this.at - 1]!))
+				this.fail('a # inside [[ ]]');
 			this.lines();
 			if (this.at >= this.source.length) this.refuse('a [[ that never closes');
 			if (this.matches(/\]\](?=[\s;&|()<>]|$)/y)) {
@@ -683,7 +708,15 @@ class Parser {
 					],
 				});
 			} else {
-				words.push(this.word());
+				const word = this.word();
+				// bash reads on to the ] of a[ #], and joins D\⏎=x.
+				if (words.length === 0 || DECLARES.has(words[0]!.source)) {
+					this.closesSubscript(word);
+					if (/^[A-Za-z_]\w*\\\n[^=\s]*=/.test(word.source))
+						this.fail('a name split by a line break');
+				}
+
+				words.push(word);
 			}
 		}
 
@@ -692,10 +725,22 @@ class Parser {
 		return command;
 	}
 
+	private closesSubscript({source}: Word) {
+		const count = (mark: string) => source.split(mark).length;
+		if (
+			SUBSCRIPT.test(source) &&
+			source !== '[' &&
+			source !== '[[' &&
+			count('[') > count(']')
+		)
+			this.fail('a subscript with a space in it');
+	}
+
 	private redirect(): Redirect | null {
 		const match = this.match(REDIRECT);
 		if (!match) return null;
-		const op = match[0].replace(/^\d+/, '');
+		const [descriptor] = /^\d*/.exec(match[0])!;
+		const op = match[0].slice(descriptor.length);
 		// <(…) is a word of its own.
 		if (
 			(op === '<' || op === '>') &&
@@ -707,7 +752,7 @@ class Parser {
 		// zsh's >! overwrites the file after it.
 		if (this.char === '!') this.fail('a >! redirect');
 		const target = this.word();
-		const redirect: Redirect = {op, target, body: []};
+		const redirect: Redirect = {op, descriptor, target, body: []};
 		if (op === '<<' || op === '<<-') {
 			if (target.parts.some(part => part.kind !== 'text'))
 				this.fail('a heredoc with an expansion in its delimiter');
@@ -732,10 +777,15 @@ class Parser {
 			this.lines();
 			if (this.char === ')') break;
 			if (this.at >= this.source.length) this.refuse('a ( that never closes');
-			words.push(this.word());
+			const word = this.word();
+			this.closesSubscript(word);
+			words.push(word);
 		}
 
 		this.at++;
+		// a=(x)# goes on with the same word in bash.
+		if (!/^[\s;&|)]?$/.test(this.char))
+			this.fail('an array with more after its )');
 		return {
 			source: this.source.slice(start, this.at),
 			parts: [opaque(words.flatMap(({parts}) => parts))],
@@ -859,7 +909,10 @@ class Parser {
 		const outer = {heredocs: this.heredocs, waits: this.outerWaits};
 		this.outerWaits ||= this.heredocs.length > 0;
 		this.heredocs = [];
+		const {substituted} = this;
+		this.substituted = true;
 		const script = this.script([]);
+		this.substituted = substituted;
 		if (this.heredocs.length > 0) this.fail('a heredoc that never ends');
 		this.closeParen();
 		this.heredocs = outer.heredocs;
@@ -890,6 +943,7 @@ class Parser {
 
 	private dollar(parts: WordPart[], quoted: boolean) {
 		this.at++;
+		this.unbroken();
 		const {char} = this;
 		if (this.looking('((')) {
 			this.at += 2;
@@ -930,6 +984,7 @@ class Parser {
 			}
 
 			this.at += name.length;
+			this.unbroken();
 			// zsh reads $D[1] and $D:h as part of the expansion.
 			parts.push(
 				this.char === '[' || this.matches(/:[a-zA-Z&]/y)
@@ -939,6 +994,11 @@ class Parser {
 		}
 	}
 
+	/** bash joins the lines around a backslash before it reads an expansion. */
+	private unbroken() {
+		if (this.looking('\\\n')) this.fail('an expansion split by a line break');
+	}
+
 	private braced(quoted: boolean): WordPart {
 		const start = this.at + 1;
 		const inner: WordPart[] = [];
@@ -946,7 +1006,10 @@ class Parser {
 		if (/[\s|]/.test(this.char)) this.fail('a ${ …; } substitution');
 		while (this.char !== '}') {
 			if (this.char === '') this.refuse('a ${ that never closes');
-			if (this.char === "'") {
+			this.unbroken();
+			if (!quoted && this.looking("$'")) {
+				this.dollar(inner, false);
+			} else if (this.char === "'") {
 				// Whether this is a quote depends on the operator and the shell.
 				if (quoted) this.fail('a quote inside a quoted ${…}');
 				this.singleQuoted();
@@ -963,11 +1026,11 @@ class Parser {
 
 		const text = this.source.slice(start, this.at);
 		this.at++;
-		if (RUNS_SUBSCRIPT.test(text)) this.fail('a subscript that runs a command');
+		if (runsSubscript(text)) this.fail('a subscript that runs a command');
 		if (/^[A-Za-z_]\w*$/.test(text))
 			return {kind: 'parameter', name: text, quoted};
 		// ${x@P} and ${(e)x} run what x holds; ${!x:=v} sets what x names.
-		if (/@P$|^\([^)]*[e%P]/.test(text) || /^!.*=/.test(text))
+		if (text.endsWith('@P') || text.startsWith('(') || /^!.*=/.test(text))
 			this.fail('an expansion that evaluates a variable');
 		const part = opaque(inner);
 		const sets = /^\W*([A-Za-z_]\w*)(?:\[[^\]]*\])?:{0,2}=/.exec(text)?.[1];
@@ -981,9 +1044,14 @@ class Parser {
 		let depth = 1;
 		while (depth > 0) {
 			switch (this.char) {
-				case '':
-				case "'": {
+				case '': {
 					return this.fail('a (( that never closes');
+				}
+
+				// bash looks for the )) outside quotes, and zsh may not.
+				case '"':
+				case "'": {
+					return this.fail('a quote inside ((');
 				}
 
 				// The ; of for ((i = 0; i < 3; i++)).
@@ -1005,6 +1073,7 @@ class Parser {
 				}
 
 				default: {
+					this.unbroken();
 					this.quotedPart(inner);
 				}
 			}

@@ -19,6 +19,7 @@ import {
 	type Word,
 	type WordPart,
 } from './shell-parser.ts';
+import {unquoted} from './shell-quote.ts';
 
 /** Every string something can be; null when it can be anything. */
 export type Values = readonly string[] | null;
@@ -181,6 +182,7 @@ const SETS_ARGUMENTS = new Set([
 	'unset',
 	'getopts',
 	'let',
+	'getln',
 	'vared',
 	'zparseopts',
 	'zstyle',
@@ -226,11 +228,29 @@ const MOVES = new Set(['cd', 'chdir', 'pushd', 'popd']);
 /** Precommands that leave a function's name to the function. */
 const KEEPS_FUNCTIONS = new Set(['noglob', 'nocorrect', '-']);
 /** Variables the shell sets itself, whatever the command gave them. */
-const SHELL_SETS =
-	/^(?:_|(?:OLD)?PWD|REPLY|reply|M?ATCH|match|m(?:begin|end)|MAPFILE|OPT(?:ARG|IND)|(?:pipe)?status|PIPESTATUS|argv|RANDOM|SRANDOM|SECONDS|LINENO|COPROC|EPOCH\w*|BASH_\w+|HISTCMD|FUNCNAME)$/;
+const SHELL_VARIABLES = new Set(
+	`
+	_ OLDPWD PWD REPLY reply MATCH match mbegin mend MAPFILE OPTARG OPTIND
+	status pipestatus PIPESTATUS argv RANDOM SRANDOM SECONDS LINENO COPROC
+	HISTCMD FUNCNAME DIRSTACK GROUPS SHELLOPTS BASHOPTS BASHPID PPID UID EUID
+	GID EGID USERNAME HOST HOSTNAME HOSTTYPE MACHTYPE OSTYPE VENDOR CPUTYPE
+	SHLVL TTY TTYIDLE ERRNO COLUMNS LINES signals errnos keymaps widgets
+	history historywords jobdirs jobstates jobtexts parameters usergroups
+	modules builtins funcstack functrace funcfiletrace funcsourcetrace
+	patchars reswords sysparams langinfo terminfo termcap
+	PS1 PS2 PS3 PS4 PROMPT PROMPT2 PROMPT3 PROMPT4 prompt RPS1 RPS2 RPROMPT
+	RPROMPT2 SPROMPT PATH path CDPATH cdpath MANPATH manpath FIGNORE fignore
+	MAILPATH mailpath PSVAR psvar WATCH watch HISTCHARS histchars
+	`
+		.trim()
+		.split(/\s+/),
+);
+const setByShell = (name: string): boolean =>
+	SHELL_VARIABLES.has(name) ||
+	/^(?:EPOCH|BASH_|COMP_|READLINE_|ZSH_)/.test(name);
 /** Tables of what a name runs, and lists of functions the shell calls. */
 const RUNS_LATER =
-	/^(?:functions|commands|[gs]?aliases|dis_\w+|BASH_(?:ALIASES|CMDS)|fpath|FPATH|module_path|(?:chpwd|periodic|precmd|preexec|zshaddhistory|zshexit)_functions)$/;
+	/^(?:functions|commands|options|dirstack|nameddirs|userdirs|(?:READ)?NULLCMD|[gs]?aliases|dis_\w+|BASH_(?:ALIASES|CMDS)|fpath|FPATH|module_path|(?:chpwd|periodic|precmd|preexec|zshaddhistory|zshexit)_functions)$/;
 /** Functions the shell calls on its own. */
 const HOOK =
 	/^(?:TRAP[A-Z]\w*|chpwd|periodic|precmd|preexec|zshaddhistory|zshexit|command_not_found_handler?)$/;
@@ -411,6 +431,12 @@ const leaves = (args: readonly ExpandedWord[]): boolean =>
 		(/^"?\$\?"?$/.test(args[0]!.source) ||
 			(args[0]!.values?.every(value => /^\d+$/.test(value)) ?? false)));
 
+/** Whether an option may have the name of a variable joined to it. */
+const joinsName = (program: string, option: string): boolean =>
+	/^-\w*[Aapv]\w/.test(option) &&
+	!DECLARES.has(program) &&
+	!/^-[Eenrs]+[Aadinptuv]?$/.test(option);
+
 /**
  * The variables a builtin sets by the names in its arguments, null `args`
  * being words that aren't known. Null when it can set any variable.
@@ -427,16 +453,28 @@ function setByBuiltin(
 		!(option && args.some(arg => arg !== null && option.test(arg)))
 	)
 		return [];
-	const names = args.flatMap(arg =>
-		arg === null
-			? [null]
-			: // -vNAME, NAME=value, and let's NAME+=1.
-				(/^(?:-v)?([A-Za-z_]\w*)/.exec(arg)?.slice(1, 2) ?? []),
-	);
+	const names = args.flatMap(arg => {
+		if (arg === null) return [null];
+		if (program === 'let') return arg.match(/[A-Za-z_]\w*/g) ?? [];
+		// read -aB sets B, but -vB is printf's.
+		if (arg.startsWith('-'))
+			return /^-v[A-Za-z_]\w*$/.test(arg)
+				? [arg.slice(2)]
+				: joinsName(program, arg)
+					? [null]
+					: [];
+		// NAME, NAME=value and NAME[1]; A{B,C}=x is two of them.
+		if (/^[A-Za-z_][^\s=[]*\{/.test(arg)) return [null];
+		return /^([A-Za-z_]\w*)/.exec(arg)?.slice(1, 2) ?? [];
+	});
 	// printf -v D "$x" and read D < "$x" name what they set.
 	const known = names.filter(name => name !== null);
 	const mayNameAny = option
-		? args[args.findIndex(arg => arg !== null && option.test(arg)) + 1] === null
+		? args[args.findIndex(arg => arg !== null && option.test(arg)) + 1] ===
+				null ||
+			args.some(
+				arg => arg !== null && !arg.startsWith('-v') && joinsName(program, arg),
+			)
 		: names.length > known.length;
 	return mayNameAny ? null : known;
 }
@@ -453,6 +491,8 @@ class Walker {
 	private readonly searched = new Set<Script>();
 	readonly functions = new Map<string, ShellFunction[]>();
 	readonly heredocs: Heredoc[] = [];
+	/** The words a test or a case only compares. */
+	readonly compared = new Set<ExpandedWord>();
 	private readonly called = new Set<string>();
 	private readonly texts = new Map<string, Script>();
 	/** What may run between any two commands: a trap's script, or a hook. */
@@ -478,9 +518,10 @@ class Walker {
 		private readonly options: WalkOptions,
 	) {
 		this.fed = options.fed ?? false;
-		this.splitsAnywhere = /\bIFS\b/.test(command);
-		this.mentionsCdpath = /\bcdpath\b/i.test(command);
-		this.mentionsTmpdir = /\bTMPDIR\b/.test(command);
+		const text = unquoted(command);
+		this.splitsAnywhere = /\bIFS\b/.test(text);
+		this.mentionsCdpath = /\bcdpath\b/i.test(text);
+		this.mentionsTmpdir = /\bTMPDIR\b/.test(text);
 	}
 
 	walk(script: Script) {
@@ -557,6 +598,14 @@ class Walker {
 	private parsed(text: string): Script {
 		const known = this.texts.get(text);
 		if (known) return known;
+		// Put together from variables, so the command itself doesn't say it.
+		const plain = unquoted(text);
+		if (
+			(/\bIFS\b/.test(plain) && !this.splitsAnywhere) ||
+			(/\bcdpath\b/i.test(plain) && !this.mentionsCdpath) ||
+			(/\bTMPDIR\b/.test(plain) && !this.mentionsTmpdir)
+		)
+			throw new UnreadableShell('an eval that changes how words are read');
 		const script = parseShell(text);
 		this.texts.set(text, script);
 		for (const {node} of script) this.collect(node, true);
@@ -696,12 +745,12 @@ class Walker {
 			}
 
 			case 'case': {
-				this.expansions([node.subject], state);
+				this.compares([node.subject], state);
 				let after = forget(state, setByExpanding([node.subject]));
 				const before = after;
 				let falls: State | null = null;
 				for (const {patterns, body, continues} of node.branches) {
-					this.expansions(patterns, before);
+					this.compares(patterns, before);
 					const outcome = this.script(body, join(before, falls));
 					const ended = join(outcome.ok, outcome.failed);
 					falls = continues ? join(ended, before) : null;
@@ -712,7 +761,7 @@ class Walker {
 			}
 
 			case 'test': {
-				this.expansions(node.words, state);
+				this.compares(node.words, state);
 				return either(forget(state, setByExpanding(node.words)));
 			}
 
@@ -788,6 +837,13 @@ class Walker {
 			ok: join(ok, ...returned),
 			failed: join(failed, ...returned),
 		};
+	}
+
+	private compares(words: readonly Word[], state: State) {
+		const from = this.words.length;
+		this.expansions(words, state);
+		for (const word of this.words.slice(from, from + words.length))
+			this.compared.add(word);
 	}
 
 	/** Reads the commands that expanding `words` runs. */
@@ -1048,7 +1104,11 @@ class Walker {
 				first?.kind === 'text' && !first.quoted
 					? /^([A-Za-z_]\w*)=(.*)$/s.exec(first.text)
 					: null;
-			const name = assigns?.[1] ?? textOf(word)?.match(/^[A-Za-z_]\w*/)?.[0];
+			const text = textOf(word);
+			// export A{B,C}=x sets two of them.
+			if (text && /^[A-Za-z_][^=[]*\{/.test(text))
+				throw new UnreadableShell("a variable whose name can't be read");
+			const name = assigns?.[1] ?? text?.match(/^[A-Za-z_]\w*/)?.[0];
 			// export $(…) can set anything.
 			if (!name) return loseAll(state);
 			if (!plain || program === 'readonly')
@@ -1085,7 +1145,8 @@ class Walker {
 				args[0]!.source.replaceAll(/["']/g, '').replaceAll(' ', ''),
 			) ||
 			/[*?{}]/.test(target) ||
-			target.startsWith('-') ||
+			// cd -, and zsh's cd +1, go to where the shell has been.
+			/^[-+]/.test(target) ||
 			target.split('/').includes('..')
 		)
 			return null;
@@ -1098,17 +1159,18 @@ class Walker {
 		const [first, ...signals] =
 			args[0]?.spelled === '--' ? args.slice(1) : args;
 		if (!first || first.spelled.startsWith('-') || signals.length === 0) return;
-		const script = scriptIn(first);
-		if (script === null)
+		const scripts = scriptsIn(first);
+		if (scripts === null)
 			throw new UnreadableShell("a trap on words that aren't known");
-		const parsed = this.parsed(script);
+		const parsed = scripts.flatMap(script => this.parsed(script));
 		// zsh runs a function's EXIT trap when the function returns.
 		if (
 			this.calls > 0 ||
 			signals.some(({spelled}) => !/^(?:(?:SIG)?EXIT|0)$/.test(spelled))
 		)
 			this.interrupts.push(...parsed.map(({node}) => node));
-		this.traps.set(script, join(this.traps.get(script) ?? null, state)!);
+		for (const script of scripts)
+			this.traps.set(script, join(this.traps.get(script) ?? null, state)!);
 	}
 
 	private expand(
@@ -1197,7 +1259,7 @@ class Walker {
 		assigns: boolean,
 	): Values {
 		const values = state.variables.get(name) ?? null;
-		if (!values || this.splitsAnywhere || SHELL_SETS.test(name)) return null;
+		if (!values || this.splitsAnywhere || setByShell(name)) return null;
 		// bash splits an unquoted value on whitespace; zsh doesn't.
 		return !quoted && !assigns && values.some(value => /\s/.test(value))
 			? null
@@ -1224,9 +1286,14 @@ class Walker {
 			words.some(word => !isText(word)) ||
 			textOf(words[0]!) !== 'mktemp' ||
 			this.functions.has('mktemp') ||
-			redirects.some(({op}) => op !== '>' && op !== '>&') ||
+			// It may be another mktemp by now.
+			this.sets.has('PATH') ||
+			// With its output sent away it prints nothing.
 			redirects.some(
-				({target}) => !['/dev/null', '1', '2'].includes(target.source),
+				({op, descriptor, target}) =>
+					descriptor !== '2' ||
+					!/^>&?$/.test(op) ||
+					!['/dev/null', '1'].includes(target.source),
 			)
 		)
 			return null;
@@ -1292,19 +1359,31 @@ const literalValues = ({values}: ExpandedWord): Values =>
 const DEFAULT_COMMAND = /\$\{[^}]*?[-=+?][^}]*[;&|<>()\n]/;
 
 /**
- * A word another shell reads as a command, or null when a command makes part
- * of it. A variable that isn't known stays a $NAME.
+ * Each command a word may be to another shell that reads it as one, or null
+ * when a command makes part of it. A variable that isn't known stays a $NAME.
  */
-export function scriptIn({
+export function scriptsIn({
 	source,
 	values,
 	spelled,
 	fromCommand,
-}: ExpandedWord): string | null {
+}: ExpandedWord): readonly string[] | null {
 	if (fromCommand) return null;
-	if (values?.length === 1) return values[0]!;
+	// "rm -rf $D" deletes nothing when D may also be empty.
+	if (values)
+		return values.filter(
+			value =>
+				!/\brm(?:\s+-\w+)*\s+$/.test(value) ||
+				!values.some(other => other !== value && other.startsWith(value)),
+		);
 	// "echo ${x:-; rm y}" gives the shell that reads it a command of its own.
-	return DEFAULT_COMMAND.test(source) ? null : spelled;
+	return DEFAULT_COMMAND.test(source) ? null : [spelled];
+}
+
+/** The one command a word is. */
+function scriptIn(word: ExpandedWord): string | null {
+	const scripts = scriptsIn(word);
+	return scripts?.length === 1 ? scripts[0]! : null;
 }
 
 function keepsMeaning(program: string, args: ReadonlyArray<string | null>) {
@@ -1323,7 +1402,8 @@ function keepsMeaning(program: string, args: ReadonlyArray<string | null>) {
 		if (arg === '--') return true;
 		if (arg === null) return index > 0;
 		if (!/^[-+]/.test(arg!)) return true;
-		if (!/^[-+][aefhuvxCETo]+$/.test(arg!)) return false;
+		// zsh's -T is cdablevars.
+		if (!/^[-+][aefhuvxCEo]+$/.test(arg!)) return false;
 		if (arg!.includes('o') && !PLAIN_OPTIONS.has(args[++index] ?? ''))
 			return false;
 	}
@@ -1344,6 +1424,8 @@ export type ReadCommand = {
 	/** The functions it defines, which run in place of a program of that name. */
 	functions: readonly string[];
 	heredocs: readonly Heredoc[];
+	/** Those of `words` that a test or a case only compares. */
+	compared: ReadonlySet<ExpandedWord>;
 };
 
 export type Reading =
@@ -1365,6 +1447,7 @@ export function invocationsOf(command: string, options: WalkOptions): Reading {
 			sets: walker.sets,
 			functions: [...walker.functions.keys()],
 			heredocs: walker.heredocs,
+			compared: walker.compared,
 		};
 	} catch (error) {
 		if (error instanceof UnreadableShell)
