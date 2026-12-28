@@ -31,8 +31,9 @@ export const TEST_REAL_CODEX = 'PAPPARDELLE_TEST_REAL_CODEX';
 /**
  * The dir whose `bin`, first on PATH, holds a stand-in for each of
  * STANDIN_AGENTS that fails every call: a real Claude session could use the
- * developer's account, and a Codex launch starts the app-server daemon, which
- * mustn't be the user's. A test that wants either puts a stub of its own ahead.
+ * developer's account, a Codex launch starts the app-server daemon, which
+ * mustn't be the user's, and brigade starts both. A test that wants one puts a
+ * stub of its own ahead.
  */
 export const TEST_AGENT_STANDINS = 'PAPPARDELLE_TEST_AGENT_STANDINS';
-export const STANDIN_AGENTS = ['claude', 'codex'] as const;
+export const STANDIN_AGENTS = ['claude', 'codex', 'brigade'] as const;

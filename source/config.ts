@@ -55,6 +55,7 @@ import {
 import {WHOLE_CONFIG, type ConfigChecks} from './config-checks.ts';
 import {configErrors} from './config-validation.ts';
 import type {TerminalBackendName} from './backend.ts';
+import type {AgentClass} from './agent-class.ts';
 import {
 	DEFAULT_STATUS_NOTIFICATIONS,
 	type StatusNotificationsMode,
@@ -208,6 +209,14 @@ export interface AgentProfileConfig {
 	 * select, not the one the sous-chef launches with.
 	 */
 	env?: Record<string, string>;
+	/** The profiles that can stand in for this one when its account runs short. */
+	class?: AgentClass;
+	/**
+	 * The brigade agent this profile runs as, for one that `command` and
+	 * `model` don't match to the right account, such as a wrapper around a
+	 * local model. Read only with `brigade.enabled`.
+	 */
+	brigade_agent?: string;
 }
 
 export interface HooksConfig {
@@ -423,6 +432,11 @@ export interface StationChefConfig {
 	agent_profile?: string;
 }
 
+export interface BrigadeConfig {
+	/** Read what each account has left from the brigade CLI. Off by default. */
+	enabled?: boolean;
+}
+
 export interface PappardelleConfig {
 	version: number;
 	default_profile?: string;
@@ -467,6 +481,7 @@ export interface PappardelleConfig {
 	auto_remove_when_done?: boolean;
 	sous_chef?: SousChefConfig;
 	station_chef?: StationChefConfig;
+	brigade?: BrigadeConfig;
 	/**
 	 * How spaces are reported to the TUI's terminal, and which can make it
 	 * notify. Absent ⇒ DEFAULT_STATUS_NOTIFICATIONS.
@@ -750,6 +765,7 @@ function unshareAliases(value: unknown): unknown {
  */
 export function buildConfigFromLayers(
 	layers: ParsedLayer[],
+	checks: ConfigChecks = WHOLE_CONFIG,
 ): PappardelleConfig {
 	const conflictErrors = commandSpellingConflicts(layers);
 	if (conflictErrors.length > 0) {
@@ -761,7 +777,7 @@ export function buildConfigFromLayers(
 		if (layer) warnDeprecatedClaudeFields(layer, label, agentProfiles);
 	}
 
-	const {merged, errors} = checkedMerge(layers, WHOLE_CONFIG);
+	const {merged, errors} = checkedMerge(layers, checks);
 	if (errors.length > 0) throw new ConfigValidationError(errors);
 	return merged as unknown as PappardelleConfig;
 }

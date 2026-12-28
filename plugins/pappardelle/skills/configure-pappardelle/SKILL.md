@@ -372,6 +372,7 @@ asks about model/effort/mode; an unset field is strictly cheaper than a wrong on
 
 Rules to apply when editing:
 
+- `class: deep|standard|light` and `brigade_agent: NAME` on an agent profile are read only with `brigade: {enabled: true}` (top level, off by default), which reports how much room each profile's account has. Turn it on only when the user asks for it: without brigade installed it is a config error. Set `brigade_agent` on a wrapper and on a profile with a login or server of its own
 - `agent_profile:` values must name an entry in `agent_profiles:` (or `claude`, which is built in); validation rejects dangling references
 - `args` is where skip-permissions equivalents for non-claude agents go (codex: `--yolo`) — `claude.dangerously_skip_permissions` only applies to claude
 - Claude-only behavior (`--name`, the `--model`/`--effort` templates, `~/.claude.json` pre-trust, `--resume {session_id}` default) is gated on the command's basename being `claude` or an explicit `is_claude: true`. agy pre-trusts worktrees in `~/.gemini/antigravity-cli/settings.json` (`trustedWorkspaces`)

@@ -38,6 +38,7 @@ async function connect(
 		sousChef?: boolean;
 		role?: SpaceRole;
 		runCli?: RunCli;
+		brigade?: boolean;
 		onWatchResult?: (stdout: string) => void;
 	} = {},
 ) {
@@ -50,6 +51,7 @@ async function connect(
 		...(options.sousChef !== undefined ? {sousChef: options.sousChef} : {}),
 		...(options.role !== undefined ? {role: options.role} : {}),
 		repoName: 'repo',
+		...(options.brigade !== undefined ? {brigade: options.brigade} : {}),
 		...(options.onWatchResult ? {onWatchResult: options.onWatchResult} : {}),
 		runCli:
 			options.runCli ??
@@ -306,6 +308,16 @@ test('an invalid config turns the tools off and the instructions say why', async
 		),
 	).toBe(true);
 	expect(instructions.includes('restart this session')).toBe(true);
+});
+
+test('agent_capacity is offered only with brigade on', async () => {
+	const offered = async (brigade: boolean) => {
+		const {client} = await connect({brigade});
+		const {tools} = await client.listTools();
+		return tools.some(({name}) => name === 'agent_capacity');
+	};
+	expect(await offered(true)).toBe(true);
+	expect(await offered(false)).toBe(false);
 });
 
 test('inside a repo tools are annotated and instructions are sent', async () => {

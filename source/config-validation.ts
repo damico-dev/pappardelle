@@ -1,3 +1,4 @@
+import {AGENT_CLASSES} from './agent-class.ts';
 import {classifierBackend} from './approve-classifier.ts';
 import {
 	isPaneName,
@@ -21,6 +22,7 @@ import {findDeprecatedClaudeFields} from './config-deprecation.ts';
 import {STATUS_NOTIFICATIONS_MODES} from './status-notifications.ts';
 import {
 	AGENT_PROFILE_LAUNCH_FIELDS,
+	AGY_EFFORT_SUFFIX_PATTERN,
 	builtinAgentDefaults,
 	isClaudeAgentProfile,
 	LAUNCH_FIELDS,
@@ -320,6 +322,18 @@ export function configErrors(
 						),
 					);
 				}
+				const agentClass = agentProfile['class'];
+				if (
+					agentClass !== undefined &&
+					!(AGENT_CLASSES as readonly unknown[]).includes(agentClass)
+				) {
+					errors.push(
+						configError(
+							['agent_profiles', name, 'class'],
+							`must be one of ${AGENT_CLASSES.join(', ')}`,
+						),
+					);
+				}
 				errors.push(
 					...validateAgentProfileEnv(name, agentProfile['env']),
 					...validateAgentLaunchTemplates(
@@ -394,6 +408,24 @@ export function configErrors(
 
 	if (cfg['station_chef'] !== undefined) {
 		errors.push(...validateStationChef(cfg['station_chef'], references));
+	}
+
+	const {brigade} = cfg;
+	if (brigade !== undefined) {
+		if (!isRecord(brigade))
+			errors.push(configError(['brigade'], 'must be a map (enabled)'));
+		else if (
+			brigade['enabled'] !== undefined &&
+			typeof brigade['enabled'] !== 'boolean'
+		)
+			errors.push(configError(['brigade', 'enabled'], 'must be a boolean'));
+		else if (brigade['enabled'] === true && checks.brigadeMissing)
+			errors.push(
+				configError(
+					['brigade', 'enabled'],
+					"is true, but brigade isn't installed. Install it (https://github.com/sddamico/brigade) or set this to false",
+				),
+			);
 	}
 
 	if (
@@ -666,13 +698,10 @@ const AGENT_PROFILE_STRING_FIELDS = [
 	'args',
 	...AGENT_PROFILE_LAUNCH_FIELDS,
 	...BUILTIN_AGENT_PROFILE_FIELDS,
+	'brigade_agent',
 ] as const;
 
 const AGY_MODES = new Set(['accept-edits', 'auto', 'plan']);
-
-// agy 1.5.16 warns and silently switches to Gemini 4 Neon (High) when an
-// effort-suffixed model id is combined with an explicit --effort flag.
-const AGY_EFFORT_SUFFIX_PATTERN = /-(?:low|medium|high|xhigh|max)$/;
 
 const ENV_NAME_PATTERN = /^[A-Za-z_]\w*$/;
 

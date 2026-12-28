@@ -121,6 +121,15 @@ team_prefix: ENG
 #     model_args: --model {model}           # Required before another CLI can take a model
 # agent_profile: codex                      # Global default agent profile (default: claude)
 
+# Read what each agent profile's account has left of its usage windows from
+# brigade (https://github.com/sddamico/brigade), for `pappardelle capacity` and
+# agents' agent_capacity tool. Off by default; an error if it isn't installed.
+# On an agent profile, `class: deep`, `standard` or `light` says which profiles
+# can stand in for each other, and `brigade_agent: NAME` which brigade agent it
+# runs as when its command and model don't say (a wrapper, another login).
+# brigade:
+#   enabled: true
+
 # Auto-remove spaces from the rail when the tracker reports their issue as
 # completed or canceled. Same teardown as pressing `d` (runs pre_workspace_deinit,
 # unregisters the space, kills tmux); the on-disk worktree is left alone.

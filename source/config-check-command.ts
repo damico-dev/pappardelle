@@ -70,12 +70,22 @@ function layerReport(file: ConfigLayerFile): LayerReport {
  * it was checked without it. Outside a repo the home file is never the whole
  * config, so only what no project could settle counts.
  */
-function errorsOf({scope, layers, load}: ConfigSnapshot): ConfigError[] {
+function errorsOf({
+	scope,
+	layers,
+	load,
+	brigade,
+}: ConfigSnapshot): ConfigError[] {
+	const brigadeMissing = brigade.kind === 'missing';
 	const unreadable = layerErrors(layers);
 	if (scope.kind === 'home-only')
 		return [
 			...unreadable,
-			...partialConfigErrors(layers, {requiredKeys: false, references: false}),
+			...partialConfigErrors(layers, {
+				requiredKeys: false,
+				references: false,
+				brigadeMissing,
+			}),
 		];
 	if (load.kind !== 'invalid') return [];
 	if (unreadable.length === 0) return load.errors;
@@ -85,12 +95,14 @@ function errorsOf({scope, layers, load}: ConfigSnapshot): ConfigError[] {
 		.join(' and ');
 	return [
 		...load.errors,
-		...partialConfigErrors(layers, {requiredKeys: false, references: true}).map(
-			error => ({
-				...error,
-				message: `${error.message} (checked without ${without})`,
-			}),
-		),
+		...partialConfigErrors(layers, {
+			requiredKeys: false,
+			references: true,
+			brigadeMissing,
+		}).map(error => ({
+			...error,
+			message: `${error.message} (checked without ${without})`,
+		})),
 	];
 }
 

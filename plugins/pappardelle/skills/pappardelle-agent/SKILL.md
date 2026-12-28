@@ -47,6 +47,7 @@ If you don't have the tools, either the repo's config doesn't set `workspace_awa
 | `space_reparent`             | `pappardelle reparent KEY... (--parent KEY \| --detach)`                                                                                           |
 | `space_promote`              | `pappardelle promote [KEY]`                                                                                                                        |
 | `agent_profiles_list`        | `pappardelle agent-profile list [--json]`                                                                                                          |
+| `agent_capacity`             | `pappardelle capacity --json` (`--refresh` reads the quotas again)                                                                                 |
 | `config_check`               | `pappardelle config check [--json]`                                                                                                                |
 | `partner_add`                | `pappardelle partner add <name> --layer local\|project --description=<text> [...]`                                                                 |
 | `partner_remove`             | `pappardelle partner remove <name>`                                                                                                                |

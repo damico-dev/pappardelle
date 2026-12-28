@@ -23,6 +23,8 @@ export type McpTool = {
 	toCli: (input: Record<string, unknown>, context?: ToolContext) => CliCall;
 	/** Offered only to the sous-chef: the main checkout's agent in sous-chef mode. */
 	audience?: 'sous-chef';
+	/** Offered only with `brigade.enabled`. */
+	needs?: 'brigade';
 };
 
 function defineTool<Shape extends z.ZodRawShape>(tool: {
@@ -31,6 +33,7 @@ function defineTool<Shape extends z.ZodRawShape>(tool: {
 	readOnly?: boolean;
 	destructive?: boolean;
 	audience?: 'sous-chef';
+	needs?: 'brigade';
 	inputSchema: Shape;
 	toCli: (input: z.infer<z.ZodObject<Shape>>, context?: ToolContext) => CliCall;
 }): McpTool {
@@ -88,8 +91,8 @@ const agentKeys = keyNames.describe(`${KEY_NAMES_HINT}, pressed in order`);
  * agent changes its companion constantly to show its work, the supervision
  * tools because watching other spaces means calling them in a loop,
  * space_message because agents coordinate through it and every message
- * arrives tagged with its sender, agent_profiles_list because it only
- * reads the config, and space_open and space_close because a space that runs
+ * arrives tagged with its sender, agent_profiles_list and agent_capacity
+ * because they only read the config and brigade's last reading, and space_open and space_close because a space that runs
  * a station opens and closes its child spaces as the work goes, with nobody
  * at its prompt, and space_station_chef because it changes only how the space's
  * own agent launches. space_reparent and space_promote also write the tracker
@@ -135,6 +138,7 @@ export const AUTO_APPROVED_TOOLS = [
 	'space_reparent',
 	'space_promote',
 	'agent_profiles_list',
+	'agent_capacity',
 	'config_check',
 	'space_close',
 	'tui_panes',
@@ -814,6 +818,15 @@ export const MCP_TOOLS: readonly McpTool[] = [
 		readOnly: true,
 		inputSchema: {},
 		toCli: () => ({args: ['agent-profile', 'list', '--json']}),
+	}),
+	defineTool({
+		name: 'agent_capacity',
+		description:
+			'The room each agent profile has on its account: free, low (a usage window at 80% or more), limited until a reset, or unknown and why, with every quota window that covers its model, its class (deep, standard, light: profiles of one class can stand in for each other), and what each account has left. It is what brigade last read, quotasAgeMinutes ago; the shell command pappardelle capacity --refresh reads it again. Check it before opening spaces on an account',
+		readOnly: true,
+		needs: 'brigade',
+		inputSchema: {},
+		toCli: () => ({args: ['capacity', '--json']}),
 	}),
 	defineTool({
 		name: 'config_check',

@@ -3,6 +3,19 @@ import {bunForChildren, isStandalone} from './runtime.ts';
 import {MAIN_WORKTREE_KEY} from './space-utils.ts';
 
 /**
+ * The environment for a program run outside every space, in the temp
+ * directory: with none of the variables that name a space, a pane or a
+ * terminal, no agent hook it sets off can report as one.
+ */
+export function envOutsideSpaces(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return Object.fromEntries(
+		Object.entries(env).filter(
+			([name]) => !/^(?:PAPPARDELLE_|TMUX|REX_)/.test(name),
+		),
+	);
+}
+
+/**
  * Build env object for spawning the idow script.
  * Passes PAPPARDELLE_PROJECT_ROOT so the shell scripts resolve config
  * from the user's project directory, not the pappardelle source repo, and

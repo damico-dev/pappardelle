@@ -1,5 +1,6 @@
 import {test, expect} from 'bun:test';
 import {thrownBy} from '../test/helpers/thrown.ts';
+import {WHOLE_CONFIG} from './config-checks.ts';
 import {configErrorText, ConfigValidationError} from './config-errors.ts';
 import {
 	DEFAULT_KEYBINDING_KEYS,
@@ -3046,4 +3047,35 @@ test('validateConfig rejects a partner agent named main or with an unknown agent
 			'agents.x.agent_profile: agent profile "nope" not found in agent_profiles',
 		),
 	).toBe(true);
+});
+
+test('brigade.enabled needs brigade installed, unless this process cannot tell', () => {
+	const errors = (enabled: boolean, brigadeMissing: boolean) =>
+		configErrors(agentProfilesConfig({brigade: {enabled}}), {
+			...WHOLE_CONFIG,
+			brigadeMissing,
+		}).map(error => error.path.join('.'));
+	expect(errors(true, true)).toStrictEqual(['brigade.enabled']);
+	expect(errors(true, false)).toStrictEqual([]);
+	expect(errors(false, true)).toStrictEqual([]);
+});
+
+test('the brigade settings and an agent profile class are checked', () => {
+	const error = thrownBy(
+		() =>
+			validateConfig(
+				agentProfilesConfig({
+					brigade: {enabled: 'yes'},
+					agent_profiles: {
+						codex: {command: 'codex', class: 'heavy', brigade_agent: 3},
+					},
+				}),
+			),
+		ConfigValidationError,
+	);
+	expect(error.errors.map(({path}) => path.join('.')).sort()).toStrictEqual([
+		'agent_profiles.codex.brigade_agent',
+		'agent_profiles.codex.class',
+		'brigade.enabled',
+	]);
 });

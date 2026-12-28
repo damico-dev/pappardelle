@@ -10,6 +10,11 @@ import {
 	type BackendSetting,
 } from './backend.ts';
 import {
+	brigadeCandidates,
+	lookUpBrigade,
+	type BrigadeLookup,
+} from './brigade/lookup.ts';
+import {
 	buildConfigFromLayers,
 	getDefaultHomeConfigDir,
 	getStateColors,
@@ -30,7 +35,9 @@ import {
 	thrownConfigErrors,
 	type ConfigError,
 } from './config-errors.ts';
+import {WHOLE_CONFIG} from './config-checks.ts';
 import {isDeepStrictEqual} from './deep-equal.ts';
+import {isRecord} from './is-record.ts';
 import {watchConfigFiles, type WatchDeps} from './config-watch.ts';
 import type {
 	IssueTrackerConfig,
@@ -46,7 +53,12 @@ export type ConfigScope =
 	| {kind: 'repo'; projectDir: string | undefined}
 	| {kind: 'home-only'};
 
-export type ConfigRead = {scope: ConfigScope; layers: ConfigLayerFile[]};
+export type ConfigRead = {
+	scope: ConfigScope;
+	layers: ConfigLayerFile[];
+	/** Read with the files, since `brigade.enabled` needs it. */
+	brigade: BrigadeLookup;
+};
 
 export type ConfigSource = {
 	read(): Promise<ConfigRead>;
@@ -54,9 +66,7 @@ export type ConfigSource = {
 	watch?(onChange: () => void): () => void;
 };
 
-export type ConfigSnapshot = {
-	scope: ConfigScope;
-	layers: ConfigLayerFile[];
+export type ConfigSnapshot = ConfigRead & {
 	load: ConfigLoad;
 	/** The last config that loaded, kept while the files are invalid; null when there is none. */
 	config: PappardelleConfig | null;
@@ -179,6 +189,7 @@ async function readFrom(source: ConfigSource): Promise<ConfigRead> {
 		// are reported as unusable rather than as missing.
 		return {
 			scope: {kind: 'repo', projectDir: undefined},
+			brigade: {kind: 'unknown'},
 			layers: [
 				{
 					kind: 'invalid',
@@ -194,6 +205,7 @@ async function readFrom(source: ConfigSource): Promise<ConfigRead> {
 function sameRead(previous: ConfigSnapshot, read: ConfigRead): boolean {
 	if (previous.scope.kind !== read.scope.kind) return false;
 	if (previous.layers.length !== read.layers.length) return false;
+	if (!isDeepStrictEqual(previous.brigade, read.brigade)) return false;
 	return previous.layers.every((layer, index) =>
 		sameLayer(layer, read.layers[index]!),
 	);
@@ -235,7 +247,7 @@ function snapshotOf(
 }
 
 /** Only a missing config falls back to the built-in defaults: an invalid one would replace the settings the user wrote. */
-export function loadOf({scope, layers}: ConfigRead): ConfigLoad {
+export function loadOf({scope, layers, brigade}: ConfigRead): ConfigLoad {
 	if (scope.kind === 'home-only') return {kind: 'missing'};
 	const errors = layerErrors(layers);
 	if (errors.length > 0) return {kind: 'invalid', errors};
@@ -244,34 +256,52 @@ export function loadOf({scope, layers}: ConfigRead): ConfigLoad {
 	const parsed = structuredClone(parsedLayers(layers));
 	if (parsed.every(({layer}) => !layer)) return {kind: 'missing'};
 	try {
-		return {kind: 'valid', config: buildConfigFromLayers(parsed)};
+		return {
+			kind: 'valid',
+			config: buildConfigFromLayers(parsed, {
+				...WHOLE_CONFIG,
+				brigadeMissing: brigade.kind === 'missing',
+			}),
+		};
 	} catch (error) {
 		return {kind: 'invalid', errors: thrownConfigErrors(error)};
 	}
+}
+
+/** Whether the layers turn brigade on, valid or not: with it off, nothing looks for brigade. */
+function turnsBrigadeOn(layers: readonly ConfigLayerFile[]): boolean {
+	const {brigade} = mergeConfigLayers(layers.map(file => layerOf(file)));
+	return isRecord(brigade) && brigade['enabled'] === true;
 }
 
 /** The config files at `paths`, the home layer alone when there are none (outside a checkout). */
 export function fileConfigSource(options: {
 	paths: ConfigPaths | undefined;
 	watchDeps?: WatchDeps;
+	/** Where brigade is looked for. */
+	env?: NodeJS.ProcessEnv;
 }): ConfigSource {
-	const {paths, watchDeps} = options;
+	const {paths, watchDeps, env = process.env} = options;
+	let brigadeOn = false;
 	return {
 		async read() {
-			if (!paths)
-				return {
-					scope: {kind: 'home-only'},
-					layers: await readConfigLayers({
-						homeConfigDir: getDefaultHomeConfigDir(),
-					}),
-				};
+			const layers = await readConfigLayers(
+				paths ?? {homeConfigDir: getDefaultHomeConfigDir()},
+			);
+			brigadeOn = turnsBrigadeOn(layers);
 			return {
-				scope: {kind: 'repo', projectDir: paths.projectDir},
-				layers: await readConfigLayers(paths),
+				scope: paths
+					? {kind: 'repo', projectDir: paths.projectDir}
+					: {kind: 'home-only'},
+				layers,
+				brigade: brigadeOn ? await lookUpBrigade(env) : {kind: 'unknown'},
 			};
 		},
 		watch(onChange: () => void) {
-			return watchConfigFiles(() => candidatePaths(paths), onChange, watchDeps);
+			return watchConfigFiles(() => candidatePaths(paths), onChange, {
+				...watchDeps,
+				polledOnly: () => (brigadeOn ? brigadeCandidates(env) : []),
+			});
 		},
 	};
 }
