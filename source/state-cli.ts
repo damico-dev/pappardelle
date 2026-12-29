@@ -420,7 +420,7 @@ const verbs: Record<string, Verb> = {
 				warnings: [
 					...(resume.kind === 'last-run-undefined'
 						? [
-								`The space last ran agent profile "${resume.lastRun}", ${whyUndefined(config, stored.rosterLaunch(resume.lastRun))}; launching ${name}, so its conversation won't resume`,
+								`The space last ran agent profile "${resume.lastRun}", ${whyUndefined(config, {name: resume.lastRun, roster: stored.rosterLaunch(resume.lastRun)})}; launching ${name}, so its conversation won't resume`,
 							]
 						: []),
 					...start.warnings,

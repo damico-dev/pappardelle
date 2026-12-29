@@ -7,7 +7,8 @@ import {
 	resolveAgentProfile,
 	type ResolvedAgentProfile,
 } from '../resolved-agent-profile.ts';
-import {isOwnLogin, matchProfile} from './profile-match.ts';
+import {isOwnLogin, matchProfile, runsOnAccountOf} from './profile-match.ts';
+import {parseRosterName} from './roster-name.ts';
 import type {RosterAgent, RosterHarness, RosterRoute} from './roster.ts';
 
 /** The `agent_args:` of the config. */
@@ -56,6 +57,16 @@ export type RosterRecord = {
 	/** Whether that one runs on the same account, so they share a conversation. */
 	sharesAccount: boolean;
 };
+
+/** Whether a profile of the config's own can go on with the conversation of a launch through brigade that had its name, or took its place. */
+export function sharesConversation(
+	profile: ResolvedAgentProfile,
+	{account, from, sharesAccount}: RosterRecord,
+): boolean {
+	if (from === profile.name) return sharesAccount;
+	const agent = parseRosterName(profile.name)?.agent;
+	return agent !== undefined && runsOnAccountOf(profile, {account, agent});
+}
 
 /** The routes that take the launch's effort. */
 export const routesFor = ({

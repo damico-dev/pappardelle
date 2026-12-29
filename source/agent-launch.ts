@@ -25,7 +25,11 @@ import {
 	type StoredConversations,
 } from './brigade/launch.ts';
 import {startCommand} from './brigade/open.ts';
-import {onOtherLogin, type RosterRecord} from './brigade/roster-profile.ts';
+import {
+	onOtherLogin,
+	sharesConversation,
+	type RosterRecord,
+} from './brigade/roster-profile.ts';
 import type {
 	EnsureOutcome,
 	HeldBackReason,
@@ -717,7 +721,7 @@ export function resolveSpaceLaunch(
 								...agent,
 								launch: {
 									...agent.launch,
-									undefinedLastRun: `"${resume.lastRun}", ${whyUndefined(config, stored.rosterLaunch(resume.lastRun))}`,
+									undefinedLastRun: `"${resume.lastRun}", ${whyUndefined(config, {name: resume.lastRun, roster: stored.rosterLaunch(resume.lastRun)})}`,
 								},
 							}
 						: agent,
@@ -774,6 +778,28 @@ export const launchRecord = (
 	...(roster && {roster}),
 });
 
+/** What a profile of the config's own starts on, after a launch through brigade under its name where there was one. */
+function startOnConfig(
+	profile: ResolvedAgentProfile,
+	sessionId: string | undefined,
+	before: RosterRecord | undefined,
+): RosterStart {
+	const start = {kind: 'start', record: undefined} as const;
+	return before === undefined || sharesConversation(profile, before)
+		? {...start, profile, sessionId, warnings: []}
+		: {
+				...start,
+				profile: {...profile, resumeArgs: undefined},
+				sessionId: undefined,
+				warnings:
+					sessionId === undefined
+						? []
+						: [
+								`${profile.name} last ran on brigade's account ${before.account}, where the config's own "${profile.name}" doesn't run, so its conversation won't resume`,
+							],
+			};
+}
+
 /** What the agent starts on, chosen here for one that brigade starts. */
 export async function agentStart(
 	key: string,
@@ -785,25 +811,13 @@ export async function agentStart(
 	{brigade}: Pick<AgentLaunchDeps, 'brigade'>,
 ): Promise<RosterStart> {
 	const {roster} = profile;
-	if (!roster) {
-		// The roster agent of the same name may have left its conversation on
-		// another account.
-		const before = stored?.rosterLaunch(profile.name);
-		const isElsewhere = before !== undefined && !before.sharesAccount;
-		return {
-			kind: 'start',
-			profile: isElsewhere ? {...profile, resumeArgs: undefined} : profile,
-			record: undefined,
-			sessionId: isElsewhere ? undefined : sessionId,
-			warnings: [],
-		};
-	}
-
-	const start = await startOnRoster(
-		{...profile, roster},
-		stored ?? {rosterLaunch: () => undefined, sessionId: () => sessionId},
-		brigade,
-	);
+	const start = roster
+		? await startOnRoster(
+				{...profile, roster},
+				stored ?? {rosterLaunch: () => undefined, sessionId: () => sessionId},
+				brigade,
+			)
+		: startOnConfig(profile, sessionId, stored?.rosterLaunch(profile.name));
 	if (start.kind === 'start')
 		for (const warning of start.warnings) log.warn(`${key}: ${warning}`);
 	return start;

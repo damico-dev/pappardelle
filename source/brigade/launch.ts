@@ -13,6 +13,7 @@ import {
 } from './limits.ts';
 import type {BrigadeOutcome, BrigadeRoute, CapacityReading} from './port.ts';
 import {isOwnLogin} from './profile-match.ts';
+import type {RosterAgent} from './roster.ts';
 import {preferredRoute, roomOf, type Room} from './room.ts';
 import {
 	onAccount,
@@ -198,6 +199,12 @@ function withRoutesOf(
 		: undefined;
 }
 
+const accountWithoutBrigade = ({routes}: RosterAgent): string | null =>
+	(
+		routes.find(route => isOwnLogin(route)) ??
+		(routes.length === 1 ? routes[0] : undefined)
+	)?.account ?? null;
+
 /** The launch at its agent's default where the account it has to run on, or every account, doesn't take the effort. */
 function withTakenEffort(
 	launch: RosterLaunch,
@@ -254,13 +261,13 @@ export async function startOnRoster(
 	const known = roster.account ?? before?.account;
 	const {launch, refused} = withTakenEffort(current, known);
 	// The conversation of the profile it stands for, or of one that had its
-	// name before brigade was on, which ran on the harness's own login.
+	// name while brigade was off, which ran on the harness's own login, or on
+	// the one account of a wrapper named as the agent.
 	const earlier = from
 		? {name: from.profile.name, account: from.account}
 		: {
 				name,
-				account:
-					launch.agent.routes.find(route => isOwnLogin(route))?.account ?? null,
+				account: accountWithoutBrigade(launch.agent),
 			};
 	const chosen = await accountOf(launch, {
 		known,

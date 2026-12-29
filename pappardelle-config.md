@@ -1009,6 +1009,7 @@ What brigade changes for a space:
 - A new space starts on the agent's first account with room, in the roster's order, and stays on it: its conversation is there. When there is a choice and a reading is over 10 minutes old, brigade is asked for a fresh one first, for up to 10 seconds
 - `agent_args` gives the arguments for every agent brigade runs in `claude`, `codex` or `agy`; the `args` of a profile go in their place. Don't repeat a flag the roster's own `args` in brigade set: Codex refuses to start on some flags given twice
 - When brigade fails, or no longer has the agent, a profile that stands for an agent launches as itself, with a warning, unless its conversation is on another account. An agent named directly launches on the roster as last read, and so does any agent when brigade only takes too long
+- Turned off again, a space or partner goes on with its conversation on the profile it came from, or on the config's profile of the same name, when that runs on the same account. Otherwise it starts fresh, with a warning
 - A pane doesn't bring such an agent back from its own [resume record](#session-resume), which doesn't name the account. Pappardelle resumes the conversation through brigade
 - On an account with a home of its own (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) only brigade knows where that is. Claude asks to trust a new worktree there, and the recap, a handoff made from its transcript and messages through Codex's daemon aren't available
 

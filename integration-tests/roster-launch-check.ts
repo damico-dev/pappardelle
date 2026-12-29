@@ -1,7 +1,7 @@
 // Spaces launched on brigade's roster end to end, with a fake brigade and stub
 // agents: a space opened before brigade was turned on, an old agent profile's
 // name, a name of the roster, a profile no agent stands for, a brigade that
-// fails, one that refuses to open, a second account, a partner agent on a
+// fails, one that refuses to open, brigade turned off and on, a second account, a partner agent on a
 // wrapper of its own, and a switch between two agents of the roster.
 //
 //   bun scripts/integration-tests.ts roster-launch [--backend=rex]
@@ -132,6 +132,15 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 						model: 'mythos',
 						env: {STUB_PROFILE: 'mythos'},
 					},
+					// The way back from a config that names the roster's agents.
+					...(!enabled && {
+						'sol:high': {
+							command: 'codex',
+							model: 'gpt-6.2-sol',
+							effort: 'high',
+							env: {STUB_PROFILE: 'shared'},
+						},
+					}),
 					'local-claude': {
 						command: 'claude-local',
 						is_claude: true,
@@ -349,6 +358,26 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 	]);
 	assert.equal(recorded('demo-3')?.name, 'sol:high');
 	console.log('PASS a name of the roster starts at its effort');
+
+	configure(false);
+	await config.refresh();
+	const spaceOff = await reopen('demo-3', named);
+	assert.equal(spaceOff.account, undefined);
+	assert.equal(spaceOff.sessionId, named.sessionId);
+	const partnerOff = await reopen('bot', partnerAgain);
+	assert.equal(partnerOff.account, undefined);
+	assert.equal(partnerOff.sessionId, partner.sessionId);
+	configure(true);
+	await config.refresh();
+	const spaceOn = await reopen('demo-3', spaceOff);
+	assert.equal(spaceOn.account, 'codex');
+	assert.equal(spaceOn.sessionId, named.sessionId);
+	const partnerOn = await reopen('bot', partnerOff);
+	assert.equal(partnerOn.account, 'local');
+	assert.equal(partnerOn.sessionId, partner.sessionId);
+	console.log(
+		'PASS a space and a partner keep their conversation when brigade is turned off, and on again',
+	);
 
 	const unmatched = await open('demo-4', 'unmatched');
 	assert.equal(unmatched.account, undefined);

@@ -64,6 +64,7 @@ import {
 } from './brigade/roster-name.ts';
 import {
 	onAccount,
+	sharesConversation,
 	rosterProfile,
 	translate,
 	type AgentArgs,
@@ -2238,10 +2239,13 @@ export function recordedAgentProfile(
 			: onAccount(launched, recorded.account);
 	}
 
-	// On another account the profile has none of its conversation.
-	return from !== undefined && recorded.sharesAccount
-		? getConfigAgentProfile(config, from, space)
-		: undefined;
+	const own = [from, name].flatMap(own =>
+		own !== undefined && definesAgentProfile(config, own)
+			? [getConfigAgentProfile(config, own, space)]
+			: [],
+	);
+	// On another account a profile has none of its conversation.
+	return own.find(profile => sharesConversation(profile, recorded));
 }
 
 /** What is stored of a space that decides the agent profile config gives it. */
@@ -2282,13 +2286,16 @@ export type ResumeAgentProfile =
 export type LastRun = {name: string; roster?: RosterRecord};
 
 /** Why a space can't go on with what it last ran, to follow its name. */
-export const whyUndefined = (
-	{brigade}: PappardelleConfig,
-	roster: RosterRecord | undefined,
-): string =>
-	roster && brigade?.enabled !== true
-		? 'which only brigade starts, and brigade is off'
-		: 'which is no longer defined';
+export function whyUndefined(
+	config: PappardelleConfig,
+	{name, roster}: LastRun,
+): string {
+	if (!roster || config.brigade?.enabled === true)
+		return 'which is no longer defined';
+	return definesAgentProfile(config, name)
+		? `which ran on brigade's account ${roster.account}, where the config's own "${name}" doesn't run`
+		: 'which only brigade starts, and brigade is off';
+}
 
 type ResumeInputs = ConfiguredInputs & {lastRun?: LastRun};
 
@@ -2321,13 +2328,16 @@ function lastRunOrConfigured(
 	);
 	if (lastRun === undefined) return {kind: 'configured', profile: configured};
 	const recorded = recordedAgentProfile(config, lastRun, launchedFor);
-	return recorded
-		? {kind: 'last-run', profile: recorded, configured: configured.name}
-		: {
-				kind: 'last-run-undefined',
-				lastRun: lastRun.name,
-				profile: configured,
-			};
+	if (recorded)
+		return {kind: 'last-run', profile: recorded, configured: configured.name};
+	// The config's own of that name, whose start says where the conversation is.
+	if (configured.name === lastRun.name)
+		return {kind: 'configured', profile: configured};
+	return {
+		kind: 'last-run-undefined',
+		lastRun: lastRun.name,
+		profile: configured,
+	};
 }
 
 export function resolveAgentProfileName(

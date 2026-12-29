@@ -67,7 +67,7 @@ export function configLaunchDefinitions(
 				? {kind: 'defined', profile}
 				: {
 						kind: 'undefined',
-						reason: `${name}, ${whyUndefined(config, roster)}`,
+						reason: `${name}, ${whyUndefined(config, {name, roster})}`,
 					};
 		},
 		configured(key) {

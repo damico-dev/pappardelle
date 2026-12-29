@@ -88,6 +88,20 @@ export function matchProfile<Route extends RouteIdentity>(
 		: {kind: 'none', why: 'no-agent'};
 }
 
+/**
+ * Whether a profile runs on the account brigade started `agent` on, told
+ * without the roster: the login of the harness it starts, or that of a wrapper
+ * named as the agent.
+ */
+export function runsOnAccountOf(
+	profile: ResolvedAgentProfile,
+	{account, agent}: {account: string; agent: string},
+): boolean {
+	if (isClaudeCommand(profile.command) && !profile.isClaude) return false;
+	const command = commandName(profile.command);
+	return (command === account || command === agent) && !movesAccount(profile);
+}
+
 /** Claude Code's `[1m]`. */
 const CONTEXT_SUFFIX = /\[.*]$/;
 
