@@ -3,6 +3,7 @@ import type {MouseEvent} from '@opentui/core';
 
 import type {PipelineStatus, SpaceData} from '../types.ts';
 import {COLORS} from '../types.ts';
+import {shortReset} from '../brigade/format.ts';
 import {programStatusDisplay} from '../program-status-display.ts';
 import {getMainWorktreeColor} from '../git-status.ts';
 import {resolveStateColor} from '../state-color-override.ts';
@@ -234,9 +235,14 @@ function SpaceListItem({
 		space.pendingTitle ??
 		space.linearIssue?.title ??
 		(shouldShowLoadingTitle(space) ? 'Loading…' : '');
+	const resetsAt = space.programStatus?.usageLimit?.resetsAt ?? null;
+	const reset = resetsAt === null ? '' : shortReset(resetsAt, Date.now());
+	// Cut short, it would read as another time.
+	const resetText =
+		reset && reset.length <= availableTitleWidth ? `${reset} ` : '';
 	const truncatedTitle = truncateToWidth(
 		maybeStripSkinTones(title, skinToneWide),
-		availableTitleWidth,
+		Math.max(0, availableTitleWidth - resetText.length),
 		widthMethod,
 	);
 
@@ -283,7 +289,12 @@ function SpaceListItem({
 	const rightPad = <span {...gap}>{' '.repeat(ROW_PADDING_CELLS)}</span>;
 	const leadPaint = paint({fg: stateColor, bold: !isChild});
 	const titleSpan = (
-		<span {...(titleLeads ? leadPaint : dimPaint)}>{truncatedTitle}</span>
+		<>
+			{resetText ? (
+				<span {...paint({fg: statusInfo.color})}>{resetText}</span>
+			) : null}
+			<span {...(titleLeads ? leadPaint : dimPaint)}>{truncatedTitle}</span>
+		</>
 	);
 	const keySpans = (
 		<>
@@ -316,7 +327,7 @@ function SpaceListItem({
 			)}
 			<span {...gap}> </span>
 			{titleTakesKeyLine ? titleSpan : keySpans}
-			{inlineTitle && truncatedTitle.length > 0 ? (
+			{inlineTitle && (resetText || truncatedTitle) ? (
 				<>
 					{hasIssueKey ? <span {...dimPaint}> </span> : null}
 					{titleSpan}

@@ -9,6 +9,7 @@ export function programStatusDisplay(
 	icon?: string;
 	dim?: boolean;
 } {
+	if (info?.usageLimit) return {color: 'yellow', icon: '◷'};
 	if (isUnread) return {color: 'blue', icon: '●'};
 	if (info?.status === 'working')
 		return info.activity === 'compacting'

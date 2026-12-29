@@ -193,7 +193,15 @@ export type TerminalRuntime = {
 	reap(repo: string, keep: ReadonlySet<string>): Promise<MaintenanceOutcome>;
 	/** Spaces of `repo` a restart of the runtime took down, to start again; each is given once. */
 	takeRestoredSpaces?(repo: string): Promise<readonly string[]>;
-	capture(space: SpaceRef, lines: number): Promise<Capture>;
+	/**
+	 * The agent's screen plus `lines` of history. Its terminal may first grow to
+	 * show a whole dialog, unless it is to be read `asIs`.
+	 */
+	capture(
+		space: SpaceRef,
+		lines: number,
+		options?: {asIs?: boolean},
+	): Promise<Capture>;
 	/** Env a detached `pappardelle` (timers) needs to reach this runtime. */
 	detachedEnv(): Readonly<Record<string, string>>;
 	agentFacts(space: SpaceRef): Promise<AgentFactsLookup>;

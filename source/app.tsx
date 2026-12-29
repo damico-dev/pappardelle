@@ -72,6 +72,7 @@ import {
 	sortIssuesByCreatedAt,
 	watchlistSourceId,
 } from './watchlist.ts';
+import {railLimits} from './space-limit.ts';
 import {WorkspaceStatuses} from './workspace-status.ts';
 import {normalizeIssueIdentifier} from './issue-checker.ts';
 import {resolveSpaceKey} from './issue-utils.ts';
@@ -454,8 +455,19 @@ export default function App({
 	spacesRef.current = spaces;
 	const statusKeysRef = useRef(new Set<string>());
 	const workspaceStatuses = useMemo(
-		() => new WorkspaceStatuses(repoName, backend.runtime, claudeStatus),
-		[repoName, backend, claudeStatus],
+		() =>
+			new WorkspaceStatuses(
+				repoName,
+				backend.runtime,
+				claudeStatus,
+				railLimits({
+					repoName,
+					runtime: backend.runtime,
+					spaceState,
+					config: services.config,
+				}),
+			),
+		[repoName, backend, claudeStatus, spaceState, services.config],
 	);
 	statusKeysRef.current = useMemo(
 		() => new Set(spaces.map(space => space.statusKey ?? space.name)),

@@ -15,6 +15,8 @@ export interface ProgramStatusInfo {
 	generation?: string;
 	tool?: string;
 	activity?: 'compacting' | 'tool';
+	/** The usage limit that stopped the agent: when it resets, in ms, or null when that isn't known. */
+	usageLimit?: {resetsAt: number | null};
 }
 
 export interface ProgramReport {

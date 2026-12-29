@@ -1033,6 +1033,8 @@ A box at the bottom of the rail has a row per account with the share used of eac
 - The box gives its rows to the spaces on a short rail, and isn't shown during a search or on a phone's stacked rail
 - Rows go dim once a reading is over 30 minutes old, and the box's border says how old
 
+A space whose agent was stopped by its account's usage limit has a yellow `◷` in place of its status dot, and the time the limit resets before its title, where that is known. `spaces_list` reports the same state as `usage_limit`, also with the switch off.
+
 `b` opens the full view: every window of each account with its reset time, each limit with its cause, the age of each reading, and the brigade runs that are going or waiting, with the space they were started in. `r` in it has brigade ask each harness again. A [custom keybinding](#custom-keybindings) on `b` replaces it.
 
 While the TUI is open it reads what brigade knows every 30 seconds, and has brigade ask the harnesses again once a reading is 10 minutes old. Several open TUIs share one refresh at a time.

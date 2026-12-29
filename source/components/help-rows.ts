@@ -103,6 +103,7 @@ export function buildHelpRows(
 	globalShortcuts: HelpRow[];
 	extraCustom: HelpRow[];
 	maxKeyLength: number;
+	hasCapacityView: boolean;
 } {
 	const defaults: Record<string, string> = {
 		...defaultKeyDescriptions,
@@ -142,6 +143,7 @@ export function buildHelpRows(
 		globalShortcuts,
 		extraCustom,
 		maxKeyLength,
+		hasCapacityView,
 	};
 }
 
@@ -183,6 +185,7 @@ export function buildHelpLines(rows: {
 	overridable: HelpRow[];
 	globalShortcuts?: HelpRow[];
 	extraCustom: HelpRow[];
+	hasCapacityView: boolean;
 }): HelpLine[] {
 	const lines: HelpLine[] = [...rows.fixed, ...rows.overridable].map(row => ({
 		kind: 'row',
@@ -230,6 +233,13 @@ export function buildHelpLines(rows: {
 				{text: ' blocked · '},
 				railIcon({status: 'error'}),
 				{text: ' error'},
+				...(rows.hasCapacityView
+					? [
+							{text: ' · '},
+							railIcon({status: 'idle', usageLimit: {resetsAt: null}}),
+							{text: ' limited'},
+						]
+					: []),
 			],
 		},
 	);

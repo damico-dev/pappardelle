@@ -232,7 +232,7 @@ async function readAgentWindow(
 	send: SendTmuxRunner,
 	target: string,
 	lines: number,
-	sleep: (ms: number) => Promise<void>,
+	{asIs, sleep}: {asIs: boolean; sleep: (ms: number) => Promise<void>},
 ): Promise<Capture> {
 	const read = await send([
 		'display-message',
@@ -251,6 +251,7 @@ async function readAgentWindow(
 		.map(Number);
 	const screen = read.stdout.slice(newline + 1);
 	if (
+		asIs ||
 		attached !== 0 ||
 		columns === undefined ||
 		rows === undefined ||
@@ -601,10 +602,10 @@ export function tmuxRuntime(deps: TmuxRuntimeDeps): TerminalRuntime {
 			};
 		},
 
-		async capture(space, lines): Promise<Capture> {
+		async capture(space, lines, {asIs = false} = {}): Promise<Capture> {
 			const target = await typingTarget(space);
 			if (!target) return {kind: 'no-session'};
-			return readAgentWindow(send, target, lines, sleep);
+			return readAgentWindow(send, target, lines, {asIs, sleep});
 		},
 
 		detachedEnv() {
