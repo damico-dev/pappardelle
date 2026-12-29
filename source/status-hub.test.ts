@@ -27,6 +27,23 @@ test('a hook record replaces the one under its status key', () => {
 	]);
 });
 
+test('a turn that ended in an error stays so until the agent goes on', () => {
+	const hub = new StatusHub<string>('daemon');
+	const failed = {...hookState('repo-A', 'error'), error: 'rate_limit'};
+	const idle = {
+		...hookState('repo-A', 'waiting_for_input'),
+		event: 'Notification',
+	};
+	hub.receive('hook', {type: 'hook', state: failed});
+	hub.receive('hook', {type: 'hook', state: idle});
+	expect(stateOf(hub, 'repo').hooks).toStrictEqual([failed]);
+
+	const goesOn = hookState('repo-A', 'processing');
+	hub.receive('hook', {type: 'hook', state: goesOn});
+	hub.receive('hook', {type: 'hook', state: idle});
+	expect(stateOf(hub, 'repo').hooks).toStrictEqual([idle]);
+});
+
 test('a restored hook record fills a key the daemon holds nothing for, and never replaces one as recent', () => {
 	const hub = new StatusHub<string>('daemon');
 	hub.receive('reader', {type: 'subscribe', repo: 'repo'});

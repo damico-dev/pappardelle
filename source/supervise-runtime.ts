@@ -83,7 +83,15 @@ import {
 	SendLockTimeout,
 	withSendLock,
 } from './send-lock.ts';
-import type {AgyQuotaResult, SuperviseDeps} from './supervise-command.ts';
+import type {SuperviseDeps} from './supervise-command.ts';
+import {
+	withLimit,
+	type AgyQuotaResult,
+	type LimitLookups,
+} from './usage-limit.ts';
+import {openBrigade} from './brigade/cli.ts';
+import type {Room} from './brigade/room.ts';
+import {roomSince} from './brigade/stopped-room.ts';
 import {callerFromEnv, recordSupervision} from './supervise-log.ts';
 import {
 	DEFAULT_REPO_STATE_ROOT,
@@ -560,6 +568,41 @@ export async function defaultSuperviseDeps(
 		});
 	};
 
+	const rooms = new Map<string, Promise<Room>>();
+	const limits: LimitLookups = {
+		async readAgyQuota(key, report) {
+			const target = await agyQuotaTargetForSpace(
+				key,
+				report,
+				spaceState,
+				lastGood(),
+			);
+			return target
+				? readAgyQuota(target.command, {
+						env: target.env,
+						unset: target.unset,
+						model: target.model,
+						now,
+					})
+				: {kind: 'not_agy'};
+		},
+		// Read once for each stop, since a process that watches asks every time
+		// it reads the space.
+		async accountRoom(key, since) {
+			const snapshot = repository.current();
+			const {config} = snapshot;
+			if (!config) return {kind: 'unknown', why: 'off'};
+			const profile = profileOf(config, key);
+			const stop = JSON.stringify([key, since, profile.name]);
+			const room =
+				rooms.get(stop) ??
+				roomSince(since, profile, openBrigade(snapshot, process.env));
+			rooms.set(stop, room);
+			return room;
+		},
+		now,
+	};
+
 	const statusChanges = changeWaits(listener => {
 		const stopHooks = claudeStatus.watch(listener);
 		const stopReports = runtime.watchReports(repoName, listener);
@@ -580,22 +623,7 @@ export async function defaultSuperviseDeps(
 		hookKey: async key => claudeStatus.readableKey(repoName, key),
 		readHook: async hookKey => claudeStatus.read(hookKey),
 		prompts: promptsOf,
-		async readAgyQuota(key, report) {
-			const target = await agyQuotaTargetForSpace(
-				key,
-				report,
-				spaceState,
-				lastGood(),
-			);
-			return target
-				? readAgyQuota(target.command, {
-						env: target.env,
-						unset: target.unset,
-						model: target.model,
-						now,
-					})
-				: {kind: 'not_agy'};
-		},
+		...limits,
 		runtime,
 		backend: backendName,
 		railTools: backend.railTools,
@@ -716,6 +744,7 @@ export async function defaultSuperviseDeps(
 					readHook: async hookKey => claudeStatus.read(hookKey),
 					prompts: await promptsOf(key),
 				}),
+			withLimit: async report => withLimit(report, {}, limits),
 			spawnRunner(id) {
 				const started = startDetached(
 					process.execPath,

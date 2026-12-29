@@ -888,6 +888,7 @@ async function main(): Promise<number> {
 
 	if (cli.command === 'spaces') {
 		const {runSpacesCommand} = await import('./spaces-command.ts');
+		const {openBrigade} = await import('./brigade/cli.ts');
 		const {runtime, tmuxDetails} = await terminalBackend({settings, daos});
 		return runSpacesCommand({
 			issues,
@@ -904,6 +905,7 @@ async function main(): Promise<number> {
 			agentSessions: daos.agentSessions,
 			automationRecords: daos.automationRecords,
 			config: await readOptionalConfig(repoConfig),
+			brigade: openBrigade(await currentConfig(repoConfig), process.env),
 			home: homedir(),
 			json: cli.flags.json ?? false,
 			out: text => console.log(text),

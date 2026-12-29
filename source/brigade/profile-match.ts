@@ -54,20 +54,22 @@ export const profileRooms = (
 ): ProfileRoom[] =>
 	agentProfileNames(config).map(name => ({
 		profile: name,
-		agent: null,
-		effort: null,
-		account: null,
-		quotas: [],
-		quotasReadAt: null,
-		...(outcome.kind === 'read'
-			? roomOfMatch(
-					matchProfile(
-						getNamedAgentProfile(config, name),
-						outcome.reading.agents,
-					),
-				)
-			: {room: {kind: 'unknown', why: outcome.kind}}),
+		...profileRoom(getNamedAgentProfile(config, name), outcome),
 	}));
+
+export const profileRoom = (
+	profile: ResolvedAgentProfile,
+	outcome: BrigadeOutcome<CapacityReading>,
+): Omit<ProfileRoom, 'profile'> => ({
+	agent: null,
+	effort: null,
+	account: null,
+	quotas: [],
+	quotasReadAt: null,
+	...(outcome.kind === 'read'
+		? roomOfMatch(matchProfile(profile, outcome.reading.agents))
+		: {room: {kind: 'unknown', why: outcome.kind}}),
+});
 
 function roomOfMatch(
 	match: ProfileMatch,

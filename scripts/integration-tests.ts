@@ -25,6 +25,8 @@ const CHECKS = [
 	'partner-reconcile',
 	'partner-restore',
 	'agent-switch',
+	'agent-switch-limit',
+	'agent-switch-paths',
 ];
 
 const repoRoot = path.resolve(import.meta.dir, '..');

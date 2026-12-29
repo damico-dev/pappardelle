@@ -74,6 +74,7 @@ export function reportOf(
 		question: parsed.question,
 		prompt: promptFromScreen(parsed, 'no agent on record'),
 		usageLimit: null,
+		failure: null,
 		codexDialog: null,
 		agyDialog: null,
 		composer: null,

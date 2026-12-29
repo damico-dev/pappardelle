@@ -1,10 +1,12 @@
 // What a space's agent is doing, for agents that supervise other spaces. The
 // status Pappardelle already tracks decides working, idle and blocked; the
 // screen adds what the agent is blocked on and the states only the screen
-// shows: a Codex usage limit and a draft in its composer.
+// shows: a Codex or agy usage limit and a draft in its composer. Claude's limit
+// comes from the error its hook reported.
 
 import path from 'node:path';
 import type {AgentPrompts} from './agent-prompts.ts';
+import {limitBehind, turnFailure, type TurnFailure} from './claude-limit.ts';
 import type {ClaudeStatusInfo} from './claude-status.ts';
 import {
 	draftIn,
@@ -93,6 +95,8 @@ export type AgentStateReport = {
 	 */
 	prompt: PendingPrompt | null;
 	usageLimit: UsageLimit | null;
+	/** The API error that ended Claude's last turn, until it goes on. */
+	failure: TurnFailure | null;
 	codexDialog: CodexDialog | null;
 	agyDialog: AgyDialogKind | null;
 	/** Null also when an unstyled capture could not tell a draft from the placeholder. */
@@ -327,7 +331,11 @@ export async function readAgentState(
 		hookFresh ? hook : null,
 		facts?.reported ?? null,
 	);
-	const classified = classifyAgent(status, screen, {
+	const failure = hookFresh && hook ? turnFailure(hook) : null;
+	const usageLimit =
+		screen?.usageLimit ??
+		(failure ? limitBehind(failure, null, deps.now()) : null);
+	const classified = classifyAgent(status, screen && {...screen, usageLimit}, {
 		dead: facts?.exited,
 		currentCommand: facts?.currentCommand,
 		atShell: facts?.reported?.atShell,
@@ -359,7 +367,8 @@ export async function readAgentState(
 		permission: live ? shown.permission : null,
 		question: live ? shown.question : null,
 		prompt,
-		usageLimit: live ? (screen?.usageLimit ?? null) : null,
+		usageLimit: live ? usageLimit : null,
+		failure: live ? failure : null,
 		codexDialog: live ? (screen?.codexDialog ?? null) : null,
 		agyDialog: live ? (screen?.agyDialog ?? null) : null,
 		composer:

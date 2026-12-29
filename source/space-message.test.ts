@@ -34,6 +34,7 @@ function report(state: AgentState, screen = ''): AgentStateReport {
 		question: null,
 		prompt: null,
 		usageLimit: null,
+		failure: null,
 		codexDialog: null,
 		agyDialog: null,
 		composer: state === 'draft' ? 'half a thought' : null,

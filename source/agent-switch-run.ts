@@ -65,6 +65,8 @@ export type SwitchRunDeps = {
 	markWorktree(): Promise<string>;
 	/** Whether the new agent did more than read since `mark`. */
 	didWork(mark: string): Promise<boolean>;
+	/** Whether an `after_limit` job waits for the old agent's limit to reset. */
+	goesOnAfterLimit(): boolean;
 	remind(): Promise<void>;
 	/** Drops what was kept for the old agent only. */
 	takenUp(): Promise<void>;
@@ -253,6 +255,7 @@ function returnPrompt(
 				}
 
 				case 'idle':
+				case 'failed':
 				case 'usage-limit':
 				case 'not-running': {
 					return [];
@@ -295,6 +298,9 @@ async function goBack(
 			kind: 'stopped',
 			reason: `${reason}, and ${agentProfile} could not be started again`,
 		};
+	// The wait a CLI keeps for its limit ended with its old session.
+	const atLimit =
+		old.stopped.kind === 'usage-limit' && !deps.goesOnAfterLimit();
 	const deadline = deps.now().getTime() + TAKE_UP_TIMES.launchMs;
 	let upSince: number | null = null;
 	for (;;) {
@@ -315,7 +321,13 @@ async function goBack(
 		if (read.kind === 'report' && !isEndedAgentState(read.report.state)) {
 			upSince ??= now;
 			// A resume that fails leaves its shell a moment later.
-			if (now - upSince >= TICK_MS) return {kind: 'went-back', reason};
+			if (now - upSince >= TICK_MS)
+				return {
+					kind: 'went-back',
+					reason,
+					...(atLimit && {atLimit}),
+					...(old.draft !== null && {unsent: old.draft}),
+				};
 		} else upSince = null;
 
 		if (now >= deadline)

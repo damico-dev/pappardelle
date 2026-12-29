@@ -71,6 +71,7 @@ async function space({
 			kind: 'report',
 			report: reportOf(key, '', agentState),
 		}),
+		withLimit: async report => report,
 		spawnRunner(id) {
 			started.push(id);
 			return null;

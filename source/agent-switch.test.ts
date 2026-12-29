@@ -10,6 +10,7 @@ import type {
 	TerminalRuntime,
 } from './backend-port.ts';
 import {
+	describeOutcome,
 	judgeTakeUp,
 	startAttempts,
 	stintsOf,
@@ -227,6 +228,7 @@ class World {
 			},
 			markWorktree: async () => 'mark',
 			didWork: async () => this.worked,
+			goesOnAfterLimit: () => false,
 			remind: async () => {
 				this.reminders.push(this.ms);
 			},
@@ -304,6 +306,23 @@ test('the old agent is told what went with its session when it comes back', asyn
 	const {prompt} = world.starts.at(-1)!;
 	expect(prompt?.kind === 'text' && prompt.text).toContain('ask it again');
 	expect(prompt?.kind === 'text' && prompt.text).toContain('use the blue one');
+});
+
+test('an old agent that comes back to its usage limit says so unless a job goes on for it', async () => {
+	const back = async (goesOn: boolean) => {
+		const world = new World(
+			{sol: () => 'exited', opus: () => 'usage_limit'},
+			{goesOnAfterLimit: () => goesOn},
+		);
+		world.old = {
+			...world.old,
+			stopped: {kind: 'usage-limit', resetsAt: null},
+		};
+		return describeOutcome(row(), await world.run(row()));
+	};
+
+	expect(await back(false)).toContain('no after_limit job is set');
+	expect(await back(true)).not.toContain('after_limit');
 });
 
 test('a new agent that did work without confirming keeps the space', async () => {

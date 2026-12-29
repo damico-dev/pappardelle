@@ -10,7 +10,12 @@ import {
 	type AutomationEntry,
 	type PartnerEntry,
 } from './partner-agents.ts';
-import {agentRuns} from './agent-state.ts';
+import {agentRuns, readAgentScreen} from './agent-state.ts';
+import type {UsageLimit} from './agent-screen.ts';
+import {formatReset} from './brigade/format.ts';
+import type {Brigade} from './brigade/port.ts';
+import {roomSince} from './brigade/stopped-room.ts';
+import {limitBehind, mayBeLimit, turnFailure} from './claude-limit.ts';
 import {readRecentTurns} from './read-command.ts';
 import path from 'node:path';
 import {pathExists} from './path-exists.ts';
@@ -20,7 +25,11 @@ import {
 	type ClaudeStatusDao,
 	type StoredClaudeStatus,
 } from './claude-status.ts';
-import {resolveAgentProfileName, type PappardelleConfig} from './config.ts';
+import {
+	getSpaceAgentProfile,
+	resolveAgentProfileName,
+	type PappardelleConfig,
+} from './config.ts';
 import type {AgentFacts, TerminalRuntime, TmuxDetails} from './backend-port.ts';
 import type {IssueMetaDao} from './issue-meta.ts';
 import type {ProgramStatusInfo} from './program-status.ts';
@@ -46,6 +55,9 @@ import {runningAutomations} from './automation-groups.ts';
 import type {AutomationRecordReads} from './automation-records.ts';
 import {automationKey} from './automation-runner.ts';
 
+/** Enough for a notice above the agent's input box. */
+const LIMIT_SCREEN_LINES = 40;
+
 export interface GitSummary {
 	base: string;
 	ahead: number;
@@ -60,6 +72,8 @@ export type SpaceEntry = {
 	name: string;
 	status: string;
 	currentTool?: string | null;
+	/** With status `usage_limit`: when it resets, or null when that isn't known. */
+	usageLimit?: {resetsAt: string | null};
 	lastUpdate?: number | null;
 	minutesAgo?: number;
 	sessionId?: string | null;
@@ -112,7 +126,8 @@ export interface SpacesDeps {
 	agentSwitches: Pick<AgentSwitchDao, 'underWay' | 'cutOff'>;
 	spaceIdentities: Pick<SpaceIdentityDao, 'get'>;
 	claudeStatus: Pick<ClaudeStatusDao, 'readableKey' | 'readState'>;
-	runtime: Pick<TerminalRuntime, 'agents'>;
+	runtime: Pick<TerminalRuntime, 'agents' | 'capture'>;
+	brigade: Pick<Brigade, 'capacity'>;
 	tmuxDetails: TmuxDetails | null;
 	spaceState: Pick<SpaceStateDao, 'read'>;
 	issueMeta: Pick<IssueMetaDao, 'read'>;
@@ -244,6 +259,52 @@ function spaceStatusFields(
 	}
 
 	return {status: 'no_status'};
+}
+
+/**
+ * The usage limit that stopped a space's agent. brigade is asked for what it
+ * last read only: a list must not wait for it to read the quotas again.
+ */
+async function usageLimitOf(
+	key: string,
+	stored: StoredClaudeStatus,
+	facts: AgentFacts | null,
+	{
+		repoName,
+		runtime,
+		brigade,
+		config,
+		spaceState,
+	}: Pick<
+		SpacesDeps,
+		'repoName' | 'runtime' | 'brigade' | 'config' | 'spaceState'
+	>,
+	now: Date,
+): Promise<UsageLimit | null> {
+	if (!facts || !agentRuns(facts)) return null;
+	if (stored.kind === 'none') {
+		const read = await readAgentScreen(
+			{repo: repoName, key},
+			LIMIT_SCREEN_LINES,
+			runtime,
+			now,
+		);
+		return read.kind === 'screen' ? read.screen.usageLimit : null;
+	}
+
+	const failure = turnFailure(statusInfo(stored.state));
+	// An older one is of the agent that ran here before this one.
+	if (!failure || !mayBeLimit(failure) || failure.at < (facts.startedAtMs ?? 0))
+		return null;
+	const room = config
+		? await roomSince(
+				failure.at,
+				getSpaceAgentProfile(config, key, spaceState.read(key)),
+				brigade,
+				{refresh: false},
+			)
+		: null;
+	return limitBehind(failure, room, now);
 }
 
 async function withTimeout<T>(
@@ -435,7 +496,19 @@ export async function gatherSpaces(deps: SpacesDeps): Promise<SpacesReport> {
 							await deps.claudeStatus.readableKey(repoName, name),
 						)
 					: ({kind: 'none'} as const);
-			Object.assign(entry, spaceStatusFields(stored, agents.get(name) ?? null));
+			const facts = agents.get(name) ?? null;
+			Object.assign(entry, spaceStatusFields(stored, facts));
+			const limit = await usageLimitOf(
+				name,
+				stored,
+				facts,
+				deps,
+				new Date(now),
+			);
+			if (limit) {
+				entry.status = 'usage_limit';
+				entry.usageLimit = {resetsAt: limit.resetAt?.toISOString() ?? null};
+			}
 
 			if (entry.lastUpdate)
 				entry.minutesAgo = roundTenth((now - entry.lastUpdate) / 60_000);
@@ -665,6 +738,9 @@ export function formatSpaces(report: SpacesReport): string {
 			space.title ??
 			(typeof recap['customTitle'] === 'string' ? recap['customTitle'] : '');
 		const flags = [
+			space.usageLimit
+				? `[resets ${space.usageLimit.resetsAt ? formatReset(Date.parse(space.usageLimit.resetsAt)) : 'at an unknown time'}]`
+				: '',
 			space.switching ? `[${switchingText(space.switching)}]` : '',
 			space.git && space.git.ahead > 0 ? `+${space.git.ahead} commits` : '',
 			space.git && space.git.untracked > 0

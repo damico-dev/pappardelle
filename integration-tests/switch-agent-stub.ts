@@ -24,9 +24,10 @@ export type StubPlan = Record<
 	/**
 	 * `works`: it changes a file and never confirms. `ask`: it waits at a
 	 * permission prompt, then takes the handoff up. `compose`: it draws an empty
-	 * input box and keeps what is typed into it.
+	 * input box and keeps what is typed into it. `limit`: its account is at its
+	 * usage limit, so its first turn ends there.
 	 */
-	'take-up' | 'ignore' | 'fail' | 'works' | 'ask' | 'compose'
+	'take-up' | 'ignore' | 'fail' | 'works' | 'ask' | 'compose' | 'limit'
 >;
 export type StubRun = {
 	profile: string;
@@ -121,7 +122,11 @@ function lines(kind: 'told' | 'replied', text: string): unknown {
 	}
 }
 
-function hook(event: string, id: string): void {
+function hook(
+	event: string,
+	id: string,
+	more: Record<string, string> = {},
+): void {
 	const script =
 		cli === 'claude' ? 'update-status.py' : 'record-agent-session.py';
 	spawnSync(
@@ -131,14 +136,21 @@ function hook(event: string, id: string): void {
 			input: JSON.stringify(
 				cli === 'agy'
 					? {conversationId: id, workspacePaths: [process.cwd()]}
-					: {session_id: id, hook_event_name: event, cwd: process.cwd()},
+					: {
+							session_id: id,
+							hook_event_name: event,
+							cwd: process.cwd(),
+							...more,
+						},
 			),
 		},
 	);
 }
 
+const app = {claude: 'claude-code', codex: 'codex', agy: 'antigravity'}[cli];
+
 const report = (state: 'idle' | 'working' | 'blocked') =>
-	process.stdout.write(`\u001B]7501;state=${state}:app=${cli}\u0007`);
+	process.stdout.write(`\u001B]7501;state=${state}:app=${app}\u0007`);
 
 function pappardelle(...words: string[]): {ok: boolean; text: string} {
 	const ran = spawnSync(
@@ -208,7 +220,54 @@ const drawComposer = () =>
 		`${CLEAR}${RULE}\n❯ ${'\n'.repeat(8)}${RULE}\u001B[2;3H`,
 	);
 
+/**
+ * The turn ends at the usage limit of the CLI's account, as each CLI shows and
+ * reports it. The limit resets at the time in the check's `resets` file.
+ */
+function stopAtLimit(id: string): void {
+	const resets = new Date(readFileSync(path.join(root, 'resets'), 'utf8'));
+	const unsent = `half a thought for ${profile}`;
+	const screen = {
+		claude: [
+			"  ⎿  You've hit your session limit",
+			'',
+			RULE,
+			`❯ ${unsent}`,
+			RULE,
+		],
+		codex: [
+			`■ You've hit your usage limit. Upgrade your plan or try again at ${resets
+				.toLocaleTimeString('en-US', {hour: 'numeric', minute: '2-digit'})
+				.replace('\u202F', ' ')}.`,
+			'',
+			`› ${unsent}`,
+			'',
+			'  GPT-6.2-Sol default · /tmp/repo',
+		],
+		agy: [
+			'✕ Quota exhausted for Gemini Models',
+			RULE,
+			`\u001B[94m>\u001B[39m ${unsent}`,
+			RULE,
+			'auto · Gemini 4 Neon · medium',
+		],
+	}[cli]!;
+	process.stdout.write(CLEAR + screen.join('\n') + '\n');
+	report('idle');
+	if (cli === 'claude')
+		hook('StopFailure', id, {
+			error: 'rate_limit',
+			last_assistant_message: "You've hit your session limit",
+		});
+}
+
 async function main(): Promise<void> {
+	if (args.includes('/quota')) {
+		const resets = readFileSync(path.join(root, 'resets'), 'utf8');
+		console.log(`Gemini Models\t5h\t0%\t${resets}`);
+		return;
+	}
+
 	// The approval check asks claude about each command.
 	if (args.includes('-p')) {
 		console.log('{"structured_output":{"approve":true,"reason":"a stub"}}');
@@ -267,11 +326,36 @@ async function main(): Promise<void> {
 	}
 
 	record(run);
-	report('idle');
-	hook('Stop', sessionId);
+	process.on('SIGUSR1', () => {
+		stopAtLimit(sessionId);
+	});
+	process.on('SIGUSR2', () => {
+		report('working');
+		hook('UserPromptSubmit', sessionId);
+		say('told', 'Switch yourself to sol');
+		const asked = pappardelle(
+			'switch-agent',
+			process.env['PAPPARDELLE_SPACE'] ?? '',
+			'--agent-profile=sol',
+			'--no-wait',
+		);
+		// The turn it asked in goes on for a while.
+		setTimeout(() => {
+			say('replied', asked.ok ? 'The turn ends after the ask' : asked.text);
+			report('idle');
+			hook('Stop', sessionId);
+		}, 3000);
+	});
+	const limited = plan[profile] === 'limit' && prompt !== '';
+	if (limited) stopAtLimit(sessionId);
+	else {
+		report('idle');
+		hook('Stop', sessionId);
+	}
+
 	const composes = plan[profile] === 'compose';
 	if (composes) drawComposer();
-	else console.log(`${profile} is idle`);
+	else if (!limited) console.log(`${profile} is idle`);
 	for await (const line of createInterface({input: process.stdin})) {
 		say('told', line);
 		if (composes) drawComposer();

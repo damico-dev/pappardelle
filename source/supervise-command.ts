@@ -30,7 +30,6 @@ import {
 	parseAgySubagentManageApproval,
 	permissionIdentity,
 	type AgentScreen,
-	type AgyQuotaParseResult,
 	type PermissionPrompt,
 	type PromptOption,
 	type QuestionDialog,
@@ -87,6 +86,7 @@ import {
 	type SupervisorWakeDeps,
 	type WatchAck,
 } from './supervisor-wake.ts';
+import {withLimit, type LimitAsk, type LimitLookups} from './usage-limit.ts';
 import {readCompanionPane} from './companion.ts';
 import {encodeAutomationEvent} from './automation-events.ts';
 import {
@@ -189,12 +189,7 @@ export {
 	type SpaceChange,
 } from './supervise-format.ts';
 
-export type AgyQuotaResult =
-	| AgyQuotaParseResult
-	| {kind: 'error'}
-	| {kind: 'not_agy'};
-
-export type SuperviseDeps = {
+export type SuperviseDeps = Omit<LimitLookups, 'now'> & {
 	repo: () => string;
 	/** Rereads the config whenever it changes until the returned stop is called, for a command that runs until stopped. */
 	followConfig: () => () => void;
@@ -204,11 +199,6 @@ export type SuperviseDeps = {
 	readHook: AgentStateDeps['readHook'];
 	/** Where a space's agent answers for the prompt it is blocked on. */
 	prompts: (key: string) => Promise<AgentPrompts>;
-	/** On-demand `agy -p /quota` lookup, called only for `state` on a limit notice without reset time, `--after-limit`, or `fire` of an `after_limit` job. */
-	readAgyQuota?: (
-		key: string,
-		report: AgentStateReport,
-	) => Promise<AgyQuotaResult>;
 	runtime: TerminalRuntime;
 	backend: TerminalBackendName;
 	/** Null where the rail cannot be reached from outside the TUI. */
@@ -318,20 +308,6 @@ const NO_HANDOFF = 3;
 // A timer set for a moment already gone wouldn't fire.
 const SOONEST_WAKE_MS = 60_000;
 
-function withoutUsageLimit(report: AgentStateReport): AgentStateReport {
-	const state =
-		report.state !== 'usage_limit'
-			? report.state
-			: report.agyDialog
-				? 'dialog'
-				: report.status?.status === 'working'
-					? 'working'
-					: report.composer
-						? 'draft'
-						: 'idle';
-	return {...report, usageLimit: null, state};
-}
-
 function deferredSchedulesFor(
 	key: string,
 	jobs: readonly Job[],
@@ -374,7 +350,7 @@ function reportNotAsked(read: NotAsked, deps: SuperviseDeps): number {
 async function readState(
 	key: string,
 	deps: SuperviseDeps,
-	{quota = 'on_notice'}: {quota?: 'on_notice' | 'always' | 'never'} = {},
+	ask: LimitAsk = {},
 ): Promise<AgentStateRead> {
 	const stateDeps: AgentStateDeps = {
 		repo: deps.repo(),
@@ -385,44 +361,18 @@ async function readState(
 		prompts: await deps.prompts(key),
 	};
 	const read = await readAgentState(key, stateDeps);
-	if (read.kind === 'unavailable') return read;
-	const {report} = read;
-	if (
-		quota === 'never' ||
-		!deps.readAgyQuota ||
-		isEndedAgentState(report.state)
-	) {
-		return read;
-	}
-
-	const stalePanel = report.agyDialog === 'quota_panel';
-	const shouldLookup =
-		quota === 'always'
-			? !limitLiftsAt(report) || stalePanel
-			: Boolean(
-					report.usageLimit && (!report.usageLimit.resetAt || stalePanel),
-				);
-	if (!shouldLookup) return read;
-
-	const result = await deps.readAgyQuota(key, report);
-	if (result.kind === 'limited') {
-		return {kind: 'report', report: {...report, usageLimit: result.limit}};
-	}
-
-	if (result.kind === 'available' && report.usageLimit) {
-		return {kind: 'report', report: withoutUsageLimit(report)};
-	}
-
-	return read;
+	return read.kind === 'unavailable'
+		? read
+		: {kind: 'report', report: await withLimit(read.report, ask, deps)};
 }
 
 /** The agent's report, or why the runtime could not be asked. */
 async function readReport(
 	key: string,
 	deps: SuperviseDeps,
-	options: {quota?: 'on_notice' | 'always' | 'never'} = {},
+	ask: LimitAsk = {},
 ): Promise<AgentStateReport | NotAsked> {
-	const read = await readState(key, deps, options);
+	const read = await readState(key, deps, ask);
 	return read.kind === 'report' ? read.report : notAsked(key, read);
 }
 
@@ -863,14 +813,18 @@ async function liveSpaces(
 		: [...new Set([...live.keys, ...also])];
 }
 
+/** What a loop that reads its spaces every few seconds asks of a limit. */
+const SCREEN_ONLY: LimitAsk = {quota: 'never'};
+
 /** The agents of `keys`, with their deferred schedules. */
 async function readAgents(
 	keys: readonly string[],
 	deps: SuperviseDeps,
+	ask: LimitAsk = SCREEN_ONLY,
 ): Promise<AgentStateReport[] | NotAsked> {
 	const jobs = deps.store().list();
 	const reads = await Promise.all(
-		keys.map(async key => readReport(key, deps, {quota: 'never'})),
+		keys.map(async key => readReport(key, deps, ask)),
 	);
 	const reports: AgentStateReport[] = [];
 	for (const report of reads) {
@@ -1863,6 +1817,8 @@ function wakeDeps(
 			const reports = await readAgents(
 				live.filter(key => covered(key)),
 				deps,
+				// Its note is often all the supervisor reads of a limit.
+				{quota: 'never', room: true},
 			);
 			return isNotAsked(reports)
 				? reports

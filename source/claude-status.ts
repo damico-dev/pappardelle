@@ -20,6 +20,10 @@ export interface ClaudeSessionState {
 	currentTool?: string;
 	event?: string;
 	cwd?: string;
+	/** Of an `error`: Claude's name for the API error that ended its turn. */
+	error?: string;
+	/** Of an `error`: what Claude showed for it. */
+	errorMessage?: string;
 }
 export const STABLE_STATUSES = new Set<ClaudeStatus>([
 	'waiting_for_input',
@@ -49,6 +53,8 @@ export interface ClaudeStatusInfo {
 	status: ClaudeStatus;
 	tool?: string;
 	lastUpdate?: number;
+	error?: string;
+	errorMessage?: string;
 }
 
 /** What is stored under a status key, as the hook wrote it. */
@@ -91,7 +97,28 @@ export function statusInfo(state: ClaudeSessionState): ClaudeStatusInfo {
 		status: state.status,
 		tool: state.currentTool,
 		lastUpdate: state.lastUpdate,
+		...(state.error === undefined ? {} : {error: state.error}),
+		...(state.errorMessage === undefined
+			? {}
+			: {errorMessage: state.errorMessage}),
 	};
+}
+
+/**
+ * Whether `held` stays when `next` arrives. A turn that an API error ended is
+ * still that when Claude then notes that it sits idle, or a background
+ * subagent ends.
+ */
+export function keepsError(
+	held: ClaudeSessionState | undefined,
+	next: ClaudeSessionState,
+): boolean {
+	return (
+		held?.status === 'error' &&
+		held.sessionId === next.sessionId &&
+		next.status === 'waiting_for_input' &&
+		(next.event === 'Notification' || next.event === 'SubagentStop')
+	);
 }
 
 /** A record holding only the optional fields that were reported. */
@@ -104,14 +131,18 @@ function sessionState(
 		currentTool: string | undefined;
 		event: string | undefined;
 		cwd: string | undefined;
+		error: string | undefined;
+		errorMessage: string | undefined;
 	},
 ): ClaudeSessionState {
-	const {currentTool, event, cwd} = reported;
+	const {currentTool, event, cwd, error, errorMessage} = reported;
 	return {
 		...required,
 		...(currentTool === undefined ? {} : {currentTool}),
 		...(event === undefined ? {} : {event}),
 		...(cwd === undefined ? {} : {cwd}),
+		...(error === undefined ? {} : {error}),
+		...(errorMessage === undefined ? {} : {errorMessage}),
 	};
 }
 
@@ -129,6 +160,8 @@ export function sessionStateOf(value: unknown): ClaudeSessionState | undefined {
 		currentTool,
 		event,
 		cwd,
+		error,
+		errorMessage,
 	} = record ?? {};
 	if (
 		typeof sessionId !== 'string' ||
@@ -137,12 +170,14 @@ export function sessionStateOf(value: unknown): ClaudeSessionState | undefined {
 		typeof lastUpdate !== 'number' ||
 		!isOptionalString(currentTool) ||
 		!isOptionalString(event) ||
-		!isOptionalString(cwd)
+		!isOptionalString(cwd) ||
+		!isOptionalString(error) ||
+		!isOptionalString(errorMessage)
 	)
 		return undefined;
 	return sessionState(
 		{sessionId, workspaceName, status: status as ClaudeStatus, lastUpdate},
-		{currentTool, event, cwd},
+		{currentTool, event, cwd, error, errorMessage},
 	);
 }
 

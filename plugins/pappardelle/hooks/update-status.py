@@ -56,6 +56,9 @@ def send_status(path: str, state: dict[str, Any]) -> bool:
     return module.send_status(path, state)
 
 
+# Longer than any of Claude's one-line errors.
+MAX_ERROR_MESSAGE = 500
+
 # Debug mode - logs all hook events to a file
 # Set PAPPARDELLE_DEBUG=1 environment variable to enable logging
 DEBUG = os.environ.get("PAPPARDELLE_DEBUG", "0") == "1"
@@ -121,6 +124,7 @@ def update_status(
     event: Optional[str] = None,
     cwd: Optional[str] = None,
     workspace: Optional[str] = None,
+    failure: Optional[dict[str, str]] = None,
 ) -> None:
     workspace = workspace or get_workspace_name(cwd)
     if workspace is None:
@@ -139,8 +143,19 @@ def update_status(
         state["event"] = event
     if cwd:
         state["cwd"] = cwd
+    if failure:
+        state.update(failure)
 
     send_status(status_socket_path(), state)
+
+
+def turn_failure(input_data: dict[str, Any]) -> dict[str, str]:
+    """The API error that ended the turn, and what Claude showed for it."""
+    failure = {"error": str(input_data.get("error") or "unknown")}
+    message = input_data.get("last_assistant_message")
+    if isinstance(message, str) and message.strip():
+        failure["errorMessage"] = message.strip()[:MAX_ERROR_MESSAGE]
+    return failure
 
 
 def track_pending_call(input_data: dict[str, Any], workspace: str) -> None:
@@ -197,6 +212,7 @@ def main() -> None:
     cwd = input_data.get("cwd")
     workspace = get_workspace_name(cwd)
 
+    failure: Optional[dict[str, str]] = None
     # Determine status from command line args or hook event
     if len(sys.argv) > 1:
         status = sys.argv[1]
@@ -219,6 +235,10 @@ def main() -> None:
             status = "processing"
         elif hook_event == "Stop":
             status = "waiting_for_input"
+        elif hook_event == "StopFailure":
+            # Fires in place of Stop when an API error ends the turn.
+            status = "error"
+            failure = turn_failure(input_data)
         elif hook_event == "SubagentStop":
             # Claude's own helper agents stop with no agent_type, often while
             # a permission prompt is up; reporting that would replace the
@@ -243,6 +263,9 @@ def main() -> None:
                 tool_name = prompting_tool(input_data, workspace)
             elif notification_type == "idle_prompt":
                 status = "waiting_for_input"
+            elif notification_type == "quota_auto_resume_fired":
+                # Claude goes on by itself once its usage limit resets.
+                status = "processing"
             else:
                 sys.exit(0)
         else:
@@ -258,7 +281,7 @@ def main() -> None:
             log_debug(f"Tracking pending calls failed: {e}")
     log_debug(f"Setting status to: {status} (tool={tool_name})")
     if workspace is not None:
-        update_status(status, tool_name, session_id, event_name, cwd, workspace)
+        update_status(status, tool_name, session_id, event_name, cwd, workspace, failure)
 
     # Exit successfully
     sys.exit(0)

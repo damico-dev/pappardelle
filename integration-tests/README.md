@@ -33,6 +33,8 @@ bun run test:integration agent-switch --backend=rex
 
 Switches a space between stub `claude`, `codex` and `agy` agents through the real commands and hooks: a switch that is taken up, a switch back that resumes the first agent, a profile of the same CLI that goes on with a copy of the conversation, a new agent that can't start, one that never takes the handoff up, one that did work without recording it, one that asks for permission first, which wakes the sous-chef, a switch whose process died, and a closed space opened on another agent. With `--backend=rex` it starts a Rex server of its own. CI runs it on tmux.
 
+`agent-switch-limit` starts from a usage limit: a Claude, a Codex and an agy space each stopped at its limit, with a queued message, a wake-up and unsent text, and a new agent that is at its limit too. `agent-switch-paths` has a space that switches itself in the middle of its turn, and `idow` opening a closed space on another agent. Both take `--backend=rex`.
+
 ## Rail boxes
 
 ```bash

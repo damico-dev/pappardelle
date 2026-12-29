@@ -233,6 +233,26 @@ class TestStatusDetermination:
         assert result is not None
         assert result["status"] == "waiting_for_input"
 
+    def test_a_turn_that_ends_in_an_api_error_keeps_the_error(self):
+        input_data = self._create_hook_input(hook_event="StopFailure")
+        input_data["error"] = "rate_limit"
+        input_data["last_assistant_message"] = "You've hit your session limit · resets 3:45pm"
+
+        result = self._run_hook_with_input(input_data)
+
+        assert result is not None
+        assert result["status"] == "error"
+        assert result["error"] == "rate_limit"
+        assert result["errorMessage"] == "You've hit your session limit · resets 3:45pm"
+
+    def test_claude_going_on_after_its_limit_sets_processing(self):
+        result = self._run_hook_with_input(
+            self._create_hook_input(hook_event="Notification", notification_type="quota_auto_resume_fired")
+        )
+
+        assert result is not None
+        assert result["status"] == "processing"
+
     def test_session_start_sets_waiting_for_input(self):
         """SessionStart should set 'waiting_for_input'."""
         input_data = self._create_hook_input(hook_event="SessionStart")
