@@ -8,10 +8,8 @@ export type UnknownRoom =
 	| 'off'
 	| 'not-installed'
 	| 'unreadable'
-	/** brigade never read the account's quotas. */
+	/** brigade gives no usage window: it never read one that covers the model, or each has reset since. */
 	| 'not-read'
-	/** No window it read covers the model, or each has reset since. */
-	| 'no-window'
 	/** The roster reads a variable that isn't set, so nothing can start on it. */
 	| 'unset-var'
 	/** brigade gave a state, or an end to a limit, that this build doesn't know. */
@@ -72,12 +70,7 @@ export const agentRooms = (agents: readonly BrigadeAgent[]): AgentRooms[] =>
 	}));
 
 /** An account with all of brigade's runs taken still has room: a space isn't one of them. */
-export function roomOf({
-	state,
-	quotas,
-	quotasReadAt,
-	serving,
-}: BrigadeRoute): Room {
+export function roomOf({state, quotas, serving}: BrigadeRoute): Room {
 	if (state.kind === 'unset-var') return {kind: 'unknown', why: 'unset-var'};
 	if (state.kind === 'unknown') return {kind: 'unknown', why: 'unknown-state'};
 	if (state.kind === 'held') {
@@ -90,8 +83,5 @@ export function roomOf({
 	if (quotas.some(({used}) => used >= LOW_SHARE)) return {kind: 'low'};
 	// A local server has no quotas: one serving a model can take a session.
 	if (quotas.length > 0 || serving.length > 0) return {kind: 'free'};
-	return {
-		kind: 'unknown',
-		why: quotasReadAt === null ? 'not-read' : 'no-window',
-	};
+	return {kind: 'unknown', why: 'not-read'};
 }

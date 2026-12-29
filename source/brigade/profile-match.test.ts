@@ -91,6 +91,7 @@ test('a model or effort written as a flag counts as the one of the profile', () 
 	for (const [definition, agent, effort] of [
 		[{command: 'claude', args: '--model fable --effort max'}, 'fable', 'max'],
 		[{command: "claude --model='claude-fable-5-2'"}, 'fable', null],
+		[{command: 'claude', args: '--model opus --model fable'}, 'fable', null],
 		[
 			{
 				command: 'codex',
@@ -103,6 +104,29 @@ test('a model or effort written as a flag counts as the one of the profile', () 
 		expect(matched(definition)).toMatchObject({agent, effort});
 });
 
+test("a profile's own argument templates count as they are launched", () => {
+	const templated = (model_args: string) =>
+		matched({command: 'codex', model: '6.2-sol', model_args});
+	expect(
+		templated('-m gpt-{model} -c model_reasoning_effort=high'),
+	).toMatchObject({agent: 'sol', effort: 'high'});
+	expect(templated('-m gpt-{model} -c model_provider=local')).toStrictEqual(
+		unknown('other-account'),
+	);
+});
+
+test('an agent pinned to the version a profile names comes before one of its family', () => {
+	const outcome = read({
+		'claude-local': {account: 'claude', model: 'claude-opus-5-6'},
+	});
+	expect(
+		matched({command: 'claude', model: 'claude-opus-5-6'}, outcome),
+	).toMatchObject({agent: 'claude-local'});
+	expect(
+		matched({command: 'claude', model: 'claude-opus-5-5'}, outcome),
+	).toMatchObject({agent: 'opus'});
+});
+
 test('a wrapper stands for the agent it is named as, not for being Claude Code', () => {
 	expect(
 		matched({command: '~/bin/claude-local', is_claude: true, effort: 'low'}),
@@ -112,9 +136,11 @@ test('a wrapper stands for the agent it is named as, not for being Claude Code',
 		account: 'local',
 		room: {kind: 'free'},
 	});
-	expect(matched({command: 'my-claude', is_claude: true})).toStrictEqual(
-		unknown('no-match'),
-	);
+	for (const definition of [
+		{command: 'my-claude', is_claude: true},
+		{command: '/opt/other/claude', is_claude: false},
+	])
+		expect(matched(definition)).toStrictEqual(unknown('no-match'));
 });
 
 test('a wrapper whose agent runs on several accounts may be on any of them', () => {
@@ -177,13 +203,38 @@ test('a profile that names no model has a room only where every agent on its acc
 		account: 'claude',
 		room: {kind: 'free'},
 	});
-	expect(plain({fable: held(WEEK_RESET)}).room).toStrictEqual({
-		kind: 'unknown',
-		why: 'no-model',
-	});
+	const differs: ProfileRoom['room'] = {kind: 'unknown', why: 'no-model'};
+	expect(plain({fable: held(WEEK_RESET)}).room).toStrictEqual(differs);
+	expect(
+		plain({
+			fable: {state: 'unset_var', var: 'LAB_URL'},
+			opus: {quotas: [], quotas_read_at: undefined},
+		}).room,
+	).toStrictEqual(differs);
 	expect(
 		plain({fable: held(WEEK_RESET), opus: held(SESSION_RESET)}).room,
 	).toStrictEqual({kind: 'limited', until: WEEK_RESET * 1000});
+});
+
+test('a profile that names no model has the windows that cover every agent it may be', () => {
+	const windows = (
+		command: string,
+		...given: Parameters<typeof read>
+	): Array<[string, number]> =>
+		profileRooms(configOf({tried: {command}}), read(...given))
+			.find(({profile}) => profile === 'tried')!
+			.quotas.map(({name, used}) => [name, used]);
+	expect(windows('claude')).toStrictEqual([
+		['Current session', 0.1],
+		['Current week (all models)', 0.5],
+	]);
+	expect(
+		windows('claude', {fable: {quotas: [], quotas_read_at: undefined}}),
+	).toHaveLength(2);
+	expect(windows('agy')).toStrictEqual([
+		['Gemini Models', 0.07],
+		['Gemini Models', 0.07],
+	]);
 });
 
 test('with no reading every profile is unknown, and says why', () => {

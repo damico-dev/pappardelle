@@ -112,7 +112,6 @@ test("an account at brigade's own run limit has the room its windows give", () =
 test('a route with nothing read, or that cannot start, is unknown, never free', () => {
 	for (const [route, why] of [
 		[{quotas: [], quotas_read_at: undefined}, 'not-read'],
-		[{quotas: []}, 'no-window'],
 		[{state: 'unset_var', var: 'LAB_URL'}, 'unset-var'],
 	] as const)
 		expect(roomWith('opus', route)).toStrictEqual({kind: 'unknown', why});

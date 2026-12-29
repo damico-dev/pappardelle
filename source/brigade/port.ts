@@ -99,6 +99,7 @@ export type BrigadeRoute = {
 	state: RouteState;
 	/** The account's usage windows that cover the model. */
 	quotas: Quota[];
+	/** Null also when none of its windows is current. */
 	quotasReadAt: number | null;
 	/** The models the account's own server has loaded. */
 	serving: string[];

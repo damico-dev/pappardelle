@@ -10,6 +10,8 @@ import {
 import {
 	AGY_EFFORT_SUFFIX_PATTERN,
 	commandName,
+	isClaudeCommand,
+	renderAgentLaunchFlags,
 	unwrapCommand,
 } from '../config-launch-flags.ts';
 import type {
@@ -76,11 +78,18 @@ function roomOfMatch(
 		}
 
 		case 'any-agent': {
-			const [{account, quotas, quotasReadAt}] = match.routes as [BrigadeRoute];
+			// One account, so one reading. A route no current window covers lacks it.
+			const {account, quotas, quotasReadAt} =
+				match.routes.find(route => route.quotasReadAt !== null) ??
+				match.routes[0]!;
 			return {
 				account,
 				room: roomOnAny(match.routes),
-				quotas: quotas.filter(({models}) => models === null),
+				quotas: quotas.filter(
+					({models}) =>
+						models === null ||
+						match.routes.every(({model}) => models.includes(model)),
+				),
 				quotasReadAt,
 			};
 		}
@@ -105,6 +114,9 @@ export function matchProfile(
 	profile: ResolvedAgentProfile,
 	agents: readonly BrigadeAgent[],
 ): ProfileMatch {
+	// Another program that is only named `claude`.
+	if (isClaudeCommand(profile.command) && !profile.isClaude)
+		return {kind: 'none', why: 'no-match'};
 	const command = commandName(profile.command) ?? '';
 	const onHarness = agents.flatMap(agent =>
 		agent.routes
@@ -131,12 +143,14 @@ export function matchProfile(
 		({route}) => route.builtIn || route.account === command,
 	);
 	if (own.length === 0) return {kind: 'none', why: 'no-match'};
-	const model = modelFamily(command, launchModel(profile));
+	const model = launchModel(profile);
 	if (model === '')
 		return {kind: 'any-agent', routes: own.map(({route}) => route)};
-	const run = own.find(
-		({route}) => modelFamily(command, route.model) === model,
-	);
+	const family = modelFamily(command, model);
+	// An agent the user pinned to the same version comes before its family's.
+	const run =
+		own.find(({route}) => route.model === model) ??
+		own.find(({route}) => modelFamily(command, route.model) === family);
 	return run
 		? {kind: 'agent', agent: run.agent, effort, routes: [run.route]}
 		: {kind: 'none', why: 'no-agent'};
@@ -146,7 +160,8 @@ export function matchProfile(
 function roomOnAny(routes: readonly BrigadeRoute[]): Room {
 	const rooms = routes.map(route => roomOf(route));
 	const [first] = rooms as [Room];
-	if (rooms.some(({kind}) => kind !== first.kind))
+	const why = (room: Room) => (room.kind === 'unknown' ? room.why : undefined);
+	if (rooms.some(room => room.kind !== first.kind || why(room) !== why(first)))
 		return {kind: 'unknown', why: 'no-model'};
 	if (first.kind !== 'limited') return first;
 	const ends = rooms.map(room => (room.kind === 'limited' ? room.until : null));
@@ -157,29 +172,31 @@ function roomOnAny(routes: readonly BrigadeRoute[]): Room {
 	};
 }
 
-const MODEL_FLAG = /(?:^|\s)(?:--model|-m)(?:\s+|=)['"]?([^\s'"]+)/;
+const MODEL_FLAG = /(?:^|\s)(?:--model|-m)(?:\s+|=)['"]?([^\s'"]+)/g;
 const EFFORT_FLAG =
-	/(?:^|[\s'"])(?:--effort|model_reasoning_effort)(?:\s+|=)['"]?([a-z]+)/;
+	/(?:^|[\s'"])(?:--effort|model_reasoning_effort)(?:\s+|=)['"]?([a-z]+)/g;
 
+/** The command as a launch runs it, with its args and the flags of the profile's fields. */
+const launchLine = (profile: ResolvedAgentProfile): string =>
+	`${profile.command} ${profile.args}${renderAgentLaunchFlags(profile)}`;
+
+/** The last of a repeated flag, which is the one the harnesses take. */
 const flagIn = (
-	{command, args, extraArgs}: ResolvedAgentProfile,
+	profile: ResolvedAgentProfile,
 	flag: RegExp,
-): string | undefined =>
-	flag.exec([command, args, ...extraArgs].join(' '))?.[1];
+): string | undefined => [...launchLine(profile).matchAll(flag)].at(-1)?.[1];
 
-/** The model a launch passes: its `model`, or else a flag written out in its command or args; '' for the harness's default. */
+/** '' for the harness's default. */
 const launchModel = (profile: ResolvedAgentProfile): string =>
-	(profile.modelArgs && profile.model.trim()) ||
-	(flagIn(profile, MODEL_FLAG) ?? '');
+	flagIn(profile, MODEL_FLAG) ?? (profile.modelArgs ? profile.model : '');
 
 /** The effort a launch passes, in agy's case also as the end of its model id. */
 const launchEffort = (profile: ResolvedAgentProfile): string | null =>
-	(profile.effortArgs && profile.effort.trim()) ||
-	(flagIn(profile, EFFORT_FLAG) ??
-		(commandName(profile.command) === 'agy'
-			? AGY_EFFORT_SUFFIX_PATTERN.exec(launchModel(profile))?.[0].slice(1)
-			: undefined) ??
-		null);
+	flagIn(profile, EFFORT_FLAG) ??
+	(commandName(profile.command) === 'agy'
+		? AGY_EFFORT_SUFFIX_PATTERN.exec(launchModel(profile))?.[0].slice(1)
+		: undefined) ??
+	null;
 
 /** Variables that give a harness another login, API key or server. */
 const ACCOUNT_VARIABLES = [
@@ -209,7 +226,7 @@ function movesAccount(profile: ResolvedAgentProfile): boolean {
 	return (
 		ACCOUNT_VARIABLES.some(name => env[name]) ||
 		(commandName(profile.command) === 'codex' &&
-			CODEX_PROVIDER_ARGS.test(`${profile.command} ${profile.args}`))
+			CODEX_PROVIDER_ARGS.test(launchLine(profile)))
 	);
 }
 
