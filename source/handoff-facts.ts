@@ -738,7 +738,13 @@ export async function gatherHandoff(
 		},
 		// A copy of the conversation has the earlier ones.
 		note:
-			(space.covers === 'pending' ? stints.slice(-1) : stints)
+			(space.covers === 'pending'
+				? stints.slice(-1)
+				: // An agent that comes back never saw the one its own switch had.
+					sources.stints.filter(
+						({ended}) => sources.since === null || ended >= sources.since,
+					)
+			)
 				.flatMap(stint => stint.note ?? [])
 				.join('\n\n') || null,
 		gaps,

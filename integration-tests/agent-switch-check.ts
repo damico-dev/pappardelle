@@ -305,6 +305,7 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 	const again = await nextRun(2, 'opus');
 	assert.equal(again.sessionId, opus.sessionId, 'its own conversation goes on');
 	assert.ok(again.handoff?.includes('sol went on with the work'));
+	assert.ok(again.handoff?.includes('mind the paint'));
 	assert.ok(!again.handoff?.includes('opus did the first step'));
 	console.log(
 		'PASS switching back resumes the first agent with what the second did',
