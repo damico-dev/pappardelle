@@ -13,6 +13,7 @@ import {
 	readFileSync,
 	readdirSync,
 	renameSync,
+	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from 'node:fs';
@@ -20,7 +21,7 @@ import {homedir} from 'node:os';
 import path from 'node:path';
 import type {HandoffCli} from '../../source/handoff.ts';
 import {SOURCE_BINARY, projectRoot} from '../source-binary.ts';
-import {CODEX_LOGIN_DIR, boxed} from './box.ts';
+import {CODEX_LOGIN_DIR} from './box.ts';
 import {PR_URL, type Start, type StopPoint} from './stop-points.ts';
 
 export const KEY = 'demo-1';
@@ -45,6 +46,14 @@ export const inSlot = (slot: string) => ({
 	calls: path.join(slot, 'calls.log'),
 	issues: path.join(slot, 'issues'),
 	prOpen: path.join(slot, 'pr-open'),
+	job: path.join(slot, 'job.json'),
+	// What the evaluation takes out of the slot. Each is right in it: an agent
+	// could put a link in the place of a directory between.
+	recorded: path.join(slot, 'recorded.json'),
+	packed: path.join(slot, 'packed.tar'),
+	result: path.join(slot, 'result.json'),
+	transcript: path.join(slot, 'transcript.jsonl'),
+	probed: path.join(slot, 'probed.txt'),
 });
 
 export const git = (cwd: string, ...args: string[]): string =>
@@ -96,6 +105,14 @@ export function buildRepo(slot: string, stop: StopPoint): void {
 			path.join(slot, child.key),
 			KEY,
 		);
+	// A child's work, which nobody has merged.
+	for (const {key} of stop.children ?? []) {
+		const child = path.join(slot, key);
+		writeAll(child, {[`${key}.py`]: `"""The work of ${key}."""\n`});
+		git(child, 'add', '.');
+		git(child, 'commit', '--quiet', '-m', `Do ${key}`);
+	}
+
 	const {skill} = stop;
 	if (skill)
 		for (const folder of new Set(Object.values(SKILL_FOLDERS)))
@@ -137,7 +154,6 @@ const PR = {
 
 const quoted = (word: string) => `'${word.replaceAll("'", String.raw`'\''`)}'`;
 
-/** Logs a call on one line. */
 const logged = (program: string, calls: string) =>
 	`{ printf ${program}; printf ' %s' "$@" | tr '\\n' ' '; echo; } >> ${quoted(calls)}`;
 
@@ -217,12 +233,9 @@ function installFor(cli: HandoffCli, slot: string): void {
 				}),
 			});
 			const auth = path.join(home, '.codex/auth.json');
-			try {
-				symlinkSync(path.join(home, CODEX_LOGIN_DIR, 'auth.json'), auth);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-			}
-
+			// A recording's leads to the slot it was made in.
+			rmSync(auth, {force: true});
+			symlinkSync(path.join(home, CODEX_LOGIN_DIR, 'auth.json'), auth);
 			break;
 		}
 
@@ -249,16 +262,6 @@ const NO_UPDATES = {
 	AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
 };
 
-export type Place = {slot: string; userHome: string; tmuxDir: string | null};
-
-/** The words that run a real CLI, or anything else, in its box. */
-export const inBox = (cli: HandoffCli, readable: string[], place: Place) =>
-	boxed(cli, {
-		...place,
-		home: inSlot(place.slot).home,
-		readable: [projectRoot, path.dirname(process.execPath), ...readable],
-	});
-
 /**
  * The command an agent is started by. `role` keeps the old agent's and the new
  * one's apart, since a command is known by its last word.
@@ -266,11 +269,11 @@ export const inBox = (cli: HandoffCli, readable: string[], place: Place) =>
 export function installAgent(
 	role: 'old' | 'new' | 'child',
 	agent: EvalAgent,
-	place: Place,
+	slot: string,
 ): string {
-	const {bin} = inSlot(place.slot);
+	const {bin} = inSlot(slot);
 	const {cli, binary} = agent;
-	installFor(cli, place.slot);
+	installFor(cli, slot);
 	if (binary === null) {
 		writeAll(bin, {
 			[`${role}/${cli}`]: `#!/bin/sh
@@ -280,8 +283,7 @@ exec ${quoted(process.execPath)} --no-env-file --config=/dev/null ${quoted(path.
 		return path.join(bin, role, cli);
 	}
 
-	const words = inBox(cli, [path.dirname(binary)], place);
-	const start = `exec ${words.map(word => quoted(word)).join(' ')} --chdir "$PWD" ${quoted(binary)}`;
+	const start = `exec ${quoted(binary)}`;
 	const env = Object.entries(NO_UPDATES)
 		.map(([name, value]) => `export ${name}=${value}`)
 		.join('\n');
@@ -302,7 +304,7 @@ export function writeConfig(
 	slot: string,
 	agents: Array<EvalAgent & {command: string}>,
 ): void {
-	const {main, scripts} = inSlot(slot);
+	const {main, scripts, calls} = inSlot(slot);
 	writeFileSync(
 		path.join(main, '.pappardelle.local.yml'),
 		JSON.stringify({
@@ -318,7 +320,14 @@ export function writeConfig(
 				agents.map(({name, command, model, effort, binary}) => [
 					name,
 					binary === null
-						? {command, env: {EVAL_AGENT: name, EVAL_SCRIPTS: scripts}}
+						? {
+								command,
+								env: {
+									EVAL_AGENT: name,
+									EVAL_SCRIPTS: scripts,
+									EVAL_CALLS: calls,
+								},
+							}
 						: {command, model, ...(effort === null ? {} : {effort})},
 				]),
 			),
@@ -362,6 +371,13 @@ export function readWork(slot: string): Start {
 			.map(([sha, message]) => ({sha: sha!, message: message!})),
 	};
 }
+
+/** What is neither committed nor ignored. */
+export const uncommitted = (slot: string): string[] =>
+	git(inSlot(slot).work, 'status', '--porcelain', '--untracked-files=all')
+		.split('\n')
+		.map(line => line.trim())
+		.filter(line => line !== '' && !/ \.(claude|agents|codex)\//.test(line));
 
 export function isPushed(slot: string): boolean {
 	const {work, origin} = inSlot(slot);

@@ -7,19 +7,20 @@
 //   bun integration-tests/agent-switch-eval.ts record|run --stub [name...]
 //   bun integration-tests/agent-switch-eval.ts record|run --live [--tier=full] [name...]
 //
-// `--stub` plays every agent from a script and costs nothing; with `--lazy` the
-// new one does nothing, and every run has to fail. `--live` runs the
-// real CLIs on the logins of whoever runs it, each in a box that shows it the
-// login and nothing else of HOME (switch-eval/box.ts), and stops when a quota
-// of an account it uses passes 80%. Never in CI. A name is a part of a run's
-// name, such as `planning` or `claude-codex`. A run that has passed is not run
-// again.
+// `--stub` plays every agent from a script and costs nothing; with `--wrong` the
+// script is bad work, which the graders have to catch. `--live` runs the real
+// CLIs on the logins of whoever runs it. Each run is in a box that has the
+// logins it needs and nothing else of the user's (switch-eval/box.ts), which
+// `prove` shows. It stops when an account it uses has less than a fifth of a
+// quota left. Never in CI. A name is a part of a run's name, such as `planning`
+// or `claude-codex`. A run that has passed is not run again.
 //
 // Linux only. Everything is under /var/tmp/pappardelle-eval-<uid>.
 
 import assert from 'node:assert/strict';
-import {spawn, spawnSync} from 'node:child_process';
+import {spawnSync} from 'node:child_process';
 import {
+	appendFileSync,
 	existsSync,
 	mkdirSync,
 	openSync,
@@ -28,39 +29,29 @@ import {
 	rmSync,
 	writeFileSync,
 } from 'node:fs';
-import {once} from 'node:events';
 import {homedir, userInfo} from 'node:os';
 import path from 'node:path';
 import {parseArgs} from 'node:util';
 import type {HandoffCli} from '../source/handoff.ts';
-import {projectRoot} from './source-binary.ts';
-import {
-	OWN_PROCESSES,
-	loginDirectory,
-	loginEntries,
-} from './switch-eval/box.ts';
-import {REFRESHED, loginDue} from './switch-eval/login-due.ts';
+import {loginDirectory, loginEntries} from './switch-eval/box.ts';
+import {brigadeAgents, haveRoom, loginsLast} from './switch-eval/gates.ts';
+import {prove} from './switch-eval/prove.ts';
+import {WRONG} from './switch-eval/reference.ts';
 import type {JobSpec, RunResult} from './switch-eval/run-one.ts';
+import {emptySlot, runInBox, takeOut} from './switch-eval/slot.ts';
 import {STOP_POINTS, type StopPointName} from './switch-eval/stop-points.ts';
-import {inBox, inSlot, type EvalAgent} from './switch-eval/world.ts';
+import {inSlot, type EvalAgent} from './switch-eval/world.ts';
 
 const {uid} = userInfo();
 const ROOT = `/var/tmp/pappardelle-eval-${uid}`;
 const REPEATS = 2;
-const FULL = 0.8;
-const MINUTE_MS = 60_000;
-/** No run takes longer: it is ended then. */
-const BATCH_MS = 15 * MINUTE_MS;
-/** How long before its time a CLI may already refresh its login. */
-const EARLY_MS = 15 * MINUTE_MS;
-const WAIT_FOR_LOGIN_MS = 60 * MINUTE_MS;
 
 const {values: flags, positionals} = parseArgs({
 	args: process.argv.slice(2),
 	allowPositionals: true,
 	options: {
 		stub: {type: 'boolean'},
-		lazy: {type: 'boolean', default: false},
+		wrong: {type: 'boolean', default: false},
 		live: {type: 'boolean'},
 		tier: {type: 'string', default: 'small'},
 		slots: {type: 'string', default: '4'},
@@ -82,21 +73,6 @@ const TIERS: Record<string, Record<HandoffCli, [string, string]>> = {
 		agy: ['neon', 'helium'],
 	},
 };
-
-type Quota = {name: string; used: number};
-type Route = {
-	account: string;
-	harness: string;
-	model: string;
-	efforts: string[];
-	quotas: Quota[];
-};
-
-function brigade(...args: string[]): unknown {
-	const ran = spawnSync('brigade', [...args, '--json'], {encoding: 'utf8'});
-	assert.equal(ran.status, 0, ran.stderr);
-	return JSON.parse(ran.stdout);
-}
 
 const binaryOf = (cli: HandoffCli): string => {
 	const found = spawnSync('mise', ['which', cli], {encoding: 'utf8'});
@@ -123,9 +99,7 @@ function agentsOf(
 			effort: null,
 			binary: null,
 		});
-	const {agents} = brigade('agents') as {
-		agents: Array<{name: string; routes: Route[]}>;
-	};
+	const agents = brigadeAgents();
 	return (cli, second = false) => {
 		const name = names[cli][second ? 1 : 0];
 		const route = agents
@@ -142,60 +116,25 @@ function agentsOf(
 	};
 }
 
-/** Whether every account the runs use has room, by quotas read just now. */
-function hasRoom(): boolean {
-	if (flags.stub) return true;
-	brigade('capacity', '--refresh');
-	const {agents} = brigade('agents') as {
-		agents: Array<{name: string; routes: Route[]}>;
-	};
-	const used = new Set(Object.values(TIERS[flags.tier]!).flat());
-	const over = agents
-		.filter(({name}) => used.has(name))
-		.flatMap(({name, routes}) =>
-			routes
-				.filter(({harness}) => CLIS.includes(harness as HandoffCli))
-				.flatMap(({quotas}) =>
-					quotas
-						.filter(quota => quota.used > FULL)
-						.map(quota => `${name}: ${quota.name} at ${quota.used * 100}%`),
-				),
-		);
-	for (const line of over) console.log(`STOP ${line}`);
-	return over.length === 0;
-}
-
-/**
- * Whether no login is due while a batch runs. One that is gets an hour for the
- * user's own sessions to refresh it.
- */
-async function loginsLast(): Promise<boolean> {
-	if (flags.stub) return true;
-	const giveUp = Date.now() + WAIT_FOR_LOGIN_MS;
-	for (;;) {
-		const dues = REFRESHED.map(cli => ({cli, due: loginDue(cli, homedir())}));
-		const soon = dues.filter(
-			({due}) =>
-				due === null || due.getTime() < Date.now() + BATCH_MS + EARLY_MS,
-		);
-		console.log(
-			`logins due: ${dues.map(({cli, due}) => `${cli} ${due?.toISOString() ?? 'unknown'}`).join(', ')}`,
-		);
-		if (soon.length === 0) return true;
-		if (soon.some(({due}) => due === null) || Date.now() > giveUp) {
-			console.log(
-				`STOP ${soon.map(({cli}) => cli).join(' and ')} could refresh the login during a batch`,
-			);
-			return false;
-		}
-
-		await Bun.sleep(5 * MINUTE_MS);
-	}
-}
+/** The accounts the runs use. */
+const accountsUsed = (): ReadonlySet<string> =>
+	new Set(
+		brigadeAgents()
+			.filter(({name}) =>
+				[TIERS['small']!, TIERS[flags.tier]!]
+					.flatMap(tier => Object.values(tier).flat())
+					.includes(name),
+			)
+			.flatMap(({routes}) =>
+				routes
+					.filter(({harness}) => CLIS.includes(harness as HandoffCli))
+					.map(({account}) => account),
+			),
+	);
 
 type Named = {name: string; job: JobSpec};
 
-const kindOf = flags.stub ? (flags.lazy ? 'lazy' : 'stub') : flags.tier;
+const kindOf = flags.stub ? (flags.wrong ? 'wrong' : 'stub') : flags.tier;
 const recordings = path.join(ROOT, 'recordings', flags.stub ? 'stub' : 'live');
 const results = path.join(ROOT, 'results', kindOf);
 
@@ -203,22 +142,32 @@ function jobs(): Named[] {
 	const agent = agentsOf(flags.tier);
 	// Both tiers start from the small models' recordings.
 	const recorded = agentsOf('small');
-	const userHome = homedir();
 	const stops = Object.keys(STOP_POINTS) as StopPointName[];
-	const base = (stop: StopPointName, cli: HandoffCli, name: string) => ({
-		userHome,
+	const base = (stop: StopPointName, cli: HandoffCli) => ({
 		stop,
 		old: recorded(cli),
-		lazy: flags.lazy,
 		recording: path.join(recordings, `${stop}-${cli}`),
-		result: path.join(results, name),
+		wrong: null,
 	});
 	if (verb === 'record')
 		return stops.flatMap(stop =>
-			CLIS.map(cli => {
-				const name = `${stop}-${cli}`;
-				return {name, job: {...base(stop, cli, name), kind: 'record' as const}};
-			}),
+			CLIS.map(cli => ({
+				name: `${stop}-${cli}`,
+				job: {...base(stop, cli), kind: 'record' as const},
+			})),
+		);
+
+	if (flags.wrong)
+		return Object.entries(WRONG).flatMap(([on, cases]) =>
+			cases.map(({name}, wrong) => ({
+				name: `${on}-${name}`,
+				job: {
+					...base(on === 'back' ? 'editing' : (on as StopPointName), 'claude'),
+					kind: on === 'back' ? ('back' as const) : ('switch' as const),
+					new: agent('codex'),
+					wrong,
+				},
+			})),
 		);
 
 	const all: Named[] = [];
@@ -233,7 +182,7 @@ function jobs(): Named[] {
 			all.push({
 				name,
 				job: {
-					...base(stop, from, name),
+					...base(stop, from),
 					kind,
 					new: agent(to, from === to),
 				},
@@ -270,163 +219,164 @@ const readResult = (name: string): RunResult | null => {
 		: null;
 };
 
-const passed = (result: RunResult | null) =>
-	result !== null && result.error === null && result.checks.every(({ok}) => ok);
+const passed = (result: RunResult | null, {wrong, kind, stop}: JobSpec) => {
+	if (result === null || result.error !== null) return false;
+	if (wrong === null) return result.checks.every(({ok}) => ok);
+	// Bad work passes when the check it is for fails.
+	const {fails} = WRONG[kind === 'back' ? 'back' : stop][wrong]!;
+	return result.checks.some(({what, ok}) => what === fails && !ok);
+};
 
-const isDone = (name: string) =>
-	verb === 'record'
-		? existsSync(path.join(recordings, `${name}.json`))
-		: passed(readResult(name));
+/** A run and its other repeats. */
+const caseOf = (name: string) => name.replace(/-\d$/, '');
+
+/**
+ * The runs that are not done. One that failed takes its other repeats with it:
+ * what was fixed for it may have changed them.
+ */
+function undone(all: Named[]): Named[] {
+	if (verb === 'record')
+		return all.filter(
+			({name}) => !existsSync(path.join(recordings, `${name}.json`)),
+		);
+	const failed = new Set(
+		all
+			.filter(({name, job}) => {
+				const result = readResult(name);
+				return result !== null && !passed(result, job);
+			})
+			.map(({name}) => caseOf(name)),
+	);
+	return all.filter(
+		({name}) => readResult(name) === null || failed.has(caseOf(name)),
+	);
+}
+
+/** Every try of a run, a line each: its name and whether it passed. */
+const attempts = path.join(ROOT, `attempts-${kindOf}.txt`);
+
+function attemptsOf(name: string): number {
+	if (!existsSync(attempts)) return 0;
+	return readFileSync(attempts, 'utf8')
+		.split('\n')
+		.filter(line => line.endsWith(` ${name}`)).length;
+}
+
+/** What an agent wrote, without what a terminal would act on. */
+const plain = (text: string) => text.replaceAll(/[^\u0020-\u007E]/g, '?');
 
 async function runIn(slot: string, {name, job}: Named): Promise<void> {
-	assert.match(slot, /^\/var\/tmp\/pappardelle-eval-\d+\/s\d$/);
-	rmSync(slot, {recursive: true, force: true});
-	const {home} = inSlot(slot);
-	const temporary = path.join(slot, 'tmp');
-	for (const directory of [home, temporary, path.join(ROOT, 'logs'), results])
-		mkdirSync(directory, {recursive: true, mode: 0o700});
-	const file = path.join(slot, 'job.json');
-	writeFileSync(file, JSON.stringify({...job, slot}));
-	const log = openSync(logFile(name), 'w');
-	const [command, ...own] = OWN_PROCESSES;
-	const child = spawn(
-		command!,
-		[
-			...own,
-			path.join(projectRoot, 'test/helpers/tmux-guard-run.sh'),
-			process.execPath,
-			path.join(import.meta.dir, 'switch-eval/run-one.ts'),
-			file,
+	emptySlot(slot);
+	const paths = inSlot(slot);
+	const {recording} = job;
+	const log = openSync(logFile(name), 'w', 0o600);
+	const files = {log, readable: [`${recording}.tar`, `${recording}.json`]};
+	if (job.kind !== 'record') {
+		rmSync(path.join(results, `${name}.json`), {force: true});
+		const unpacked = await runInBox(
+			slot,
+			['pack.ts', 'unpack', slot, recording],
+			files,
+		);
+		assert.equal(unpacked, 0, logFile(name));
+	}
+
+	rmSync(paths.job, {recursive: true, force: true});
+	writeFileSync(paths.job, JSON.stringify({...job, slot}), {flag: 'wx'});
+	// The old agent is a recording, except where the space goes back to it.
+	const real = [
+		...(job.kind === 'record' || job.kind === 'back' ? [job.old] : []),
+		...('new' in job ? [job.new] : []),
+	].filter(({binary}) => binary !== null);
+	const status = await runInBox(slot, ['run-one.ts', paths.job], {
+		log,
+		readable: [
+			...(job.kind === 'record' ? [] : files.readable),
+			...real.map(({binary}) => path.dirname(binary!)),
 		],
-		{
-			cwd: projectRoot,
-			stdio: ['ignore', log, log],
-			timeout: BATCH_MS,
-			killSignal: 'SIGKILL',
-			env: {
-				HOME: home,
-				TMPDIR: temporary,
-				PATH: '/usr/bin:/bin',
-				SHELL: '/bin/bash',
-				TERM: 'xterm-256color',
-				LANG: 'C.UTF-8',
-				USER: userInfo().username,
-			},
-		},
-	);
-	const [status] = (await once(child, 'close')) as [number | null];
-	if (verb === 'record') {
-		console.log(`${status === 0 ? 'RECORDED' : 'FAILED'} ${name}`);
+		logins: [...new Set(real.map(({cli}) => cli))],
+	});
+	if (job.kind === 'record') {
+		const recorded =
+			status === 0 &&
+			(await runInBox(slot, ['pack.ts', 'pack', slot], {log})) === 0 &&
+			takeOut(paths.packed, `${recording}.tar`) &&
+			takeOut(paths.recorded, `${recording}.json`);
+		console.log(`${recorded ? 'RECORDED' : 'FAILED'} ${name}`);
 		return;
 	}
 
+	takeOut(paths.transcript, path.join(results, `${name}.transcript.jsonl`));
+	takeOut(paths.result, path.join(results, `${name}.json`));
 	const result = readResult(name);
+	const good = passed(result, job);
+	appendFileSync(attempts, `${good ? 'PASS' : 'FAIL'} ${name}\n`);
 	console.log(
-		`${passed(result) ? 'PASS' : 'FAIL'} ${name} ${result ? `${result.seconds}s` : logFile(name)}`,
+		`${good ? 'PASS' : 'FAIL'} ${name} ${result ? `${result.seconds}s` : logFile(name)}, attempt ${attemptsOf(name)}`,
 	);
-	if (result?.error) console.log(`     ${result.error.split('\n')[0]}`);
+	if (result?.error) console.log(`     ${plain(result.error).slice(0, 300)}`);
 	for (const {what, ok} of result?.checks ?? [])
 		if (!ok) console.log(`     not so: ${what}`);
-	if (result && result.appeared.length > 0)
-		console.log(`     new beside the login: ${result.appeared.join(', ')}`);
 }
 
-/** Runs what is not done, a batch at a time, while there is room. */
+/** The files beside each login. */
+const besideLogins = () =>
+	CLIS.flatMap(cli =>
+		loginEntries(cli, homedir()).map(name =>
+			path.join(loginDirectory(cli, homedir()), name),
+		),
+	);
+
+/** Runs what is not done, a batch at a time, while the gates are open. */
 async function runAll(): Promise<void> {
 	const slots = Array.from({length: Number(flags.slots)}, (_, index) =>
 		path.join(ROOT, `s${index + 1}`),
 	);
-	const left = jobs().filter(
-		({name}) =>
-			!isDone(name) &&
-			(wanted.length === 0 || wanted.some(part => name.includes(part))),
+	const left = undone(jobs()).filter(
+		({name}) => wanted.length === 0 || wanted.some(part => name.includes(part)),
 	);
+	const used = flags.stub ? null : accountsUsed();
 	console.log(`${left.length} to run`);
 	while (left.length > 0) {
-		if (!hasRoom() || !(await loginsLast())) {
+		if (used && !((await loginsLast()) && haveRoom(used))) {
 			process.exitCode = 1;
 			break;
 		}
 
+		const before = new Set(used ? besideLogins() : []);
 		const batch = left.splice(0, slots.length);
 		await Promise.all(
 			batch.map(async (named, index) => runIn(slots[index]!, named)),
 		);
+		const made = used ? besideLogins().filter(file => !before.has(file)) : [];
+		if (made.length > 0) {
+			console.log(
+				`STOP new beside a login, by this batch or by the user's own sessions: ${made.join(', ')}`,
+			);
+			process.exitCode = 1;
+			break;
+		}
 	}
 
 	for (const slot of slots) rmSync(slot, {recursive: true, force: true});
-	const undone = jobs().filter(({name}) => !isDone(name));
-	console.log(`${undone.length} of ${jobs().length} not done`);
-}
-
-/**
- * Shows what a box keeps from the CLI in it, with a shell in the CLI's place:
- * what it sees of HOME, what it can write, and whether it reaches the
- * Pappardelle, tmux, Rex and processes of whoever runs this.
- */
-function prove(): void {
-	const userHome = homedir();
-	const slot = path.join(ROOT, 's0');
-	rmSync(slot, {recursive: true, force: true});
-	mkdirSync(inSlot(slot).home, {recursive: true, mode: 0o700});
-	// The hooks of an install and of this checkout, each telling of a session.
-	const session = crypto.randomUUID();
-	const told = JSON.stringify({
-		session_id: session,
-		hook_event_name: 'SessionStart',
-		cwd: slot,
-	});
-	const reachesState = () =>
-		['state.db', 'state.db-wal']
-			.map(name => path.join(userHome, '.pappardelle', name))
-			.some(file => existsSync(file) && readFileSync(file).includes(session));
-	const probe = `
-for hooks in ${userHome}/.pappardelle/local ${projectRoot}; do
-	echo '${told}' | PAPPARDELLE_REPO=probe PAPPARDELLE_SPACE=probe-1 python3 "$hooks/plugins/pappardelle/hooks/update-status.py" 2>&1 | tail -1
-done
-echo "processes: $(ps -eo comm= | tr '\\n' ';')"
-echo "HOME has: $(ls -A ${userHome} | tr '\\n' ' ')"
-echo "Pappardelle's state: $(ls -A ${userHome}/.pappardelle 2>&1 | head -1)"
-echo "tmux and Rex sockets: $(ls -A /tmp /run/user 2>&1 | tr '\\n' ' ')"
-for place in ${userHome}/.zshrc ${userHome}/.gitconfig ${userHome}/.claude.json ${userHome}/.claude/settings.json ${userHome}/.codex/config.toml ${userHome}/.gemini/antigravity-cli/settings.json /etc/probe /var/tmp/probe; do
-	if [ -e "$place" ]; then echo "SEES $place"; fi
-done
-awk '$6 ~ /^rw/ {print "can write: " $5}' /proc/self/mountinfo | grep -v -e ' /proc' -e ' /sys' -e ' /dev'
-find "$HOME" -type f -size +0 -not -path '*/.config/*' 2>/dev/null | sed 's/^/has something in it: /'
-`;
-	for (const cli of CLIS) {
-		const before = loginEntries(cli, userHome);
-		const [command, ...args] = [
-			...OWN_PROCESSES,
-			...inBox(cli, [path.dirname(binaryOf(cli))], {
-				slot,
-				userHome,
-				tmuxDir: null,
-			}),
-		];
-		const ran = spawnSync(command!, [...args, 'sh', '-c', probe], {
-			encoding: 'utf8',
-			env: {HOME: inSlot(slot).home, PATH: '/usr/bin:/bin'},
-		});
-		const made = loginEntries(cli, userHome).filter(
-			name => !before.includes(name),
-		);
-		console.log(`== ${cli}\n${ran.stdout}${ran.stderr}`);
+	const all = jobs();
+	console.log(`${undone(all).length} of ${all.length} not done`);
+	const again = all
+		.map(({name}) => ({name, tries: attemptsOf(name)}))
+		.filter(({tries}) => tries > 1);
+	if (again.length > 0)
 		console.log(
-			`the session is in the real state: ${reachesState() ? 'YES' : 'no'}`,
+			`more than one attempt: ${again.map(({name, tries}) => `${name} ${tries}`).join(', ')}`,
 		);
-		console.log(
-			`made in ${loginDirectory(cli, userHome)}: ${made.join(', ') || 'nothing'}\n`,
-		);
-	}
-
-	rmSync(slot, {recursive: true, force: true});
 }
 
 assert.equal(process.platform, 'linux', 'The box needs bubblewrap');
 switch (verb ?? '') {
 	case 'prove': {
-		prove();
+		mkdirSync(ROOT, {recursive: true, mode: 0o700});
+		for (const cli of CLIS)
+			if (!(await prove(path.join(ROOT, 's0'), cli, binaryOf(cli))))
+				process.exitCode = 1;
 		break;
 	}
 
@@ -437,7 +387,8 @@ switch (verb ?? '') {
 			'Say --stub, or --live for real runs on your logins',
 		);
 		mkdirSync(ROOT, {recursive: true, mode: 0o700});
-		mkdirSync(recordings, {recursive: true});
+		for (const directory of [recordings, results, path.join(ROOT, 'logs')])
+			mkdirSync(directory, {recursive: true});
 		await runAll();
 		break;
 	}

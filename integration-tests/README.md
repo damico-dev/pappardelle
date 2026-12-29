@@ -40,14 +40,18 @@ Switches a space between stub `claude`, `codex` and `agy` agents through the rea
 ```bash
 bun integration-tests/agent-switch-eval.ts prove
 bun integration-tests/agent-switch-eval.ts record --stub
-bun integration-tests/agent-switch-eval.ts run --stub
+bun integration-tests/agent-switch-eval.ts run --stub [--wrong]
 bun integration-tests/agent-switch-eval.ts record --live
 bun integration-tests/agent-switch-eval.ts run --live [--tier=full] [name...]
 ```
 
 Whether a new agent goes on with the work from its handoff alone. It records an agent at five stop points (a plan waiting for a go, a half-made edit, an open question, a review comment, a station with two children), switches from the recording in every direction between Claude, Codex and agy, and grades the result in code.
 
-**`--live` uses your logins and your quota.** Each CLI runs in a bubblewrap box that shows it its login and nothing else of your HOME; `prove` prints what a box can see and write. It stops when a quota window of an agent it uses passes 80%, and needs `brigade` for that. `--stub` plays every agent from a script and costs nothing. Linux only, never in CI.
+**`--live` uses your logins and your quota.** Each run is in one box, its tmux server, panes, Pappardelle and graders included, made with `bubblewrap` and `pasta` (the `passt` package). The box starts empty: of your HOME it has the logins of the CLIs that are real in that run, the programs they need and this checkout. It reaches the internet and none of your sockets, processes, local ports or local network. `prove` runs a probe from each place an agent can get a command run and prints what it sees and can write.
+
+What the box doesn't stop: an agent can read the logins of its run and send them out, and a new file it makes at the top of `~/.claude` or `~/.codex` is written there. The evaluation looks for such files after each batch and stops if it finds one.
+
+It also stops when an account it uses has less than a fifth of a quota left, or one `brigade` can't read, and before a login is due to refresh. A case that fails one of its two repeats runs both again, and the results say how many attempts it took. `--stub` plays every agent from a script and costs nothing; with `--wrong` the script does bad work, which the graders have to catch. Linux only, never in CI.
 
 ## Rail boxes
 

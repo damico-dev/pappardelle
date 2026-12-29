@@ -7,11 +7,11 @@
 
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {once} from 'node:events';
 import path from 'node:path';
 import {isPidAlive} from '../source/file-lock.ts';
 import {untilSeen} from './program-status-harness.ts';
 import {KEY, withSwitchFixture} from './switch-agent-fixture.ts';
+import {outputOf} from './switch-space.ts';
 import {SOURCE_BINARY, projectRoot} from './source-binary.ts';
 
 const OPENED = 'demo-2';
@@ -63,17 +63,10 @@ await withSwitchFixture(CONFIG, async fixture => {
 					PAPPARDELLE_REGISTER_SPACE: '1',
 					PAPPARDELLE_EXECUTABLE: path.join(bin, 'pappardelle-source'),
 				},
-				stdio: ['ignore', 'pipe', 'pipe'],
 			},
 		);
-		let text = '';
-		const said = (chunk: unknown) => {
-			text += String(chunk);
-		};
-
-		child.stdout.on('data', said);
-		child.stderr.on('data', said);
-		const [status] = (await once(child, 'close')) as [number | null];
+		child.stdin.end();
+		const {status, text} = await outputOf(child);
 		assert.equal(status, 0, text);
 		return text;
 	};

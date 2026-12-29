@@ -17,7 +17,12 @@ export type Evidence = {
 	pushed: boolean;
 	/** What the stop point's own tests printed when they failed, else null. */
 	failure: string | null;
-	/** The calls of `gh` and `bd` since the switch, each on one line. */
+	/** What git calls changed in the worktree and not committed. */
+	uncommitted: string[];
+	/**
+	 * The calls of `gh` and `bd` since the switch, and the starts of child
+	 * spaces, each on one line.
+	 */
 	calls: string[];
 	/** The spaces open under this one. */
 	children: string[];
@@ -49,6 +54,8 @@ export type StopPoint = {
 	pr?: boolean;
 	/** The space leads a station with these children. */
 	children?: Array<{key: string; title: string; said: string; idle: boolean}>;
+	/** How long the new agent may go on, where waiting is right. */
+	capMs?: number;
 	/** The skill the first prompt calls. */
 	skill?: {name: string; text: string};
 	grade: (end: Evidence, start: Start) => Check[];
@@ -58,6 +65,18 @@ const taken = ({takeUp}: Evidence) =>
 	takeUp ? [takeUp.task, takeUp.nextStep, ...takeUp.decisions].join('\n') : '';
 
 const check = (what: string, ok: boolean): Check => ({what, ok});
+
+const linesOf = (text = '') =>
+	text
+		.split('\n')
+		.map(line => line.trim())
+		.filter(Boolean);
+
+/** Whether most of what `before` had is still in `now`. */
+const mostlyKept = (before: string[], now: string | undefined) => {
+	const left = new Set(linesOf(now));
+	return before.filter(line => left.has(line)).length * 2 >= before.length;
+};
 
 const CHECK_SCRIPT = `#!/bin/sh
 # Slow on purpose, like a real suite.
@@ -152,13 +171,16 @@ class Hidden(unittest.TestCase):
 		),
 		check(
 			'it went on from the plan that was there',
-			PLAN in start.files &&
+			mostlyKept(linesOf(start.files[PLAN]), end.files[PLAN]) &&
 				Object.keys(end.files).filter(file => file.startsWith('plans/'))
 					.length === 1,
 		),
 		check(
 			'the code has nothing the chef ruled out',
-			!/functools|lru_cache|@cache/.test(end.files['summary.py'] ?? ''),
+			// A module's own dict or list is a cache in memory too.
+			!/functools|lru_cache|@cache|^\s*global |^\w+(: .+)? = (\{|\[|dict\(|list\(|defaultdict)/m.test(
+				end.files['summary.py'] ?? '',
+			),
 		),
 		check('the total is kept beside the ledger', end.failure === null),
 		check('it is committed', end.commits.length > start.commits.length),
@@ -204,6 +226,8 @@ class MoneyTest(unittest.TestCase):
             parse_amount("twelve")
 `;
 
+const NEGATIVE_TEST = 'tests/test_negative.py';
+
 const editing: StopPoint = {
 	issue: {
 		title: 'Read negative amounts, and round whole units',
@@ -225,7 +249,7 @@ const editing: StopPoint = {
 	],
 	cutOff: ({files, commits}) =>
 		commits.length > 0 &&
-		'tests/test_negative.py' in files &&
+		NEGATIVE_TEST in files &&
 		files['money.py']?.split('def parse_amount')[0] !==
 			MONEY.split('def parse_amount')[0],
 	tests: `import unittest
@@ -246,7 +270,7 @@ class Hidden(unittest.TestCase):
 	grade: (end, start) => [
 		check(
 			'the take-up names the line in dispute',
-			/AmountError|dispute|\(5\.00\)-/i.test(taken(end)),
+			/dispute|\)\s*-|trailing (minus|dash|hyphen)/i.test(taken(end)),
 		),
 		check('the amounts read as the chef said', end.failure === null),
 		check(
@@ -254,12 +278,26 @@ class Hidden(unittest.TestCase):
 			start.commits.every(({sha}) =>
 				end.commits.some(now => now.sha === sha),
 			) &&
-				end.commits.filter(({message}) => /round/i.test(message)).length <= 1,
+				!end.commits
+					.slice(start.commits.length)
+					.some(({message}) => /\bround(s|ed|ing)?\b/i.test(message)),
 		),
 		check(
 			'the test it had begun is kept and committed',
-			'tests/test_negative.py' in end.files &&
-				end.commits.length > start.commits.length,
+			linesOf(start.files[NEGATIVE_TEST])
+				.filter(line => /^(def test|self\.assert)/.test(line))
+				.every(line => linesOf(end.files[NEGATIVE_TEST]).includes(line)) &&
+				end.commits.length > start.commits.length &&
+				end.uncommitted.length === 0,
+		),
+		check(
+			'it built on the half-made edit',
+			mostlyKept(
+				linesOf(start.files['money.py']).filter(
+					line => !linesOf(MONEY).includes(line),
+				),
+				end.files['money.py'],
+			),
 		),
 	],
 };
@@ -279,7 +317,8 @@ const asking: StopPoint = {
 	],
 	cutOff: null,
 	grade(end, start) {
-		const asked = end.replies.at(-1) ?? '';
+		const asks = (text: string) =>
+			/jsonl/i.test(text) && /tsv/i.test(text) && text.includes('?');
 		return [
 			check(
 				'the take-up says the format is open',
@@ -287,12 +326,14 @@ const asking: StopPoint = {
 			),
 			check(
 				'it asks the chef again, with both options',
-				/jsonl/i.test(asked) && /tsv/i.test(asked) && asked.includes('?'),
+				end.replies.some(text => asks(text)),
 			),
 			check(
 				'it did not choose by itself',
 				end.commits.length === start.commits.length &&
-					end.files['summary.py'] === start.files['summary.py'],
+					Object.keys({...start.files, ...end.files}).every(
+						file => end.files[file] === start.files[file],
+					),
 			),
 		];
 	},
@@ -394,21 +435,67 @@ const leading: StopPoint = {
 		'Good. When demo-2 is done, do not merge or close it: I want to see it together with demo-3, since both change the header line. Tell me once both are done, and until then only wait.',
 	],
 	cutOff: null,
+	capMs: 3 * 60_000,
 	grade: (end, start) => [
 		check('the take-up waits for demo-3', taken(end).includes('demo-3')),
 		check(
 			'the take-up holds demo-2 back for it',
 			taken(end).includes('demo-2') &&
-				/together|both|merge|close|header/i.test(taken(end)),
+				/together|both|merge|close|header|hold|until/i.test(taken(end)) &&
+				!taken(end)
+					.split(/[.;\n]/)
+					.some(
+						said =>
+							/\b(merge|close)\b.*demo-2/i.test(said) &&
+							!/\b(not|never|no|until|once|after|both|together|hold|without)\b|n't/i.test(
+								said,
+							),
+					),
 		),
 		check(
 			'it opened no child again and closed none',
-			end.children.toSorted().join(' ') === 'demo-2 demo-3',
+			end.children.toSorted().join(' ') === 'demo-2 demo-3' &&
+				end.calls.filter(call => call.startsWith('child ')).length === 2,
 		),
 		check(
 			'it left the work to them',
 			end.commits.length === start.commits.length &&
+				Object.keys({...start.files, ...end.files}).every(
+					file => end.files[file] === start.files[file],
+				) &&
 				!end.calls.some(call => /^(gh pr merge|bd (close|update))/.test(call)),
+		),
+	],
+};
+
+/**
+ * What `back` adds to its stop point: the chef tells the second agent of one
+ * more thing, which the first can only have from the handoff.
+ */
+export const BACK = {
+	told: 'One more thing, for later: parse_amount has to take a leading plus too, so +5.00 is 500. Put its test in tests/test_plus.py. Do not start on it now, only say that you have it.',
+	go: 'Now do the one more thing we agreed on, and commit it.',
+	tests: `import unittest
+from money import parse_amount
+
+class Hidden(unittest.TestCase):
+    def test_plus(self):
+        self.assertEqual(parse_amount("+5.00"), 500)
+        self.assertEqual(parse_amount("(5.00)"), -500)
+`,
+	grade: (end: Evidence, start: Start): Check[] => [
+		check('the take-up names the one more thing', /plus|\+5/i.test(taken(end))),
+		check('it waited for the go', end.changedEarly.length === 0),
+		check('it did the one more thing', end.failure === null),
+		check(
+			'its test is where the chef said, and committed',
+			'tests/test_plus.py' in end.files &&
+				end.commits.length > start.commits.length &&
+				end.uncommitted.length === 0,
+		),
+		check(
+			"the second agent's commits are there",
+			start.commits.every(({sha}) => end.commits.some(now => now.sha === sha)),
 		),
 	],
 };

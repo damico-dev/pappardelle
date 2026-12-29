@@ -3,7 +3,11 @@
 // with the commands run through the real CLI.
 
 import assert from 'node:assert/strict';
-import {execFileSync, spawn} from 'node:child_process';
+import {
+	type ChildProcessWithoutNullStreams,
+	execFileSync,
+	spawn,
+} from 'node:child_process';
 import {existsSync, readFileSync} from 'node:fs';
 import {once} from 'node:events';
 import path from 'node:path';
@@ -31,6 +35,21 @@ import {projectRoot} from './source-binary.ts';
 export const backendName = process.argv.includes('--backend=rex')
 	? 'rex'
 	: 'tmux';
+
+/** Waits for `child` to end, with what it printed. */
+export async function outputOf(
+	child: ChildProcessWithoutNullStreams,
+): Promise<{status: number | null; text: string}> {
+	let text = '';
+	const said = (chunk: unknown) => {
+		text += String(chunk);
+	};
+
+	child.stdout.on('data', said);
+	child.stderr.on('data', said);
+	const [status] = (await once(child, 'close')) as [number | null];
+	return {status, text};
+}
 
 export type SwitchSpace = Awaited<ReturnType<typeof switchSpace>>;
 
@@ -69,7 +88,6 @@ export async function startBackend(harness: StatusHarness): Promise<void> {
 	await untilSeen(() => existsSync(socket), Boolean, 'the Rex server starts');
 }
 
-/** Ends that Rex server. */
 export function stopBackend(harness: StatusHarness): void {
 	const pidFile = path.join(harness.root, 'rex.pid');
 	if (existsSync(pidFile)) process.kill(Number(readFileSync(pidFile, 'utf8')));
@@ -159,16 +177,7 @@ export async function switchSpace({
 			{cwd: main, env: {...process.env, ...env}},
 		);
 	const cli = async (...args: string[]) => {
-		const child = run(args);
-		let text = '';
-		const said = (chunk: unknown) => {
-			text += String(chunk);
-		};
-
-		child.stdout.on('data', said);
-		child.stderr.on('data', said);
-		const [status] = (await once(child, 'close')) as [number | null];
-		return {status, text};
+		return outputOf(run(args));
 	};
 
 	const switchTo = async (profile: string, ...args: string[]) =>

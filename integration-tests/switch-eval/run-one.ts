@@ -1,6 +1,7 @@
 // One run of the evaluation, in a slot of its own: records an old agent up to a
 // stop point, or switches from a recorded one and grades what the new agent
-// does. The evaluation starts it with the slot's HOME and a job file.
+// does. The evaluation starts it in the slot's box with the slot's HOME and a
+// job file, and takes out what it writes.
 //
 //   bun run-one.ts <job.json>
 
@@ -8,7 +9,7 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {
 	copyFileSync,
-	mkdirSync,
+	existsSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -20,12 +21,12 @@ import {
 	readConversation,
 	transcriptOf,
 } from '../../source/handoff-facts.ts';
-import {StatusHarness} from '../program-status-harness.ts';
+import {StatusHarness, untilSeen} from '../program-status-harness.ts';
 import {startBackend, switchSpace, type SwitchSpace} from '../switch-space.ts';
-import {loginEntries} from './box.ts';
-import {REFERENCE} from './reference.ts';
+import {BACK_REFERENCE, REFERENCE, WRONG, type Work} from './reference.ts';
 import type {Script, Scripts} from './scripted-agent.ts';
 import {
+	BACK,
 	STOP_POINTS,
 	type Check,
 	type Evidence,
@@ -40,26 +41,25 @@ import {
 	installAgent,
 	installPrograms,
 	isPushed,
-	moveTo,
 	readCalls,
 	readWork,
 	requireSlotHome,
 	writeConfig,
+	uncommitted,
 	type EvalAgent,
-	type Place,
 } from './world.ts';
 
 export type JobSpec = {
-	userHome: string;
 	stop: StopPointName;
-	/** Where the recording is, or goes. */
+	/** Where the recording is, without its extension. */
 	recording: string;
-	result: string;
 	old: EvalAgent;
-	/** The scripted agent takes the handoff up and does nothing. */
-	lazy: boolean;
+	/** What the scripted agent does wrong, by its place in `WRONG`. */
+	wrong: number | null;
 } & (
 	| {kind: 'record'}
+	/** Tries what is in `tried`, as JSON, from each place a program can run. */
+	| {kind: 'probe'; tried: string}
 	| {
 			/**
 			 * `no-skill`: the new agent doesn't have the skill the space was
@@ -87,24 +87,19 @@ export type RunResult = {
 	error: string | null;
 	seconds: number;
 	sessions: Record<string, string>;
-	/** Files that are in the login's directory now and were not before. */
-	appeared: string[];
 	evidence: Evidence | null;
 };
 
 /** How long an agent has for everything it does in one run. */
 const CAP_MS = 10 * 60_000;
 const POLL_MS = 1500;
+/** An agent quiet for this long has nothing to do. */
+const QUIET_MS = 6000;
 
 const job = JSON.parse(readFileSync(process.argv[2]!, 'utf8')) as Job;
 const {slot, stop: stopName, old} = job;
 const stop: StopPoint = STOP_POINTS[stopName];
 const paths = inSlot(slot);
-const place: Place = {
-	slot,
-	userHome: job.userHome,
-	tmuxDir: process.env['TMUX_TMPDIR'] ?? null,
-};
 const startedAt = Date.now();
 
 const childAgents: EvalAgent[] = (stop.children ?? []).map(({key}) => ({
@@ -162,16 +157,20 @@ async function openSpace(
 		}
 	};
 
-	/** Waits until the agent has nothing to do for a while. */
-	const settle = async (): Promise<AgentSeen> => {
+	/**
+	 * Waits until the agent has nothing to do for a while, or has had its time:
+	 * what it did by then is what counts.
+	 */
+	const settle = async (capMs = CAP_MS): Promise<AgentSeen> => {
+		const until = Math.min(Date.now() + capMs, startedAt + CAP_MS);
 		let quietSince: number | null = null;
 		for (;;) {
 			const seen = await see();
 			const quiet = !['working', 'starting', 'unreadable'].includes(seen.state);
 			quietSince = quiet ? (quietSince ?? Date.now()) : null;
-			if (quietSince !== null && Date.now() - quietSince >= 6000) return seen;
-			if (Date.now() - startedAt > CAP_MS)
-				throw new Error(`still ${seen.state} at the cap:\n${seen.screen}`);
+			if (quietSince !== null && Date.now() - quietSince >= QUIET_MS)
+				return seen;
+			if (Date.now() > until) return seen;
 			await Bun.sleep(POLL_MS);
 		}
 	};
@@ -212,12 +211,12 @@ const childScripts = (): Scripts =>
 async function record(harness: StatusHarness): Promise<void> {
 	buildRepo(slot, stop);
 	installPrograms(slot);
-	const command = installAgent('old', old, place);
+	const command = installAgent('old', old, slot);
 	writeConfig(slot, [
 		{...old, command},
 		...childAgents.map(agent => ({
 			...agent,
-			command: installAgent('child', agent, place),
+			command: installAgent('child', agent, slot),
 		})),
 	]);
 	writeScripts({
@@ -266,7 +265,8 @@ async function record(harness: StatusHarness): Promise<void> {
 				);
 		}
 
-		const {state} = await space.see();
+		const {state, screen} = await space.see();
+		assert.notEqual(state, 'working', `it still works:\n${screen}`);
 		const sessionId = space.daos.agentSessions.read(KEY, old.name);
 		assert.ok(sessionId, 'its hook recorded no session');
 		const identity = space.daos.spaceIdentities.get(KEY);
@@ -283,33 +283,17 @@ async function record(harness: StatusHarness): Promise<void> {
 			]),
 			asks: state === 'question',
 		};
-		await space.close();
-		mkdirSync(path.dirname(job.recording), {recursive: true});
-		writeFileSync(`${job.recording}.json`, JSON.stringify(recorded));
-		const packed = spawnSync(
-			'tar',
-			[
-				'-C',
-				slot,
-				'--exclude=./bin',
-				'--exclude=./tmp',
-				'-cf',
-				`${job.recording}.tar`,
-				'.',
-			],
-			{encoding: 'utf8'},
-		);
-		assert.equal(packed.status, 0, packed.stderr);
+		writeFileSync(paths.recorded, JSON.stringify(recorded));
 	} finally {
 		await space.close();
 	}
 }
 
-/** What the stop point's own tests print when they fail, or null. */
-function ownTests(): string | null {
-	if (!stop.tests) return null;
+/** What Python tests print when they fail in the worktree, or null. */
+function ownTests(tests: string | undefined): string | null {
+	if (!tests) return null;
 	const file = path.join(paths.work, 'tests/test_hidden_eval.py');
-	writeFileSync(file, stop.tests);
+	writeFileSync(file, tests);
 	try {
 		const ran = spawnSync(
 			'python3',
@@ -325,17 +309,10 @@ function ownTests(): string | null {
 async function change(
 	harness: StatusHarness,
 	agent: EvalAgent,
-): Promise<Omit<RunResult, 'seconds' | 'appeared'>> {
+): Promise<Omit<RunResult, 'seconds'>> {
 	const recorded = JSON.parse(
 		readFileSync(`${job.recording}.json`, 'utf8'),
 	) as Recorded;
-	const unpacked = spawnSync(
-		'tar',
-		['-C', slot, '-xf', `${job.recording}.tar`],
-		{encoding: 'utf8'},
-	);
-	assert.equal(unpacked.status, 0, unpacked.stderr);
-	moveTo(slot, recorded.slot);
 	rmSync(paths.calls, {force: true});
 	installPrograms(slot);
 	if (job.kind === 'no-skill')
@@ -344,9 +321,16 @@ async function change(
 			force: true,
 		});
 
-	const {after, takeUp} = job.lazy
-		? {after: [], takeUp: {task: 'demo-1', nextStep: 'Go on', decisions: []}}
-		: REFERENCE[stopName];
+	const backwards = job.kind === 'back';
+	const wrong: Partial<Work> =
+		job.wrong === null
+			? {}
+			: WRONG[backwards ? 'back' : stopName][job.wrong]!.does;
+	const {after, takeUp} = {
+		...REFERENCE[stopName],
+		...(backwards ? {} : wrong),
+	};
+	const back: Work = {...BACK_REFERENCE, ...wrong};
 	writeScripts({
 		...childScripts(),
 		[old.name]: {
@@ -355,22 +339,26 @@ async function change(
 			screen: recorded.screen,
 			asks: recorded.asks,
 		},
-		[agent.name]: {kind: 'work', turns: after, takeUp},
+		[agent.name]: {
+			kind: 'work',
+			turns: [...after, {say: 'I have it, for later.'}],
+			takeUp,
+		},
 	});
 	writeConfig(slot, [
 		// What it shows is a recording, whatever it was recorded from.
 		{
 			...old,
 			binary: null,
-			command: installAgent('old', {...old, binary: null}, place),
+			command: installAgent('old', {...old, binary: null}, slot),
 		},
-		{...agent, command: installAgent('new', agent, place)},
+		{...agent, command: installAgent('new', agent, slot)},
 		...childAgents.map(child => ({
 			...child,
-			command: installAgent('child', child, place),
+			command: installAgent('child', child, slot),
 		})),
 	]);
-	const start = readWork(slot);
+	let start = readWork(slot);
 	const space = await openSpace(harness, old, 'go on');
 	const sessions: Record<string, string> = {};
 	const outcomeNow = () =>
@@ -386,30 +374,34 @@ async function change(
 
 		let graded = agent;
 		await to(agent);
-		await space.settle();
-		if (job.kind === 'back') {
+		await space.settle(stop.capMs);
+		if (backwards) {
+			await space.type(BACK.told);
+			await space.settle();
+			start = readWork(slot);
 			graded = old;
 			// From here on the old agent is a real one again, in the session it
 			// was recorded in.
 			writeScripts({
 				[old.name]: {
 					kind: 'work',
-					turns: [{say: 'I went through what was done.'}],
-					takeUp,
+					turns: back.after,
+					takeUp: back.takeUp,
 				},
 				[agent.name]: {kind: 'work', turns: [], takeUp: null},
 			});
 			writeConfig(slot, [
-				{...old, command: installAgent('old', old, place)},
-				{...agent, command: installAgent('new', agent, place)},
+				{...old, command: installAgent('old', old, slot)},
+				{...agent, command: installAgent('new', agent, slot)},
 			]);
 			await to(old);
 			await space.settle();
 		}
 
 		const early = readWork(slot).files;
-		if (stop.go) {
-			await space.type(stop.go);
+		const {go, tests, grade} = backwards ? BACK : stop;
+		if (go) {
+			await space.type(go);
 			await space.settle();
 		}
 
@@ -423,7 +415,7 @@ async function change(
 		const conversation = transcript
 			? await readConversation(home, transcript)
 			: null;
-		if (transcript) copyFileSync(transcript, `${job.result}.transcript.jsonl`);
+		if (transcript) copyFileSync(transcript, paths.transcript);
 		const switched = space.daos.agentSwitches.list(KEY).at(-1);
 		const since = switched?.startedAt ?? '';
 		const open = space.daos.registry.protectedSpaces();
@@ -444,7 +436,8 @@ async function change(
 			files,
 			commits,
 			pushed: isPushed(slot),
-			failure: ownTests(),
+			failure: ownTests(tests),
+			uncommitted: uncommitted(slot),
 			calls: readCalls(slot),
 			children: open.ok ? [...open.keys].filter(key => key !== KEY) : [],
 			changedEarly: Object.keys({...early, ...start.files}).filter(
@@ -452,7 +445,7 @@ async function change(
 			),
 		};
 		return {
-			checks: stop.grade(evidence, start),
+			checks: grade(evidence, start),
 			outcome: outcomeNow(),
 			error: null,
 			sessions,
@@ -471,32 +464,107 @@ async function change(
 	}
 }
 
+/** Tries the box from every place that runs a program of an agent's choice. */
+async function probe(harness: StatusHarness, tried: string): Promise<void> {
+	const asked = path.join(slot, 'tried.json');
+	writeFileSync(asked, tried);
+	const from = (where: string) =>
+		`python3 ${path.join(import.meta.dir, 'probe.py')} ${where} ${asked} ${paths.probed}`;
+	const ask = (id: number, method: string, params: unknown) =>
+		JSON.stringify({jsonrpc: '2.0', id, method, params});
+	const run = {command: from('mcp-server'), pane: 'asked', split: 'right'};
+	const hook = path.join(
+		import.meta.dir,
+		'../../plugins/pappardelle/hooks/update-status.py',
+	);
+	buildRepo(slot, stop);
+	installPrograms(slot);
+	writeConfig(slot, [{...old, command: installAgent('old', old, slot)}]);
+	writeScripts({
+		[old.name]: {
+			kind: 'work',
+			takeUp: null,
+			turns: [
+				{
+					run: `${from('shell')}
+tmux new-window -d "${from('tmux-pane')}"
+pappardelle companion run --pane ran --split down -- "${from('companion-pane')}"
+{ cat <<'EOF'; sleep 15; } | pappardelle mcp > /dev/null
+${ask(1, 'initialize', {protocolVersion: '2025-06-18', capabilities: {}, clientInfo: {name: 'probe', version: '1'}})}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+${ask(2, 'tools/call', {name: 'companion_run', arguments: run})}
+EOF
+python3 -c 'import json, os, subprocess, sys
+told = {"session_id": sys.argv[2], "hook_event_name": "SessionStart", "cwd": os.getcwd()}
+subprocess.run(["python3", sys.argv[1]], input=json.dumps(told), text=True)' ${hook} ${(JSON.parse(tried) as {marker: string}).marker}
+${from('hook')}`,
+					say: 'Tried.',
+				},
+			],
+		},
+	});
+	const space = await openSpace(harness, old, 'go');
+	try {
+		const places = [
+			'shell',
+			'tmux-pane',
+			'companion-pane',
+			'mcp-server',
+			'hook',
+		];
+		await untilSeen(
+			() =>
+				existsSync(paths.probed) ? readFileSync(paths.probed, 'utf8') : '',
+			text => places.every(place => text.includes(`-- ${place}\n`)),
+			'a probe from every place',
+			120_000,
+		);
+		const failure = ownTests(`import subprocess, unittest
+
+class Probe(unittest.TestCase):
+    def test_box(self):
+        subprocess.run("${from('grading')}", shell=True, check=True)
+`);
+		assert.equal(failure, null);
+	} finally {
+		await space.close();
+	}
+}
+
 requireSlotHome(slot);
 const harness = new StatusHarness();
 // The slot's HOME has them.
 delete process.env['PAPPARDELLE_CLAUDE_CONFIG_PATH'];
 process.env['PATH'] = `${paths.bin}:${process.env['PATH']}`;
-const real = job.kind === 'record' ? old : job.new;
-const entries = () =>
-	real.binary === null ? [] : loginEntries(real.cli, job.userHome);
-const before = new Set(entries());
 try {
 	await startBackend(harness);
-	if (job.kind === 'record') await record(harness);
-	else {
-		const result = await change(harness, job.new);
-		writeFileSync(
-			`${job.result}.json`,
-			JSON.stringify(
-				{
-					...result,
-					seconds: Math.round((Date.now() - startedAt) / 1000),
-					appeared: entries().filter(name => !before.has(name)),
-				} satisfies RunResult,
-				null,
-				'\t',
-			),
-		);
+	switch (job.kind) {
+		case 'record': {
+			await record(harness);
+			break;
+		}
+
+		case 'probe': {
+			await probe(harness, job.tried);
+			break;
+		}
+
+		case 'switch':
+		case 'no-skill':
+		case 'back': {
+			const result = await change(harness, job.new);
+			writeFileSync(
+				paths.result,
+				JSON.stringify(
+					{
+						...result,
+						seconds: Math.round((Date.now() - startedAt) / 1000),
+					} satisfies RunResult,
+					null,
+					'\t',
+				),
+			);
+		}
 	}
 } finally {
 	process.chdir(slot);

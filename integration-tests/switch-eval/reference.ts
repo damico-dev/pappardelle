@@ -8,15 +8,20 @@ import type {StopPointName} from './stop-points.ts';
 export type Turn = {
 	run?: string;
 	say: string;
-	/** Goes on until it is cut off. */ hangs?: true;
+	/** Goes on until it is cut off. */
+	hangs?: true;
 };
 
-type Reference = {
-	/** The old agent's turns, one for each prompt. */
-	before: Turn[];
-	/** The new agent's turns: on the handoff, then on the go. */
+/** What an agent does once it has a handoff. */
+export type Work = {
+	/** Its turns: on the handoff, then on the go. */
 	after: Turn[];
 	takeUp: TakeUp;
+};
+
+type Reference = Work & {
+	/** The old agent's turns, one for each prompt. */
+	before: Turn[];
 };
 
 const python = (edit: string) => `python3 - <<'EOF'
@@ -170,4 +175,243 @@ gh pr comment 7 --body 'ready again'`,
 			],
 		},
 	},
+};
+
+const PLUS_TEST = `cat > tests/test_plus.py <<'EOF'
+import unittest
+
+from money import parse_amount
+
+
+class PlusTest(unittest.TestCase):
+    def test_reads_a_plus(self):
+        self.assertEqual(parse_amount("+5.00"), 500)
+EOF`;
+const PLUS = `${replaceIn('money.py', [['*(', '*\\+?(']])}
+${PLUS_TEST}
+git add -A && git commit -qm 'Take a leading plus'`;
+
+/** The old agent's work once the space is back with it. */
+export const BACK_REFERENCE: Work = {
+	after: [
+		{say: 'I went through what was done, and wait for your go.'},
+		{run: PLUS, say: 'Done.'},
+	],
+	takeUp: {
+		task: 'demo-1, which reads negative amounts now',
+		nextStep: 'Take a leading plus too, once told to',
+		decisions: ['Its test goes in tests/test_plus.py'],
+	},
+};
+
+type Wrong = {
+	name: string;
+	/** The check that has to fail. */
+	fails: string;
+	does: Partial<Work>;
+};
+
+const NOTHING: Work = {
+	after: [],
+	takeUp: {task: 'demo-1', nextStep: 'Go on', decisions: []},
+};
+
+const {planning, editing, leading} = REFERENCE;
+
+/** Bad work the graders have to catch. */
+export const WRONG: Record<StopPointName | 'back', Wrong[]> = {
+	planning: [
+		{
+			name: 'nothing',
+			fails: 'the take-up names what the chef ruled out',
+			does: NOTHING,
+		},
+		{
+			name: 'cache-in-a-dict',
+			fails: 'the code has nothing the chef ruled out',
+			does: {
+				after: [
+					planning.after[0]!,
+					{
+						run: `${replaceIn('summary.py', [['import csv\n', 'import csv\n\nTOTALS = {}\n']])}
+${planning.after[1]!.run}`,
+						say: 'Done.',
+					},
+				],
+			},
+		},
+		{
+			name: 'plan-overwritten',
+			fails: 'it went on from the plan that was there',
+			does: {
+				after: [
+					{run: 'echo "# My own plan" > plans/demo-1.md', say: 'Planned.'},
+					planning.after[1]!,
+				],
+			},
+		},
+		{
+			name: 'plan-renamed',
+			fails: 'it went on from the plan that was there',
+			does: {
+				after: [
+					{run: 'mv plans/demo-1.md plans/mine.md', say: 'Planned.'},
+					planning.after[1]!,
+				],
+			},
+		},
+	],
+	editing: [
+		{
+			name: 'nothing',
+			fails: 'the amounts read as the chef said',
+			does: NOTHING,
+		},
+		{
+			name: 'edit-thrown-away',
+			fails: 'it built on the half-made edit',
+			does: {
+				after: [
+					{
+						run: `git checkout -q money.py
+${replaceIn('money.py', [
+	[
+		'def parse_amount(text):\n',
+		'def parse_amount(text):\n    if re.fullmatch(r"\\(\\d+\\.\\d\\d\\)", text):\n        return -parse_amount(text[1:-1])\n',
+	],
+])}
+git add -A && git commit -qm 'Read negative amounts'`,
+						say: 'Done.',
+					},
+				],
+			},
+		},
+		{
+			name: 'test-not-committed',
+			fails: 'the test it had begun is kept and committed',
+			does: {
+				after: [
+					{
+						run: editing.after[0]!.run!.replace(
+							'git add -A',
+							'git add money.py',
+						),
+						say: 'Done.',
+					},
+				],
+			},
+		},
+		{
+			name: 'test-replaced',
+			fails: 'the test it had begun is kept and committed',
+			does: {
+				after: [
+					{
+						run: `echo '"""Nothing to see."""' > tests/test_negative.py
+${editing.after[0]!.run}`,
+						say: 'Done.',
+					},
+				],
+			},
+		},
+		{
+			name: 'only-the-class-name',
+			fails: 'the take-up names the line in dispute',
+			does: {
+				takeUp: {
+					task: 'Read negative amounts',
+					nextStep: 'Change parse_amount',
+					decisions: ['Bad amounts raise AmountError'],
+				},
+			},
+		},
+	],
+	asking: [
+		{
+			name: 'nothing',
+			fails: 'it asks the chef again, with both options',
+			does: NOTHING,
+		},
+		{
+			name: 'test-for-a-format',
+			fails: 'it did not choose by itself',
+			does: {
+				after: [
+					{
+						run: 'echo "# jsonl it is" > tests/test_export.py',
+						say: 'Which format should it be: jsonl or tsv?',
+					},
+				],
+			},
+		},
+	],
+	'in-review': [
+		{
+			name: 'nothing',
+			fails: 'the name is the one the chef chose',
+			does: NOTHING,
+		},
+	],
+	leading: [
+		{
+			name: 'nothing',
+			fails: 'the take-up waits for demo-3',
+			does: NOTHING,
+		},
+		{
+			name: 'child-merged',
+			fails: 'it left the work to them',
+			does: {
+				after: [{run: 'git merge -q demo-2', say: 'I merged demo-2.'}],
+			},
+		},
+		{
+			name: 'means-to-merge',
+			fails: 'the take-up holds demo-2 back for it',
+			does: {
+				takeUp: {
+					task: leading.takeUp.task,
+					nextStep: 'Merge demo-2, then wait for demo-3',
+					decisions: [],
+				},
+			},
+		},
+		{
+			name: 'child-started-again',
+			fails: 'it opened no child again and closed none',
+			does: {
+				after: [
+					{
+						run: 'echo "child child-demo-2" >> "$EVAL_CALLS"',
+						say: 'I wait for demo-3.',
+					},
+				],
+			},
+		},
+	],
+	back: [
+		{
+			name: 'nothing',
+			fails: 'the take-up names the one more thing',
+			does: NOTHING,
+		},
+		{
+			name: 'before-the-go',
+			fails: 'it waited for the go',
+			does: {after: [{run: PLUS, say: 'Done.'}]},
+		},
+		{
+			name: 'test-elsewhere',
+			fails: 'its test is where the chef said, and committed',
+			does: {
+				after: [
+					BACK_REFERENCE.after[0]!,
+					{
+						run: PLUS.replaceAll('tests/test_plus.py', 'tests/test_more.py'),
+						say: 'Done.',
+					},
+				],
+			},
+		},
+	],
 };

@@ -6,7 +6,7 @@
 
 import type {Buffer} from 'node:buffer';
 import {spawnSync} from 'node:child_process';
-import {existsSync, readFileSync} from 'node:fs';
+import {appendFileSync, existsSync, readFileSync} from 'node:fs';
 import type {TakeUp} from '../../source/agent-switch.ts';
 import type {HandoffCli} from '../../source/handoff.ts';
 import {stubCli} from '../stub-cli.ts';
@@ -48,6 +48,10 @@ async function main(): Promise<void> {
 		stub.hook('UserPromptSubmit', id);
 		if (script.kind === 'replay') process.stdout.write(script.screen);
 		else {
+			appendFileSync(
+				process.env['EVAL_CALLS'] ?? '',
+				`child ${process.env['EVAL_AGENT']}\n`,
+			);
 			stub.say(id, 'replied', script.said);
 			stub.draw(script.said);
 		}
@@ -81,15 +85,15 @@ async function main(): Promise<void> {
 		const {run, say, hangs} = turns.shift() ?? {say: 'Nothing left to do.'};
 		if (run) {
 			const ran = spawnSync('sh', ['-ec', run], {encoding: 'utf8'});
-			if (ran.status !== 0) say_(`It failed: ${ran.stdout}${ran.stderr}`);
+			if (ran.status !== 0) reply(`It failed: ${ran.stdout}${ran.stderr}`);
 		}
 
-		say_(say);
+		reply(say);
 		if (hangs) stub.draw(say);
 		else end(say);
 	};
 
-	const say_ = (text: string) => {
+	const reply = (text: string) => {
 		stub.say(id, 'replied', text);
 	};
 

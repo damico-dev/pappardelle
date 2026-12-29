@@ -8,8 +8,7 @@ import {homedir} from 'node:os';
 import path from 'node:path';
 import type {TakeUp} from '../source/agent-switch.ts';
 import type {HandoffCli} from '../source/handoff.ts';
-
-const repoRoot = path.join(import.meta.dir, '..');
+import {projectRoot} from './source-binary.ts';
 
 export const CLEAR = '\u001B[H\u001B[2J\u001B[3J';
 export const RULE = '─'.repeat(40);
@@ -98,7 +97,7 @@ export function stubCli(cli: HandoffCli) {
 			cli === 'claude' ? 'update-status.py' : 'record-agent-session.py';
 		spawnSync(
 			'python3',
-			[path.join(repoRoot, 'plugins/pappardelle/hooks', script)],
+			[path.join(projectRoot, 'plugins/pappardelle/hooks', script)],
 			{
 				input: JSON.stringify(
 					cli === 'agy'
@@ -122,7 +121,7 @@ export function stubCli(cli: HandoffCli) {
 	function pappardelle(...words: string[]): {ok: boolean; text: string} {
 		const ran = spawnSync(
 			process.execPath,
-			[path.join(repoRoot, 'source/cli.tsx'), ...words],
+			[path.join(projectRoot, 'source/cli.tsx'), ...words],
 			{
 				encoding: 'utf8',
 				env:
@@ -168,7 +167,6 @@ export function stubCli(cli: HandoffCli) {
 		return {handoff, accepted: ok};
 	}
 
-	/** Adds a message to the conversation `id`. */
 	function say(id: string, kind: 'told' | 'replied', text: string): void {
 		const file = transcript(id);
 		mkdirSync(path.dirname(file), {recursive: true});
@@ -190,5 +188,5 @@ export function stubCli(cli: HandoffCli) {
 		process.stdout.write(`${CLEAR}${[above, ...box].join('\n')}\n`);
 	}
 
-	return {draw, transcript, say, hook, report, pappardelle, accept, takeUp};
+	return {draw, transcript, say, hook, report, pappardelle, takeUp};
 }
