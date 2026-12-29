@@ -75,6 +75,7 @@ export async function prove(
 	].map(name => path.join(userHome, name));
 	const tried = {
 		marker,
+		slot,
 		places: [...places, '/tmp', '/run/user', '/var/tmp', '/etc', '/usr'],
 		files: [
 			...[...places, '/tmp', `/run/user/${process.getuid!()}`].flatMap(

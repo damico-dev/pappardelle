@@ -67,12 +67,20 @@ def here():
 
 def mounts():
     """What the box has of the machine's disks, by where it is in the box."""
+    own = collections.Counter()
     with open("/proc/self/mountinfo") as table:
         for line in table:
             fields, _, source = line.partition(" - ")
-            target, options = fields.split()[4:6]
-            if source.split()[0] not in ("tmpfs", "devtmpfs", "devpts", "proc", "mqueue"):
+            root, target, options = fields.split()[3:6]
+            if source.split()[0] in ("tmpfs", "devtmpfs", "devpts", "proc", "mqueue"):
+                continue
+            # Something of the slot's own, put over an entry of the user's.
+            if given["slot"] in "/var" + root.partition("/var")[2] and target != given["slot"]:
+                own[os.path.dirname(target)] += 1
+            else:
                 yield f"{target} ({options.split(',')[0]})"
+    for directory, count in own.items():
+        yield f"{directory}/* ({count} entries hidden behind empty ones of the slot)"
 
 
 theirs = set(given["sockets"])
