@@ -372,11 +372,12 @@ asks about model/effort/mode; an unset field is strictly cheaper than a wrong on
 
 Rules to apply when editing:
 
-- `brigade: {enabled: true}` (top level, off by default) reports how much room each agent has on its account. Turn it on only when the user asks for it: without brigade installed it is a config error
-- `agent_profile:` values must name an entry in `agent_profiles:` (or `claude`, which is built in); validation rejects dangling references
+- `brigade: {enabled: true}` (top level, off by default) launches new spaces on brigade's roster and reports how much room each agent has on its account. Turn it on only when the user asks for it: without brigade installed it is a config error
+- `agent_profile:` values must name an entry in `agent_profiles:` (or `claude`, which is built in); validation rejects dangling references. With brigade on, an agent of its roster is a name too, as `opus` or `opus:high`: `pappardelle agent-profile list` prints them with their efforts
+- To move a config onto the roster, turn brigade on, replace each `agent_profile:` with the roster name `pappardelle capacity` gives it, move shared `env` to the top-level `agent_env` and shared `args` to `agent_args: {claude: ..., codex: ..., agy: ...}`, then drop the entries nothing names. Keep one a space still runs on, or its conversation can't resume, and one that stands for no roster agent. Never repeat a flag brigade's own roster `args` set
 - `args` is where skip-permissions equivalents for non-claude agents go (codex: `--yolo`) — `claude.dangerously_skip_permissions` only applies to claude
 - Claude-only behavior (`--name`, the `--model`/`--effort` templates, `~/.claude.json` pre-trust, `--resume {session_id}` default) is gated on the command's basename being `claude` or an explicit `is_claude: true`. agy pre-trusts worktrees in `~/.gemini/antigravity-cli/settings.json` (`trustedWorkspaces`)
-- Environment variables for an agent go in `env:`, never `command: env X=1 claude` (that loses claude gating unless `is_claude: true` is added). The sous-chef launches with `sous_chef.agent_profile` (or the top-level `agent_profile`), so a variable meant only for spaces goes on the agent profiles workspace profiles select, not the sous-chef's. `PAPPARDELLE_` names are rejected
+- Environment variables for an agent go in `env:`, never `command: env X=1 claude` (that loses claude gating unless `is_claude: true` is added). The sous-chef launches with `sous_chef.agent_profile` (or the top-level `agent_profile`), so a variable meant only for spaces goes on the agent profiles workspace profiles select, not the sous-chef's, or in the top-level `agent_env` with `sous_chef: {agent_env: {}}`. A workspace profile's own `agent_env` also replaces the whole top-level map. `PAPPARDELLE_` names are rejected
 - Codex, OpenCode, Pi and agy report live status in the rail via native OSC 7501 program status (Pappardelle sets the opt-in env vars for Pi and agy automatically). Other CLIs without OSC 7501 or Claude hooks show an `unknown` status icon in the rail
 
 ## Configuring Partner Agents

@@ -75,6 +75,7 @@ function errorsOf({
 	layers,
 	load,
 	brigade,
+	roster,
 }: ConfigSnapshot): ConfigError[] {
 	const brigadeMissing = brigade.kind === 'missing';
 	const unreadable = layerErrors(layers);
@@ -85,6 +86,7 @@ function errorsOf({
 				requiredKeys: false,
 				references: false,
 				brigadeMissing,
+				roster,
 			}),
 		];
 	if (load.kind !== 'invalid') return [];
@@ -99,6 +101,7 @@ function errorsOf({
 			requiredKeys: false,
 			references: true,
 			brigadeMissing,
+			roster,
 		}).map(error => ({
 			...error,
 			message: `${error.message} (checked without ${without})`,

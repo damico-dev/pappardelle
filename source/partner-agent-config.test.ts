@@ -7,7 +7,10 @@ import {WHOLE_CONFIG} from './config-checks.ts';
 import {configErrorText} from './config-errors.ts';
 
 const REFERENCES = {
-	agentProfiles: new Set(['claude', 'codex']),
+	agentProfileProblem: (name: string) =>
+		['claude', 'codex'].includes(name)
+			? undefined
+			: `agent profile "${name}" not found in agent_profiles`,
 	workspaceAware: true,
 };
 const validatePartnerAgents = (agents: unknown) =>

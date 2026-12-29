@@ -53,16 +53,17 @@ test('a launch gets a fresh token in two private one-shot files, and the record 
 		'/repo',
 	))!;
 	expect(launch.token).toMatch(/^[\w-]{43}$/);
+	const tokenFile = launch.tokenFile!;
 	for (const file of [
-		launch.tokenFile,
-		launch.monitorTokenFile,
+		tokenFile,
+		launch.monitorTokenFile!,
 		launch.restoreFile!,
 	]) {
 		expect(statSync(file).mode & 0o777).toBe(0o600);
 		expect(statSync(path.dirname(file)).mode & 0o777).toBe(0o700);
 	}
-	expect(await readOneShot(launch.tokenFile)).toBe(launch.token);
-	expect(existsSync(launch.tokenFile)).toBe(false);
+	expect(await readOneShot(tokenFile)).toBe(launch.token);
+	expect(existsSync(tokenFile)).toBe(false);
 	expect(readFileSync(launch.restoreFile!, 'utf8')).toBe(
 		'/repo/sub\nclaude\n--resume\nx\n',
 	);
@@ -85,7 +86,7 @@ test('the records stay until the pane exists, and a launch that made none keeps 
 		'/repo',
 	))!;
 	await finishPaneLaunch(deps, 'k', failed, false);
-	expect(existsSync(failed.tokenFile) || existsSync(failed.restoreFile!)).toBe(
+	expect(existsSync(failed.tokenFile!) || existsSync(failed.restoreFile!)).toBe(
 		false,
 	);
 	expect(deps.dao.read('k', agent).records).toHaveLength(1);
@@ -104,6 +105,20 @@ test('the records stay until the pane exists, and a launch that made none keeps 
 			times: {},
 		}),
 	).toBe(true);
+});
+
+test('a program that no record can bring back gets no token, and takes over none', async () => {
+	const {deps} = await withRecords(record());
+	const launch = (await preparePaneLaunch(
+		{...deps, exists: async () => true},
+		'k',
+		agent,
+		'/repo',
+		{resumable: false},
+	))!;
+	expect(launch).toStrictEqual({pane: agent, token: expect.any(String)});
+	await finishPaneLaunch(deps, 'k', launch, true);
+	expect(deps.dao.read('k', agent).records).toHaveLength(0);
 });
 
 test('a reported directory that is gone means no restore; one read from the process falls back', async () => {

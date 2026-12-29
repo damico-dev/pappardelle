@@ -1,4 +1,6 @@
 import {classifierBackend} from './approve-classifier.ts';
+import {ROSTER_HARNESSES} from './brigade/roster.ts';
+import {rosterNameProblem} from './brigade/roster-name.ts';
 import {
 	isPaneName,
 	isSplitDirection,
@@ -322,7 +324,11 @@ export function configErrors(
 					);
 				}
 				errors.push(
-					...validateAgentProfileEnv(name, agentProfile['env']),
+					...validateAgentEnv(agentProfile['env'], [
+						'agent_profiles',
+						name,
+						'env',
+					]),
 					...validateAgentLaunchTemplates(
 						name,
 						agentProfile as Partial<AgentProfileConfig>,
@@ -334,12 +340,20 @@ export function configErrors(
 		}
 	}
 
+	errors.push(
+		...validateAgentEnv(cfg['agent_env'], ['agent_env']),
+		...validateAgentArgs(cfg['agent_args']),
+	);
+
 	const references: References = checks.references
 		? {
-				agentProfiles: agentProfileNames,
+				agentProfileProblem: name =>
+					agentProfileNames.has(name)
+						? undefined
+						: missingAgentProfile(name, cfg['brigade'], checks),
 				workspaceAware: cfg['workspace_aware_agents'] === true,
 			}
-		: {agentProfiles: {has: () => true}, workspaceAware: true};
+		: {agentProfileProblem: () => undefined, workspaceAware: true};
 	errors.push(...validatePartnerAgents(cfg['agents'], references, checks));
 
 	// Check agent_profile (optional reference into the agent_profiles map;
@@ -691,19 +705,13 @@ const AGY_MODES = new Set(['accept-edits', 'auto', 'plan']);
 
 const ENV_NAME_PATTERN = /^[A-Za-z_]\w*$/;
 
-function validateAgentProfileEnv(name: string, env: unknown): ConfigError[] {
+function validateAgentEnv(env: unknown, at: KeyPath): ConfigError[] {
 	if (env === undefined) return [];
-	if (typeof env !== 'object' || env === null || Array.isArray(env)) {
-		return [
-			configError(
-				['agent_profiles', name, 'env'],
-				'must be a map of variable names to strings',
-			),
-		];
-	}
+	if (!isRecord(env))
+		return [configError(at, 'must be a map of variable names to strings')];
 
 	return Object.entries(env).flatMap(([key, value]) => {
-		const path = ['agent_profiles', name, 'env', key];
+		const path = [...at, key];
 		if (!ENV_NAME_PATTERN.test(key)) {
 			return [configError(path, 'must be an environment variable name')];
 		}
@@ -718,6 +726,47 @@ function validateAgentProfileEnv(name: string, env: unknown): ConfigError[] {
 			? []
 			: [configError(path, 'must be a string')];
 	});
+}
+
+function validateAgentArgs(args: unknown): ConfigError[] {
+	if (args === undefined) return [];
+	if (!isRecord(args))
+		return [
+			configError(
+				['agent_args'],
+				`must be a map of ${ROSTER_HARNESSES.join(', ')} to their arguments`,
+			),
+		];
+
+	return ROSTER_HARNESSES.flatMap(harness => {
+		const value = args[harness];
+		if (value === undefined) return [];
+		const path = ['agent_args', harness];
+		if (typeof value !== 'string')
+			return [configError(path, 'must be a string')];
+		return /[\r\n]/.test(value.trimEnd())
+			? [configError(path, 'must be a single line')]
+			: [];
+	});
+}
+
+/** Why a name the config doesn't define is no agent profile, or undefined when brigade's roster has it. */
+function missingAgentProfile(
+	name: string,
+	brigade: unknown,
+	{roster}: ConfigChecks,
+): string | undefined {
+	const missing = `agent profile "${name}" not found in agent_profiles`;
+	if (!isRecord(brigade)) return missing;
+	if (brigade['enabled'] !== true)
+		return `${missing}, and brigade is off (brigade.enabled), whose agents could be named here too`;
+	if (roster?.kind === 'no-open')
+		return `${missing}, and the installed brigade has no "open" command to start an agent of its own with. Update brigade, or name an agent profile`;
+	const problem = rosterNameProblem(
+		name,
+		roster?.kind === 'kept' ? roster.agents : null,
+	);
+	return problem === undefined ? undefined : `${missing}, and ${problem}`;
 }
 
 /**
@@ -1015,13 +1064,16 @@ function validateSousChef(
 		return [
 			configError(
 				['sous_chef'],
-				'must be a map (enabled, agent_profile, key, emoji)',
+				'must be a map (enabled, agent_profile, agent_env, key, emoji)',
 			),
 		];
 	}
 	const sousChef = value as Record<string, unknown>;
 	const errors: ConfigError[] = [];
 	const {enabled, key} = sousChef;
+	errors.push(
+		...validateAgentEnv(sousChef['agent_env'], ['sous_chef', 'agent_env']),
+	);
 	if (enabled !== undefined && typeof enabled !== 'boolean') {
 		errors.push(configError(['sous_chef', 'enabled'], 'must be a boolean'));
 	} else if (enabled === true && !references.workspaceAware) {
@@ -1089,17 +1141,13 @@ function validateStationChef(
 function validateAgentProfileReference(
 	value: unknown,
 	path: KeyPath,
-	{agentProfiles}: References,
+	{agentProfileProblem}: References,
 ): ConfigError[] {
 	if (typeof value !== 'string') {
 		return [configError(path, 'must be a string')];
 	}
-	if (value !== '' && !agentProfiles.has(value)) {
-		return [
-			configError(path, `agent profile "${value}" not found in agent_profiles`),
-		];
-	}
-	return [];
+	const problem = value === '' ? undefined : agentProfileProblem(value);
+	return problem === undefined ? [] : [configError(path, problem)];
 }
 
 function validateCompanionSplits(
@@ -1299,6 +1347,8 @@ function validateProfile(
 	}
 
 	// Optional per-profile agent_profile reference ('' clears an inherited reference)
+	errors.push(...validateAgentEnv(p['agent_env'], [...prefix, 'agent_env']));
+
 	if (p['agent_profile'] !== undefined) {
 		errors.push(
 			...validateAgentProfileReference(

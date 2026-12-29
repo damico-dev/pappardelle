@@ -1,6 +1,6 @@
 import {useKeyboard, usePaste} from '@opentui/react';
 import {textAttributes, terminalColor, dimText} from '../tui-style.ts';
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
 import {displayWidth, POPUP_WIDTH_METHOD} from '../text-measure.ts';
 
 import {
@@ -13,9 +13,15 @@ import {
 	cutAgentProfileName,
 	agentPopupList,
 	agentProfileLabel,
+	choiceDetail,
+	chosenName,
 	filterAgentProfiles,
+	hasEfforts,
+	openingEfforts,
+	withEffortStep,
 	type AgentProfileRequest,
 } from '../agent-profile-picker.ts';
+import {rosterName} from '../brigade/roster-name.ts';
 import TruncatedLine from './TruncatedLine.tsx';
 
 type Props = {
@@ -31,13 +37,20 @@ export default function AgentProfilePicker({
 	onChoose,
 	onCancel,
 }: Props) {
+	const [efforts, setEfforts] = useState(() => openingEfforts(request));
 	const [state, setState] = useState<FilterablePickerState>(() => ({
 		query: null,
 		index: Math.max(
 			0,
-			request.options.findIndex(option => option.name === request.selected),
+			request.options.findIndex(
+				option => chosenName(option, efforts) === request.selected,
+			),
 		),
 	}));
+	const [rooms, setRooms] = useState<ReadonlyMap<string, string> | null>(null);
+	useEffect(() => {
+		void request.rooms?.then(setRooms);
+	}, [request.rooms]);
 	const options = filterAgentProfiles(request.options, state.query ?? '');
 
 	usePaste(event => {
@@ -48,11 +61,20 @@ export default function AgentProfilePicker({
 
 	useKeyboard(event => {
 		const shown = filterAgentProfiles(request.options, state.query ?? '');
+		if (event.name === 'left' || event.name === 'right') {
+			const option = shown[state.index];
+			if (option)
+				setEfforts(
+					withEffortStep(efforts, option, event.name === 'left' ? -1 : 1),
+				);
+			return;
+		}
+
 		const result = handleFilterablePickerKey(state, event, shown.length);
 		setState(result.state);
 		if (result.action === 'submit' || result.action === 'select') {
 			const chosen = shown[result.state.index];
-			if (chosen) onChoose(chosen.name);
+			if (chosen) onChoose(chosenName(chosen, efforts));
 			else onCancel();
 		} else if (result.action === 'back') {
 			onCancel();
@@ -69,11 +91,16 @@ export default function AgentProfilePicker({
 	const label = (name: string) =>
 		cutAgentProfileName(agentProfileLabel(name)) +
 		(name === request.profileDefault ? ' (default)' : '');
-	// Sized from the whole list so the columns don't shift as the filter narrows.
+	// Sized from the whole list and every effort, so the columns don't shift as
+	// the filter narrows or an effort changes.
 	const nameWidth = Math.max(
-		...request.options.map(option =>
-			displayWidth(label(option.name), POPUP_WIDTH_METHOD),
-		),
+		...request.options
+			.flatMap(({name, roster}) => [
+				name,
+				...(roster?.efforts.map(effort => rosterName({agent: name, effort})) ??
+					[]),
+			])
+			.map(name => displayWidth(label(name), POPUP_WIDTH_METHOD)),
 	);
 
 	return (
@@ -105,11 +132,11 @@ export default function AgentProfilePicker({
 						key={option.name}
 						runs={[
 							{
-								text: `${isSelected ? '❯ ' : '  '}${padToWidth(label(option.name), nameWidth)} `,
+								text: `${isSelected ? '❯ ' : '  '}${padToWidth(label(chosenName(option, efforts)), nameWidth)} `,
 								attributes: textAttributes({bold: isSelected}),
 								fg: terminalColor(isSelected ? 'green' : undefined),
 							},
-							{text: option.source, ...dimText()},
+							{text: choiceDetail(option, rooms), ...dimText()},
 						]}
 					/>
 				);
@@ -121,6 +148,11 @@ export default function AgentProfilePicker({
 				{state.query === null ? (
 					<text {...dimText()} wrapMode="none" height={1}>
 						<span fg={terminalColor('green')}>↑/↓</span> select ·{' '}
+						{hasEfforts(request.options) && (
+							<>
+								<span fg={terminalColor('green')}>←/→</span> effort ·{' '}
+							</>
+						)}
 						<span fg={terminalColor('cyan')}>/</span> filter ·{' '}
 						<span fg={terminalColor('green')}>Enter</span> choose ·{' '}
 						<span fg={terminalColor('yellow')}>Esc</span> cancel

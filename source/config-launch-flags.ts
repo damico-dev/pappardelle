@@ -27,8 +27,7 @@ export const PROMPT_PLACEHOLDER = '{prompt}';
  * The built-in defaults an agent profile gets (scripts/builtin-agents.json).
  * The claude entry follows the claude gate rather than the basename, so a
  * wrapper with `is_claude: true` gets it and a `claude` with
- * `is_claude: false` doesn't. String inspection only, so
- * resolve-agent-config.sh applies the same rule.
+ * `is_claude: false` doesn't.
  */
 export function builtinAgentDefaults(
 	definition: Pick<AgentProfileConfig, 'command' | 'is_claude'>,
@@ -59,8 +58,7 @@ export function builtinPromptFlag(
 
 /**
  * Model ids like `claude-opus-5[1m]` carry glob characters, so anything that
- * isn't a bare token is single-quoted. resolve-agent-config.sh quotes the same
- * way, which keeps TUI- and idow-created launch lines identical.
+ * isn't a bare token is single-quoted.
  */
 export function quoteLaunchValue(value: string): string {
 	return /^[A-Za-z0-9._-]+$/.test(value) ? value : shellQuote(value);
@@ -133,19 +131,24 @@ const CLAUDE_RESUME_BY_ID = /(?:--resume[ =]|-r )\{session_id\}/g;
 /**
  * Fill `{session_id}` in an agent profile's resume args. Without a usable id,
  * claude's resume-by-id flag becomes `--continue`, keeping any other flags
- * (`--fork-session`), and any other agent drops the resume attempt
- * (`undefined`) rather than run with a literal placeholder. The id lands
- * unquoted in a shell command, hence the charset check; claude and codex ids
- * are UUIDs, and a leading dash would turn the id into a flag.
+ * (`--fork-session`), and any other agent, or one brigade starts, drops the
+ * resume attempt (`undefined`) rather than run with a literal placeholder. The
+ * id lands unquoted in a shell command, hence the charset check; claude and
+ * codex ids are UUIDs, and a leading dash would turn the id into a flag.
  */
 export function bindResumeArgs(
-	agentProfile: Pick<ResolvedAgentProfile, 'resumeArgs' | 'isClaude'>,
+	agentProfile: Pick<
+		ResolvedAgentProfile,
+		'resumeArgs' | 'isClaude' | 'roster'
+	>,
 	sessionId: string | undefined,
 ): string | undefined {
 	const {resumeArgs} = agentProfile;
 	if (!resumeArgs?.includes(SESSION_ID_PLACEHOLDER)) return resumeArgs;
 	if (!sessionId || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(sessionId)) {
-		if (!agentProfile.isClaude) return undefined;
+		// An agent of brigade's has its ids recorded, so none means a new
+		// conversation, and the directory may hold one of another agent.
+		if (!agentProfile.isClaude || agentProfile.roster) return undefined;
 		const continued = resumeArgs.replaceAll(
 			CLAUDE_RESUME_BY_ID,
 			CLAUDE_UNRECORDED_RESUME_ARGS,
@@ -172,9 +175,7 @@ export function resumeOrLaunch(resume: string, fresh: string): string {
 /**
  * Whether a command string gets claude treatment (pre-trust, --name/model/
  * effort/dsp injection): basename of the first whitespace-separated token
- * equals 'claude'. String inspection only — no probing the binary — so the
- * bash resolver (resolve-agent-config.sh) can apply the identical rule. An agent
- * profile's explicit `is_claude` overrides this.
+ * equals 'claude'. An agent profile's explicit `is_claude` overrides this.
  */
 export function isClaudeCommand(command: string): boolean {
 	return commandBasename(command) === 'claude';

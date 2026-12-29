@@ -45,13 +45,22 @@ bun integration-tests/agent-switch-eval.ts record --live
 bun integration-tests/agent-switch-eval.ts run --live [--tier=full] [name...]
 ```
 
-Whether a new agent goes on with the work from its handoff alone. It records an agent at five stop points (a plan waiting for a go, a half-made edit, an open question, a review comment, a station with two children), switches from the recording in every direction between Claude, Codex and agy, and grades the result in code.
+Whether a new agent goes on with the work from its handoff alone. It records an agent at five stop points (a plan waiting for a go, a half-made edit, an open question, a review comment, a station with two children), switches from the recording in every direction between Claude, Codex and agy, and grades the result in code. It runs agent profiles of the config, with `brigade.enabled` off, so launches on brigade's roster aren't covered.
 
 **`--live` uses your logins and your quota.** Each run is in one box, its tmux server, panes, Pappardelle and graders included, made with `bubblewrap` and `pasta` (the `passt` package). The box starts empty: of your HOME it has the logins of the CLIs that are real in that run, the programs they need and this checkout. It reaches the internet and none of your sockets, processes, local ports or local network. `prove` runs a probe from each place an agent can get a command run and prints what it sees and can write.
 
 What the box doesn't stop: an agent can read the logins of its run and send them out, and a new file it makes at the top of `~/.claude` or `~/.codex` is written there. The evaluation looks for such files after each batch and stops if it finds one.
 
 It also stops when an account it uses has less than a fifth of a quota left, or one `brigade` can't read, and before a login is due to refresh. A case that fails one of its two repeats runs both again, and the results say how many attempts it took. `--stub` plays every agent from a script and costs nothing; with `--wrong` the script does bad work, which the graders have to catch. Linux only, never in CI.
+
+## Roster launches
+
+```bash
+bun run test:integration roster-launch
+bun run test:integration roster-launch --backend=rex
+```
+
+Starts spaces with `brigade.enabled` on, a fake `brigade` and stub `claude` and `codex` agents: a space opened before the switch resumes on its old agent profile, that profile's name starts new spaces on the roster agent it stands for, a roster name starts at its effort, a profile no agent stands for launches as before, a failing brigade stops no launch, and a space switches between two agents of the roster. Each space is started again to check its conversation, account and resume record. With `--backend=rex` it starts a Rex server of its own. CI runs it on tmux.
 
 ## Rail boxes
 
@@ -185,7 +194,7 @@ bun integration-tests/verify-workspace-deinit.ts
 # Bash keyword matching (idow match_profiles function)
 bash integration-tests/verify-bash-keyword-matching.sh
 
-# claude.model / claude.effort, config → both resolvers → real launch → live claude
+# claude.model / claude.effort, config → resolved launch → real launch → live claude
 # (--no-live skips the one real `claude --print` call)
 test/helpers/tmux-guard-run.sh bun integration-tests/verify-claude-model-effort.ts
 
@@ -198,19 +207,19 @@ bun integration-tests/verify-watchlist.ts
 
 ## Scripts
 
-| Script                            | What it verifies                                                                                                                                             |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `verify-linear.ts`                | getIssue, searchAssignedIssues, label parsing, caching, batch fetch, state colors                                                                            |
-| `verify-jira.ts`                  | Same as Linear but via acli CLI                                                                                                                              |
-| `verify-beads.ts`                 | Same as Linear but via the bd CLI; read-only unless `BEADS_WRITE=1`                                                                                          |
-| `verify-github.ts`                | PR detection by branch name, changedFiles count, buildPRUrl                                                                                                  |
-| `verify-gitlab.ts`                | MR detection by branch name, diff file count, buildPRUrl                                                                                                     |
-| `verify-config.ts`                | Config loading, validation, profiles, watchlist, keybindings, Claude config                                                                                  |
-| `verify-watchlist.ts`             | Full pipeline: config → provider fetch → label filter → workspace decision                                                                                   |
-| `verify-comments.ts`              | createComment on Linear and/or Jira (posts real comments)                                                                                                    |
-| `verify-workspace-deinit.ts`      | Command execution, variable expansion, continue_on_error, cwd fallback                                                                                       |
-| `verify-bash-keyword-matching.sh` | Bash `match_profiles()` in idow: word boundaries, multi-word keywords, false positives                                                                       |
-| `verify-claude-model-effort.ts`   | `claude.model`/`claude.effort` across all 3 config layers: bash and TS resolvers agree, flags reach the real `claude` command line, live claude accepts them |
+| Script                            | What it verifies                                                                                                                |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `verify-linear.ts`                | getIssue, searchAssignedIssues, label parsing, caching, batch fetch, state colors                                               |
+| `verify-jira.ts`                  | Same as Linear but via acli CLI                                                                                                 |
+| `verify-beads.ts`                 | Same as Linear but via the bd CLI; read-only unless `BEADS_WRITE=1`                                                             |
+| `verify-github.ts`                | PR detection by branch name, changedFiles count, buildPRUrl                                                                     |
+| `verify-gitlab.ts`                | MR detection by branch name, diff file count, buildPRUrl                                                                        |
+| `verify-config.ts`                | Config loading, validation, profiles, watchlist, keybindings, Claude config                                                     |
+| `verify-watchlist.ts`             | Full pipeline: config → provider fetch → label filter → workspace decision                                                      |
+| `verify-comments.ts`              | createComment on Linear and/or Jira (posts real comments)                                                                       |
+| `verify-workspace-deinit.ts`      | Command execution, variable expansion, continue_on_error, cwd fallback                                                          |
+| `verify-bash-keyword-matching.sh` | Bash `match_profiles()` in idow: word boundaries, multi-word keywords, false positives                                          |
+| `verify-claude-model-effort.ts`   | `claude.model`/`claude.effort` across all 3 config layers: flags reach the real `claude` command line, live claude accepts them |
 
 ## Environment Variables
 

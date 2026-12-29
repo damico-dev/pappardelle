@@ -1,5 +1,7 @@
 import {test, expect} from 'bun:test';
 import {thrownBy} from '../test/helpers/thrown.ts';
+import {rosterAgents} from '../test/helpers/roster.ts';
+import type {KeptRoster} from './brigade/roster.ts';
 import {WHOLE_CONFIG} from './config-checks.ts';
 import {configErrorText, ConfigValidationError} from './config-errors.ts';
 import {
@@ -1671,7 +1673,7 @@ test('validateConfig rejects a sous_chef.emoji that is not a string', () => {
 for (const value of [true, false, 'on', ['enabled']]) {
 	test(`validateConfig rejects sous_chef ${JSON.stringify(value)}`, () => {
 		expect(validationError(withSousChef(value))).toContain(
-			'sous_chef: must be a map (enabled, agent_profile, key, emoji)',
+			'sous_chef: must be a map (enabled, agent_profile, agent_env, key, emoji)',
 		);
 	});
 }
@@ -3058,6 +3060,23 @@ test('brigade.enabled needs brigade installed, unless this process cannot tell',
 	expect(errors(true, true)).toStrictEqual(['brigade.enabled']);
 	expect(errors(true, false)).toStrictEqual([]);
 	expect(errors(false, true)).toStrictEqual([]);
+});
+
+test('a name the config does not define is an agent of the roster, at an effort it takes', () => {
+	const message = (name: string, roster?: KeptRoster, enabled = true) =>
+		configErrors(
+			{version: 1, profiles: {}, brigade: {enabled}, agent_profile: name},
+			{...WHOLE_CONFIG, roster},
+		).map(error => error.message)[0];
+	const kept: KeptRoster = {kind: 'kept', agents: rosterAgents()};
+	expect(message('opus:high', kept)).toBeUndefined();
+	expect(message('nope', kept)).toMatch(/fable, opus, haiku, sol/);
+	expect(message('opus:ultra', kept)).toMatch(/"ultra".*low, medium, high/);
+	// Before a first read any name may be one.
+	expect(message('nope', {kind: 'none'})).toBeUndefined();
+	expect(message('no such', {kind: 'none'})).toMatch(/can have that name/);
+	expect(message('opus', {kind: 'no-open'})).toMatch(/Update brigade/);
+	expect(message('opus', {kind: 'off'}, false)).toMatch(/brigade is off/);
 });
 
 test('brigade.enabled is a boolean', () => {

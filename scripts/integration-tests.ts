@@ -27,6 +27,7 @@ const CHECKS = [
 	'agent-switch',
 	'agent-switch-limit',
 	'agent-switch-paths',
+	'roster-launch',
 ];
 
 const repoRoot = path.resolve(import.meta.dir, '..');

@@ -18,6 +18,7 @@ import {writeConfigFilesAtomically} from './config-write.ts';
 import {MAIN_WORKTREE_KEY} from './space-utils.ts';
 import {
 	buildConfigFromLayers,
+	definesAgentProfile,
 	getAgentProfile,
 	getDefaultHomeConfigDir,
 	getInitializationCommand,
@@ -587,6 +588,22 @@ function planRewrite(
 	if (multiLine) return {kind: 'unsupported', reason: multiLine};
 	const repeated = repeatedLaunchFlag(whole);
 	if (repeated) return {kind: 'unsupported', reason: repeated};
+	// What the profile's own claude: fields would move to is a claude, not the
+	// agent brigade starts.
+	const onRoster = files
+		.flatMap(({layer}) => (layer ? profilesWithLaunchFields(layer) : []))
+		.find(
+			name =>
+				!definesAgentProfile(
+					whole,
+					resolveAgentProfileName(whole, undefined, name),
+				),
+		);
+	if (onRoster !== undefined)
+		return {
+			kind: 'unsupported',
+			reason: `profile "${onRoster}" launches an agent of brigade's roster, which reads none of its claude: settings`,
+		};
 	const migrations: ConfigMigration[] = [];
 	const rewritten = files.map((file, index) => {
 		if (!file.layer) return file;

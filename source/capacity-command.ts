@@ -5,7 +5,7 @@ import {parseArgs} from 'node:util';
 import {openBrigade} from './brigade/cli.ts';
 import {capacityJson, formatCapacity} from './brigade/format.ts';
 import type {Brigade} from './brigade/port.ts';
-import {profileRooms} from './brigade/profile-match.ts';
+import {profileRooms} from './brigade/profile-rooms.ts';
 import {agentRooms} from './brigade/room.ts';
 import {CAPACITY_HELP, CAPACITY_USAGE} from './cli-args.ts';
 import {

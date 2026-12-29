@@ -3,7 +3,7 @@
 
 import type {ResolvedAgentProfile} from '../config.ts';
 import type {Brigade, BrigadeOutcome, CapacityReading} from './port.ts';
-import {profileRoom} from './profile-match.ts';
+import {profileRoom} from './profile-rooms.ts';
 import type {Room} from './room.ts';
 
 type Reading = BrigadeOutcome<CapacityReading>;

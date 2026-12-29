@@ -109,6 +109,10 @@ export class SqliteAgentSessionsDao implements AgentSessionsDao {
 	async clear(key: string): Promise<void> {
 		await this.openDb().write(() => {
 			this.delete(key);
+			// The accounts say where those conversations are.
+			this.openDb()
+				.db.query('DELETE FROM roster_launches WHERE repo = ? AND key = ?')
+				.run(this.repo, key);
 		});
 	}
 

@@ -887,7 +887,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'agent_profiles_list',
 		description:
-			"The agent profiles a space can be opened on, for space_open's agent_profile, each with the config files that define it",
+			"The agent profiles a space can be opened on, for space_open's agent_profile, each with the config files that define it. With brigade on, the agents of its roster too, each with its class, what it is best for, its efforts and its room now: name one as opus for its default effort or opus:high for another",
 		readOnly: true,
 		inputSchema: {},
 		toCli: () => ({args: ['agent-profile', 'list', '--json']}),

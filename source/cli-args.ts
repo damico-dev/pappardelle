@@ -316,6 +316,10 @@ export const AGENT_PROFILE_HELP = `
 	list: the agent profiles a space can be opened on, one name per line: the
 	built-in claude and every entry under agent_profiles: in the merged config.
 	Pass one to pappardelle --agent-profile <name> to open a space on it.
+	With brigade.enabled, the agents of brigade's roster come first, each with
+	its class, efforts, room and what it is best for. Pass one as opus, or as
+	opus:high for an effort. They take the place of the profiles that stand for
+	them, whose names still work.
 
 	flags: the launch flags of a partner agent's agent_profile, on one line:
 	its args, then its model, effort and mode, quoted for a shell. An empty
@@ -325,7 +329,8 @@ export const AGENT_PROFILE_HELP = `
 	Options
 	  --json  Print [{name, sources}], sources being the config files that
 	          define the profile, highest priority first ([] for the built-in
-	          claude)
+	          claude). An agent of brigade's roster is {name, class, bestFor,
+	          effort, efforts, room}, effort being its default
 
 	Exit codes
 	  0  Printed

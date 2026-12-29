@@ -3,11 +3,7 @@
 // with the commands run through the real CLI.
 
 import assert from 'node:assert/strict';
-import {
-	type ChildProcessWithoutNullStreams,
-	execFileSync,
-	spawn,
-} from 'node:child_process';
+import {type ChildProcessWithoutNullStreams, spawn} from 'node:child_process';
 import {existsSync, readFileSync} from 'node:fs';
 import {once} from 'node:events';
 import path from 'node:path';
@@ -29,7 +25,9 @@ import {newSpaceIdentity} from '../source/space-identity.ts';
 import {readCheckout, requireCheckout} from '../source/space-target.ts';
 import {createStateDaos} from '../source/state-daos.ts';
 import {prepareStateDb} from '../source/state-prepare.ts';
-import {type StatusHarness, untilSeen} from './program-status-harness.ts';
+import {NO_BRIGADE} from '../test/helpers/launch-brigade.ts';
+import type {StatusHarness} from './program-status-harness.ts';
+import {startRexServer} from './rex-server.ts';
 import {projectRoot} from './source-binary.ts';
 
 export const backendName = process.argv.includes('--backend=rex')
@@ -57,35 +55,7 @@ export type SwitchSpace = Awaited<ReturnType<typeof switchSpace>>;
 export async function startBackend(harness: StatusHarness): Promise<void> {
 	process.env['PAPPARDELLE_BACKEND'] = backendName;
 	if (backendName !== 'rex') return;
-	const socket = path.join(harness.root, 'rex.sock');
-	const pidFile = path.join(harness.root, 'rex.pid');
-	process.env['REX_SERVER'] = `unix://${socket}`;
-	// An orphan, as a user's is: the agents' hooks look for the shell that
-	// started the agent, and would find the check's own above the server.
-	execFileSync(
-		'setsid',
-		[
-			'--fork',
-			'sh',
-			'-c',
-			'echo $$ > "$1"; shift; exec "$@"',
-			'sh',
-			pidFile,
-			'rex',
-			'server',
-			'run',
-			'--listen',
-			`unix://${socket}`,
-			'--config',
-			path.join(harness.root, 'init.lua'),
-			'--state-dir',
-			path.join(harness.root, 'rex-state'),
-			'--restore=false',
-			'--log-level=error',
-		],
-		{stdio: 'ignore'},
-	);
-	await untilSeen(() => existsSync(socket), Boolean, 'the Rex server starts');
+	await startRexServer(harness.root);
 }
 
 export function stopBackend(harness: StatusHarness): void {
@@ -137,6 +107,7 @@ export async function switchSpace({
 		worktreePath: async () => worktree,
 		stateDb: daos.dbPath,
 		states: daos.spaceState,
+		brigade: NO_BRIGADE,
 	} as const;
 
 	/** Opens the space with its companion, its agent at work on `prompt`. */

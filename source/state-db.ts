@@ -373,6 +373,17 @@ const MIGRATIONS: string[] = [
 		page INTEGER NOT NULL,
 		PRIMARY KEY (repo, switch_id, part, page)
 	) STRICT`,
+	// The account brigade last started each agent profile of a space on, and the
+	// config's own profile it took the place of.
+	`CREATE TABLE roster_launches (
+		repo TEXT NOT NULL,
+		key TEXT NOT NULL,
+		agent_profile TEXT NOT NULL,
+		account TEXT NOT NULL,
+		from_profile TEXT,
+		shares_account INTEGER NOT NULL CHECK (shares_account IN (0, 1)),
+		PRIMARY KEY (repo, key, agent_profile)
+	) STRICT`,
 ];
 
 let defaultPathForTests: string | undefined;

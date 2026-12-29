@@ -15,6 +15,7 @@ import {
 import {once} from 'node:events';
 import path from 'node:path';
 import {createInterface} from 'node:readline';
+import {buildResumeReport} from '../source/program-resume.ts';
 import type {HandoffCli} from '../source/handoff.ts';
 import {CLEAR, RULE, stubCli} from './stub-cli.ts';
 
@@ -37,6 +38,10 @@ export type StubRun = {
 	accepted?: boolean;
 	/** The key its permission prompt got. */
 	answered?: string;
+	/** brigade's account, for one the fake brigade started. */
+	account?: string;
+	/** Whether its terminal takes a resume record from it. */
+	hasResumeToken: boolean;
 };
 
 /** The command an `ask` agent waits to run. */
@@ -141,7 +146,34 @@ async function main(): Promise<void> {
 
 	const last = args.at(-1) ?? '';
 	const prompt = last.includes(' ') && !last.includes('=') ? last : '';
-	const run: StubRun = {profile, args, pid: process.pid, sessionId};
+	const token = process.env['OSC7577_TOKEN'];
+	const run: StubRun = {
+		profile,
+		args,
+		pid: process.pid,
+		sessionId,
+		account: process.env['FAKE_BRIGADE_ACCOUNT'],
+		hasResumeToken: Boolean(token),
+	};
+	if (token)
+		process.stdout.write(
+			buildResumeReport(
+				{
+					pid: process.pid,
+					time: Math.floor(Date.now() / 1000),
+					argv: [
+						process.execPath,
+						import.meta.path,
+						cli,
+						'--from-record',
+						'--resume',
+						sessionId,
+					],
+					cwd: process.cwd(),
+				},
+				token,
+			),
+		);
 	report('working');
 	hook('SessionStart', sessionId);
 	if (prompt) {

@@ -233,7 +233,7 @@ export function popupSize(spec: PopupSpec, client: ClientSize): PopupSize {
 		case 'agent-profile': {
 			return clamp(
 				{
-					width: agentPickerWidth(client.cols),
+					width: agentPickerWidth(client.cols, spec.props.options),
 					height: agentPickerHeight(spec.props.options.length),
 				},
 				client,

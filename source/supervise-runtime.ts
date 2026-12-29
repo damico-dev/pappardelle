@@ -10,6 +10,7 @@ import {readAgentState, type AgentStateReport} from './agent-state.ts';
 import {classifyWithConfig} from './approve-classifier.ts';
 import type {ApprovalPolicy} from './approve-policy.ts';
 import {newHoldId} from './holds.ts';
+import {launchBrigade} from './brigade/launch.ts';
 import {configLaunchDefinitions} from './launch-definitions.ts';
 import {readPipedStdin} from './piped-stdin.ts';
 import {newRelayGroupId} from './question-relays.ts';
@@ -17,6 +18,7 @@ import {MAIN_WORKTREE_KEY} from './space-utils.ts';
 import {
 	getSpaceAgentProfile,
 	mainSessionName,
+	recordedAgentProfile,
 	SOUS_CHEF_NAME,
 	type PappardelleConfig,
 } from './config.ts';
@@ -31,6 +33,7 @@ import {
 	type Checkout,
 } from './space-target.ts';
 import type {ConfigRepository} from './config-repository.ts';
+import {onOtherLogin} from './brigade/roster-profile.ts';
 import {isAgyCommand, isCodexCommand} from './config-launch-flags.ts';
 import {profileSideCommand, sideCommandSpawn} from './side-command.ts';
 import {agentEndpoint, reportedTurn} from './agent-endpoint.ts';
@@ -176,6 +179,8 @@ async function agyQuotaTargetForSpace(
 	if (report.app && report.app !== 'antigravity') return null;
 	if (config) {
 		const profile = getSpaceAgentProfile(config, key, spaceState.read(key));
+		// Asked from here, agy would answer for its own login.
+		if (onOtherLogin(profile)) return null;
 		const target = profileSideCommand(profile);
 		if (target && isAgyCommand(profile.command)) {
 			return {...target, model: profile.model || inferAgyModel(report.screen)};
@@ -388,7 +393,7 @@ export async function defaultSuperviseDeps(
 		| 'stateDir'
 		| 'dbPath'
 	>,
-	repository: Pick<ConfigRepository, 'current' | 'observe' | 'watch' | 'close'>,
+	repository: ConfigRepository,
 	checkout: Pick<Checkout, 'repoName' | 'mainRoot'>,
 	tracker: Pick<
 		IssueTrackerProvider,
@@ -489,8 +494,17 @@ export async function defaultSuperviseDeps(
 	};
 	const profileOf = (config: PappardelleConfig, key: string) => {
 		const partner = partnerIn(config, key);
-		if (partner.kind === 'configured')
-			return partnerAgentProfile(config, partner.agent);
+		if (partner.kind === 'configured') {
+			// Until it starts again it runs on what it was launched on.
+			const last = partner.agent.attach
+				? undefined
+				: spaceState.read(key)?.agentProfile;
+			const running = last && recordedAgentProfile(config, last);
+			return running
+				? launchedPartnerProfile(running)
+				: partnerAgentProfile(config, partner.agent);
+		}
+
 		const profile = getSpaceAgentProfile(config, key, spaceState.read(key));
 		return partner.kind === 'held' ? launchedPartnerProfile(profile) : profile;
 	};
@@ -536,7 +550,9 @@ export async function defaultSuperviseDeps(
 		// `codex queue` hands a message to the recorded thread, and Codex records
 		// the one a `/new` opened only at its first turn. A partner may hear from
 		// nobody but Pappardelle, so its messages are typed into the thread shown.
-		const typedOnly = isCodexCommand(profile.command) && isPartner;
+		// On a login only brigade knows, nothing run from here finds its session.
+		const typedOnly =
+			onOtherLogin(profile) || (isCodexCommand(profile.command) && isPartner);
 		const facts = await agentFactsOf(key);
 		const cwd = facts?.cwd ?? (await worktreeOf(key)) ?? mainRoot;
 		const inMainCheckout =
@@ -727,6 +743,7 @@ export async function defaultSuperviseDeps(
 			},
 			config: repository,
 			definitions: configLaunchDefinitions(repository, spaceState),
+			brigade: launchBrigade(repository),
 			tracker,
 			backend: async () => connect(false),
 			isPartnerAgent,

@@ -31,6 +31,7 @@ async function capacity(
 				memoryConfigSource({
 					project: given.project ?? CONFIG,
 					brigade: {kind: 'installed', path: fake.path},
+					roster: {kind: given.project ? 'off' : 'none'},
 				}),
 			),
 		brigade: snapshot => openBrigade(snapshot, process.env),
@@ -61,7 +62,11 @@ test('--json gives each agent and profile its room, with times in ISO and the ag
 		quotasReadAt: new Date(READ_AT * 1000).toISOString(),
 		quotasAgeMinutes: 10,
 	};
-	expect(report.agents[2]).toMatchObject({
+	expect(
+		(report.agents as Array<{agent: string}>).find(
+			({agent}) => agent === 'sol',
+		),
+	).toMatchObject({
 		agent: 'sol',
 		routes: [{...reading, efforts: ['low', 'medium', 'high']}],
 	});

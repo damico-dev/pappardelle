@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import type {RosterRecord} from './brigade/roster-profile.ts';
 import path from 'node:path';
 import {test, expect} from 'bun:test';
 import {teardown} from '../test/helpers/teardown.ts';
@@ -112,6 +113,37 @@ storeTest(
 		expect(spaceState.read('STA-330')?.agentProfile).toStrictEqual(
 			agentProfile,
 		);
+	},
+);
+
+storeTest(
+	'what brigade started an agent profile on is kept until the space runs it without brigade',
+	async s => {
+		const {spaceState} = s.daos;
+		const opus = {name: 'opus', isClaude: true};
+		const roster = {account: 'claude-2', from: 'mine', sharesAccount: false};
+		await spaceState.write('STA-1', {agentProfile: {...opus, roster}});
+		const sol = {
+			name: 'sol',
+			isClaude: false,
+			roster: {account: 'codex', from: null, sharesAccount: false},
+		};
+		await spaceState.write('STA-1', {agentProfile: sol});
+		expect(spaceState.read('STA-1')?.agentProfile).toStrictEqual(sol);
+		expect(spaceState.rosterLaunches('STA-1')).toStrictEqual(
+			new Map<string, RosterRecord>([
+				['opus', roster],
+				['sol', sol.roster],
+			]),
+		);
+
+		await spaceState.write('STA-1', {agentProfile: opus});
+		expect(spaceState.read('STA-1')?.agentProfile).toStrictEqual(opus);
+		expect(spaceState.rosterLaunches('STA-1').has('opus')).toBe(false);
+
+		const before = new Map([['opus', roster]]);
+		await spaceState.restoreRosterLaunches('STA-1', before);
+		expect(spaceState.rosterLaunches('STA-1')).toStrictEqual(before);
 	},
 );
 

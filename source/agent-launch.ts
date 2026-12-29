@@ -18,6 +18,18 @@ import {
 import {homedir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import type {TerminalBackendName} from './backend.ts';
+import {
+	startOnRoster,
+	type LaunchBrigade,
+	type RosterStart,
+	type StoredConversations,
+} from './brigade/launch.ts';
+import {startCommand} from './brigade/open.ts';
+import {
+	onOtherLogin,
+	sharesConversation,
+	type RosterRecord,
+} from './brigade/roster-profile.ts';
 import type {
 	EnsureOutcome,
 	HeldBackReason,
@@ -37,6 +49,7 @@ import {
 	mainSessionName,
 	roleLaunch,
 	sousChefLaunch,
+	whyUndefined,
 	workspaceAwareAgents,
 	type AgentLaunch,
 	type ConfigLoad,
@@ -61,6 +74,7 @@ import {createLogger} from './logger.ts';
 import type {PaneLaunchFiles} from './resume-launch.ts';
 import {restoreScript} from './resume-panes.ts';
 import {readStations} from './space-parents-sqlite.ts';
+import {conversationNames, latestSession} from './shared-conversation.ts';
 import {agentHome, profileSideCommand} from './side-command.ts';
 import {spaceRole} from './space-role.ts';
 import {agentSessionEnv, sessionEnv} from './spawn-env.ts';
@@ -69,6 +83,7 @@ import {parentOf} from './station.ts';
 import {
 	lastRunAgentProfile,
 	type LastRunLookup,
+	type LaunchedAgentProfile,
 	type SpaceStateDao,
 } from './space-state.ts';
 import {MAIN_WORKTREE_KEY} from './space-utils.ts';
@@ -113,6 +128,7 @@ export type LaunchContext = {
 };
 
 export type AgentLaunchDeps = LaunchContext & {
+	brigade: LaunchBrigade;
 	states: Pick<SpaceStateDao, 'write'>;
 };
 
@@ -122,7 +138,11 @@ export type AgentLaunchInputs = {
 	skipPermissions: boolean;
 	profile: ResolvedAgentProfile;
 	sessionId?: string;
+	/** What a launch through brigade chooses its account and conversation by. */
+	stored?: StoredConversations;
 	launch?: AgentLaunch;
+	/** The prompt its role opens on, where brigade starts another harness than `profile` names. */
+	rolePrompt?: (profile: ResolvedAgentProfile) => string | undefined;
 	/** How an agent switch starts the agent, in place of a resume or a fresh launch. */
 	conversation?: SwitchedConversation;
 	/** A partner agent's launch line, in place of the one built from the profile. */
@@ -161,30 +181,44 @@ export type StoredLaunch = {
 	profile: string | undefined;
 	/** The main space's is never read: it relaunches on its configured agent profile. */
 	lastRun: LastRunLookup;
-	sessionId(agentProfile: string): string | undefined;
 	stationChef: boolean;
 	/** The space it was opened under, while that space is open. */
 	parent: string | null;
-};
+} & StoredConversations;
+
+export function storedConversations(
+	key: string,
+	stores: {
+		spaceState: Pick<SpaceStateDao, 'rosterLaunches'>;
+		agentSessions: Pick<AgentSessionsDao, 'records'>;
+	},
+): StoredConversations {
+	const launches = stores.spaceState.rosterLaunches(key);
+	const sessions = stores.agentSessions.records(key);
+	return {
+		rosterLaunch: agentProfile => launches.get(agentProfile),
+		sessionId: agentProfile =>
+			latestSession(conversationNames(agentProfile, launches), sessions),
+	};
+}
 
 /** What the stores remember of `key`'s launches. */
 export function storedLaunchOf(
 	key: string,
 	stores: {
-		spaceState: Pick<SpaceStateDao, 'read' | 'lookup'>;
+		spaceState: Pick<SpaceStateDao, 'read' | 'lookup' | 'rosterLaunches'>;
 		agentSessions: Pick<
 			AgentSessionsDao,
-			'read' | 'sessions' | 'latestProfile'
+			'records' | 'sessions' | 'latestProfile'
 		>;
 	} & Pick<StateDaos, 'registry' | 'spaceParents'>,
 ): StoredLaunch {
-	const sessionId = (profile: string) =>
-		stores.agentSessions.read(key, profile);
+	const conversations = storedConversations(key, stores);
 	if (key === MAIN_WORKTREE_KEY) {
 		return {
 			profile: undefined,
 			lastRun: {kind: 'none'},
-			sessionId,
+			...conversations,
 			stationChef: false,
 			parent: null,
 		};
@@ -200,7 +234,7 @@ export function storedLaunchOf(
 	return {
 		profile: state?.profile,
 		lastRun: lastRunAgentProfile(key, stores),
-		sessionId,
+		...conversations,
 		stationChef: state?.stationChef === true,
 		parent:
 			stations.kind === 'stations' ? parentOf(stations.stations, key) : null,
@@ -297,19 +331,20 @@ export function buildAgentResumeCommand(
 		? renderAgentPrompt(launch.prompt, agentProfile.promptArgs)
 		: '';
 	const launchFlags = `${renderAgentLaunchFlags(agentProfile)}${launch?.rules ? agentRulesFlags(agentProfile.rulesArgs) : ''}`;
+	const start = startCommand(agentProfile);
 	if (agentProfile.isClaude) {
 		const safeName = quoteLaunchValue(sessionName);
 		const withDsp = skipPermissions
-			? `${agentProfile.command} --dangerously-skip-permissions`
-			: agentProfile.command;
+			? `${start} --dangerously-skip-permissions`
+			: start;
 		const withArgs = agentProfile.args
 			? `${withDsp} ${agentProfile.args}`
 			: withDsp;
 		base = `${withArgs}${launchFlags} --name ${safeName}`;
 	} else {
 		const withArgs = agentProfile.args
-			? `${agentProfile.command} ${agentProfile.args}`
-			: agentProfile.command;
+			? `${start} ${agentProfile.args}`
+			: start;
 		base = `${withArgs}${launchFlags}`;
 	}
 
@@ -596,6 +631,8 @@ export function spaceAgentLaunch(
 		skipPermissions: getDangerouslySkipPermissions(config),
 		profile,
 		sessionId: stored.sessionId(profile.name),
+		stored,
+		rolePrompt: on => stationLaunch(key, stored, config, on).prompt,
 		launch: {
 			rules: workspaceAwareAgents(config),
 			...stationLaunch(key, stored, config, profile),
@@ -643,18 +680,15 @@ export function resolveSpaceLaunch(
 
 		case 'valid': {
 			const {config} = load;
-			const partner = resolvePartnerLaunch(
-				config,
-				repoName,
-				key,
-				stored.sessionId,
-			);
+			const partner = resolvePartnerLaunch(config, repoName, key);
 			if (partner)
 				return {
 					kind: 'launch',
 					agent: {
 						skipPermissions: partner.skipPermissions,
 						profile: partner.profile,
+						sessionId: stored.sessionId(partner.profile.name),
+						stored,
 						launch: {rules: partner.rules},
 						partner: {
 							command: partner.command,
@@ -673,7 +707,7 @@ export function resolveSpaceLaunch(
 			if (lastRun.kind === 'unreadable')
 				return {kind: 'last-run-unreadable', companionCommand};
 			const resume = resumeAgentProfile(config, key, {
-				lastRun: lastRun.kind === 'last-run' ? lastRun.name : undefined,
+				lastRun: lastRun.kind === 'last-run' ? lastRun : undefined,
 				issueTitle: title,
 				profile: stored.profile,
 				stationChef: stored.stationChef,
@@ -685,7 +719,10 @@ export function resolveSpaceLaunch(
 					resume.kind === 'last-run-undefined'
 						? {
 								...agent,
-								launch: {...agent.launch, undefinedLastRun: resume.lastRun},
+								launch: {
+									...agent.launch,
+									undefinedLastRun: `"${resume.lastRun}", ${whyUndefined(config, {name: resume.lastRun, roster: stored.rosterLaunch(resume.lastRun)})}`,
+								},
 							}
 						: agent,
 				companionCommand,
@@ -731,6 +768,58 @@ function agentSessionName(space: SpaceRef, launch?: AgentLaunch): string {
 		: space.key;
 }
 
+/** How a launch is recorded, for the space's next one and for the agent's hook. */
+export const launchRecord = (
+	profile: ResolvedAgentProfile,
+	roster: RosterRecord | undefined,
+): LaunchedAgentProfile => ({
+	name: profile.name,
+	isClaude: profile.isClaude,
+	...(roster && {roster}),
+});
+
+/** What a profile of the config's own starts on, after a launch through brigade under its name where there was one. */
+function startOnConfig(
+	profile: ResolvedAgentProfile,
+	sessionId: string | undefined,
+	before: RosterRecord | undefined,
+): RosterStart {
+	const start = {kind: 'start', record: undefined} as const;
+	return before === undefined || sharesConversation(profile, before)
+		? {...start, profile, sessionId, warnings: []}
+		: {
+				...start,
+				profile: {...profile, resumeArgs: undefined},
+				sessionId: undefined,
+				warnings: [
+					`${profile.name} last ran on brigade's account ${before.account}, where the config's own "${profile.name}" doesn't run, so its conversation won't resume`,
+				],
+			};
+}
+
+/** What the agent starts on, chosen here for one that brigade starts. */
+export async function agentStart(
+	key: string,
+	{
+		profile,
+		sessionId,
+		stored,
+	}: Pick<AgentLaunchInputs, 'profile' | 'sessionId' | 'stored'>,
+	{brigade}: Pick<AgentLaunchDeps, 'brigade'>,
+): Promise<RosterStart> {
+	const {roster} = profile;
+	const start = roster
+		? await startOnRoster(
+				{...profile, roster},
+				stored ?? {rosterLaunch: () => undefined, sessionId: () => sessionId},
+				brigade,
+			)
+		: startOnConfig(profile, sessionId, stored?.rosterLaunch(profile.name));
+	if (start.kind === 'start')
+		for (const warning of start.warnings) log.warn(`${key}: ${warning}`);
+	return start;
+}
+
 /**
  * Everything a space's agent needs before it starts: the folder trust, the
  * companion rules, the recorded profile, its command and its env.
@@ -742,7 +831,7 @@ export async function prepareAgentLaunch(
 ): Promise<Prepared> {
 	const cwd = inputs.worktreePath ?? (await deps.worktreePath(space.key));
 	if (!cwd) return {kind: 'failed', reason: `no worktree for ${space.key}`};
-	const {profile, launch} = inputs;
+	const {launch} = inputs;
 
 	// An attach partner's pane runs a tmux client, not an agent: there is no
 	// folder to trust, no rules to pass and no profile to record. The env still
@@ -762,6 +851,14 @@ export async function prepareAgentLaunch(
 				),
 			},
 		};
+
+	const start = await agentStart(space.key, inputs, deps);
+	if (start.kind === 'failed') return start;
+	const {profile, record: roster, sessionId} = start;
+	const prompt =
+		inputs.conversation || profile.command === inputs.profile.command
+			? launch?.prompt
+			: inputs.rolePrompt?.(profile);
 
 	// Without it Claude or agy stops on a folder-trust prompt on first launch.
 	if (profile.isClaude) {
@@ -801,16 +898,14 @@ export async function prepareAgentLaunch(
 
 	if (launch?.undefinedLastRun) {
 		log.warn(
-			`${space.key} last ran agent profile "${launch.undefinedLastRun}", which is no longer in agent_profiles; relaunching ${profile.name}, so its conversation won't resume`,
+			`${space.key} last ran agent profile ${launch.undefinedLastRun}; relaunching ${profile.name}, so its conversation won't resume`,
 		);
 	}
 
 	// Without it the agent's hook records no session ids, which costs less
 	// than not starting the agent.
 	await deps.states
-		.write(space.key, {
-			agentProfile: {name: profile.name, isClaude: profile.isClaude},
-		})
+		.write(space.key, {agentProfile: launchRecord(profile, roster)})
 		.catch((error: unknown) => {
 			log.warn(
 				`Could not record the agent profile of ${space.key}`,
@@ -825,11 +920,13 @@ export async function prepareAgentLaunch(
 			userHome: homedir(),
 		}),
 	};
-	const codexArgs = isCodexCommand(profile.command)
-		? inputs.partner
-			? await codexPartnerArgs(profile.command, {...process.env, ...env})
-			: await codexRemoteArgs(profile.command, cwd, {...process.env, ...env})
-		: '';
+	// Another login's Codex has a home of its own, which only brigade knows.
+	const codexArgs =
+		isCodexCommand(profile.command) && !onOtherLogin(profile)
+			? inputs.partner
+				? await codexPartnerArgs(profile.command, {...process.env, ...env})
+				: await codexRemoteArgs(profile.command, cwd, {...process.env, ...env})
+			: '';
 	const launched = codexArgs
 		? {
 				...profile,
@@ -840,16 +937,18 @@ export async function prepareAgentLaunch(
 		kind: 'prepared',
 		launch: {
 			command:
-				inputs.partner?.command(launched) ??
+				inputs.partner?.command({profile: launched, sessionId}) ??
 				buildAgentResumeCommand(
 					agentSessionName(space, launch),
 					inputs.skipPermissions,
 					launched,
-					inputs.sessionId,
-					launch,
+					sessionId,
+					launch && {...launch, prompt},
 					inputs.conversation,
 				),
 			reportExit: true,
+			// It reports the harness brigade ran, without the account.
+			...(profile.roster && {resumable: false}),
 			cwd,
 			env,
 		},

@@ -1,4 +1,5 @@
 import {test, expect} from 'bun:test';
+import {rosterAgents} from '../test/helpers/roster.ts';
 import {memoryConfigSource} from '../test/helpers/memory-config-source.ts';
 import {openConfig, type ConfigSnapshot} from './config-repository.ts';
 import {reloadOutcome} from './config-reload.ts';
@@ -62,4 +63,18 @@ test('fixing an invalid edit back to the last good config changes nothing', asyn
 	source.set({project: project()});
 	const fixed = await repository.refresh();
 	expect(reloadOutcome(invalid, fixed)).toStrictEqual({kind: 'unchanged'});
+});
+
+test("a new roster is taken without a reload, since the config's own settings are as they were", async () => {
+	const files = {
+		project: project('brigade: {enabled: true}\n'),
+		brigade: {kind: 'installed', path: '/bin/brigade'},
+	} as const;
+	const source = memoryConfigSource({...files, roster: {kind: 'none'}});
+	const repository = await openConfig(source);
+	const previous = repository.current();
+	source.set({...files, roster: {kind: 'kept', agents: rosterAgents()}});
+	const next = await repository.refresh();
+	expect(next.config?.roster?.agents).toHaveLength(rosterAgents().length);
+	expect(reloadOutcome(previous, next)).toStrictEqual({kind: 'unchanged'});
 });

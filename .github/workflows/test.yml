@@ -161,8 +161,8 @@ jobs:
       - name: Worktree creation and offline branch reuse
         run: ./scripts/test-create-worktree.sh
 
-      - name: Claude model and effort resolution
-        run: ./scripts/test-claude-model-effort.sh
+      - name: Terminal launchers' command line
+        run: ./scripts/test-terminal-launch-line.sh
 
       - name: companion_command resolution
         run: ./scripts/test-companion-command.sh

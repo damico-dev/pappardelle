@@ -17,6 +17,7 @@ import {
 import type {PappardelleConfig, ResolvedAgentProfile} from './config.ts';
 import type {Stations} from './station.ts';
 import {testConfig} from '../test/helpers/config-fixtures.ts';
+import {rosterConfig} from '../test/helpers/roster.ts';
 import {testState} from '../test/helpers/state.ts';
 
 test('no agents key lists nothing (off by default)', () => {
@@ -349,6 +350,22 @@ test("a partner restarts when its profile's env changes", () => {
 	expect(envy('a')).not.toBe(envy('b'));
 });
 
+test("a partner on brigade's roster restarts when the flags its harness gets change", async () => {
+	const onRoster = async (extra = '') =>
+		keyOf(
+			await rosterConfig(
+				`profiles: {}\nagents: {bot: {agent_profile: opus}}\n${extra}`,
+			),
+		);
+	const base = await onRoster();
+	expect(
+		await onRoster('claude: {dangerously_skip_permissions: true}'),
+	).not.toBe(base);
+	expect(await onRoster('workspace_aware_agents: true')).not.toBe(base);
+	expect(await onRoster("claude: {extra_args: ['--chrome']}")).not.toBe(base);
+	expect(await onRoster('watchlist: {}')).toBe(base);
+});
+
 test('an emoji or first-launch prompt edit does not restart a partner', () => {
 	const base = keyOf(launchConfig());
 	expect(keyOf(launchConfig({emoji: '🐴'}))).toBe(base);
@@ -369,13 +386,11 @@ const config = (extra: Partial<PappardelleConfig> = {}): PappardelleConfig =>
 	});
 
 test('resolvePartnerLaunch ignores a name that is not a partner', () => {
-	expect(
-		resolvePartnerLaunch(config(), 'repo', 'STA-1', () => undefined),
-	).toBeUndefined();
+	expect(resolvePartnerLaunch(config(), 'repo', 'STA-1')).toBeUndefined();
 });
 
 test('resolvePartnerLaunch runs an attach partner as the attach loop, with nothing of its own to start', () => {
-	const launch = resolvePartnerLaunch(config(), 'repo', 'trotbot', () => 'abc');
+	const launch = resolvePartnerLaunch(config(), 'repo', 'trotbot');
 	expect(launch?.attached).toBe(true);
 	expect(launch?.command()).toBe(
 		buildAttachCommand('trotbot', {socket: 'trotbot', session: 'trotbot'}),
@@ -383,43 +398,23 @@ test('resolvePartnerLaunch runs an attach partner as the attach loop, with nothi
 });
 
 test('resolvePartnerLaunch launches a partner fresh, then resumes its own recorded session', () => {
-	const first = resolvePartnerLaunch(
-		config(),
-		'repo',
-		'reviewer',
-		() => undefined,
-		'/home/me',
-	);
+	const first = resolvePartnerLaunch(config(), 'repo', 'reviewer', '/home/me');
 	expect(first?.attached).toBe(false);
 	expect(first?.command().includes('--continue')).toBe(false);
 	expect(first?.command().includes('--name reviewer')).toBe(true);
 	expect(first?.command().includes('/review-queue')).toBe(true);
-	const asked: string[] = [];
-	const later = resolvePartnerLaunch(
-		config(),
-		'repo',
-		'reviewer',
-		profile => {
-			asked.push(profile);
-			return 'abc-123';
-		},
-		'/home/me',
-	);
-	expect(asked).toEqual(['claude']);
-	expect(later?.command().includes('--resume abc-123')).toBe(true);
+	expect(
+		first
+			?.command({profile: first.profile, sessionId: 'abc-123'})
+			.includes('--resume abc-123'),
+	).toBe(true);
 });
 
 test('a launched partner keeps its Claude memory in a folder of its own, outside the repo', () => {
 	expect(partnerMemoryDir('repo', 'reviewer', '/home/me')).toBe(
 		'/home/me/.pappardelle/repos/repo/agents/reviewer/memory',
 	);
-	const launch = resolvePartnerLaunch(
-		config(),
-		'repo',
-		'reviewer',
-		() => undefined,
-		'/home/me',
-	);
+	const launch = resolvePartnerLaunch(config(), 'repo', 'reviewer', '/home/me');
 	expect(
 		launch
 			?.command()
@@ -436,8 +431,7 @@ test("resolvePartnerLaunch uses the partner's agent profile, then the top-level 
 		agents: {a: {}, b: {agent_profile: 'agy'}, c: {agent_profile: ''}},
 	});
 	const profile = (name: string) =>
-		resolvePartnerLaunch(withProfiles, 'repo', name, () => undefined)?.profile
-			.name;
+		resolvePartnerLaunch(withProfiles, 'repo', name)?.profile.name;
 	expect(profile('a')).toBe('codex');
 	expect(profile('b')).toBe('agy');
 	expect(profile('c')).toBe('codex');
