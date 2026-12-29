@@ -29,9 +29,12 @@ const localTime = new Intl.DateTimeFormat('en-US', {
 	hourCycle: 'h23',
 });
 
-/** A reset in local time: `Wed Dec 30 02:00`. */
+/** A reset in local time: `Wed Dec 30 02:00`. Built from its parts, since macOS writes `at` before the time. */
 export function formatReset(at: number): string {
-	return localTime.format(at).replaceAll(',', '');
+	const part = new Map(
+		localTime.formatToParts(at).map(({type, value}) => [type, value]),
+	);
+	return `${part.get('weekday')} ${part.get('month')} ${part.get('day')} ${part.get('hour')}:${part.get('minute')}`;
 }
 
 /** Rounded down, so it reads 80% only for a low window and 100% only for one used up. */
