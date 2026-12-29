@@ -84,12 +84,13 @@ In the rail:
 | `o`               | Open workspace apps and links\*           |
 | `p`               | Run `git pull`\*                          |
 | `e`               | Show warnings and errors\*                |
+| `b`               | Show what brigade has left\*              |
 | `s`               | Jump to the sous-chef (main agent)\*      |
 | `U`               | Update Pappardelle to the latest release  |
 | `q`               | Quit TUI (leaves spaces running)          |
 | `?`               | Show keyboard shortcuts and status legend |
 
-\*Overridable or disableable in `.pappardelle.yml` or `.pappardelle.local.yml`.
+\*Overridable or disableable in `.pappardelle.yml` or `.pappardelle.local.yml`. `b` needs [`brigade.enabled`](pappardelle-config.md#capacity-in-the-rail).
 
 From any pane in the Pappardelle window, `Option+s` (`M-s`) jumps straight to the `main` space's agent pane (configurable via `sous_chef.key`). Under `backend: rex`, session shortcuts also include `Shift+Option+s` (floating sous-chef overlay), `Option+f` (next space needing attention), `Option+r` (focus rail), and `Option+j` / `Option+k` (cycle spaces).
 

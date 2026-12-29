@@ -19,6 +19,7 @@ import {
 	STATUS_ROWS,
 	agentWindow,
 	agentCountLabel,
+	capacityBoxFits,
 } from './list-view-sizing.ts';
 
 // ============================================================================
@@ -975,4 +976,22 @@ test('a collapsed workspace box counts all its agents, not the rows on screen', 
 	expect(
 		agentCountLabel(3, {scrollOffset: 0, visibleCount: 3, collapsed: true}, 22),
 	).toBe('3 agents');
+});
+
+test('the capacity box gives way when the spaces would lose rows they need', () => {
+	const fits = (paneRows: number, railLines: number, agentRows = 1) =>
+		capacityBoxFits({
+			boxRows: 5,
+			paneRows,
+			bannerHeight: 0,
+			chromeRows: 4,
+			agentRows,
+			railLines,
+		});
+	// The box, the frames, the status row and main take 11 rows.
+	expect([fits(23, 60), fits(22, 60)]).toStrictEqual([true, false]);
+	// A list that fits whole needs no more than its own rows.
+	expect([fits(15, 4), fits(14, 4)]).toStrictEqual([true, false]);
+	// A long list of agents counts as the rows it is cut to.
+	expect(fits(25, 60, 20)).toBe(true);
 });

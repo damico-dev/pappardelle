@@ -229,7 +229,7 @@ let dying: Promise<void> | undefined;
 export async function runTiedProcess(
 	command: string,
 	args: readonly string[],
-	options: Omit<ProcessOptions, 'detached' | 'signal'> = {},
+	options: Omit<ProcessOptions, 'detached'> = {},
 ): Promise<ProcessOutcome> {
 	if (dying) await dying;
 	const abort = new AbortController();
@@ -238,7 +238,9 @@ export async function runTiedProcess(
 		ended: runProcess(command, args, {
 			...options,
 			detached: true,
-			signal: abort.signal,
+			signal: options.signal
+				? AbortSignal.any([abort.signal, options.signal])
+				: abort.signal,
 		}),
 	};
 	if (tiedCalls.size === 0)

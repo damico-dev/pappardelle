@@ -30,6 +30,7 @@ export type CloseSpacePopupProps = {
 export type HelpPopupProps = {
 	customKeybindings: KeybindingConfig[];
 	globalShortcuts?: HelpRow[];
+	hasCapacityView?: boolean;
 	commitSha: string;
 	installedVersion?: string | null;
 	isDevBuild?: boolean;
@@ -61,6 +62,8 @@ export type PopupSpec =
 	| {kind: 'close-space'; props: CloseSpacePopupProps}
 	| {kind: 'help'; props: HelpPopupProps}
 	| {kind: 'errors'; props: ErrorsPopupProps}
+	/** Reads the TUI's capacity feed. */
+	| {kind: 'capacity'}
 	| {kind: 'issue'; props: IssuePopup}
 	| {kind: 'agent-profile'; props: AgentProfileRequest}
 	| {kind: 'prompt'; props: PromptPopupProps};

@@ -23,6 +23,9 @@ export const BOX_FRAME_ROWS = 2;
 /** Rows a native-border host's rail always draws of its own: the repo title and the rail divider. */
 export const NATIVE_CHROME_ROWS = 2;
 
+/** The capacity box's divider on a native-border host. */
+export const NATIVE_CAPACITY_CHROME_ROWS = 1;
+
 /** The status row, or the search row while searching. */
 export const STATUS_ROWS = 1;
 
@@ -170,6 +173,43 @@ export function railWindow(layout: {
 			agentRows,
 			frameRows,
 		}),
+	);
+}
+
+/** The lines the list of spaces keeps before the capacity box is drawn under it. */
+const LINES_BEFORE_CAPACITY = 12;
+
+/** The lines the rail box takes to say that there are no spaces. */
+const NO_SPACES_LINES = 4;
+
+/**
+ * Whether the capacity box, `boxRows` tall with its frame, is drawn at the
+ * bottom of a split rail: only while the list keeps all its lines, or
+ * `LINES_BEFORE_CAPACITY` of them. It counts the status row and the agents'
+ * own rows whatever is on screen, so moving the selection or a message never
+ * makes the box come and go.
+ */
+export function capacityBoxFits(layout: {
+	boxRows: number;
+	paneRows: number;
+	bannerHeight: number;
+	/** Rows of the other boxes' frames, or of a native-border rail's dividers. */
+	chromeRows: number;
+	/** Main and the partner agents, with the partners' children. */
+	agentRows: number;
+	/** Terminal lines of the spaces' rows; 0 for none. */
+	railLines: number;
+}): boolean {
+	const listRows =
+		layout.paneRows -
+		layout.boxRows -
+		layout.bannerHeight -
+		layout.chromeRows -
+		STATUS_ROWS -
+		Math.min(layout.agentRows, COLLAPSED_AGENT_ROWS);
+	return (
+		listRows >=
+		Math.min(layout.railLines || NO_SPACES_LINES, LINES_BEFORE_CAPACITY)
 	);
 }
 

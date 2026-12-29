@@ -101,10 +101,11 @@ export function fakeBrigadeIn(bin: string, given: Given = {}): FakeBrigade {
 	fs.writeFileSync(
 		script,
 		`#!/bin/sh
-call=$(mktemp -d '${calls}/XXXXXX')
+call=$(mktemp -d '${bin}/call-XXXXXX')
 echo "$*" > "$call/args"
 pwd -P > "$call/cwd"
 env > "$call/env"
+mv "$call" '${calls}/'
 ${
 	given.body ??
 	`if [ "$1" = open ]; then

@@ -1,5 +1,6 @@
-import {formatRoom} from './brigade/format.ts';
+import {SHORT_RESET_WIDTH, shortReset} from './brigade/format.ts';
 import type {OfferedAgent} from './brigade/offered.ts';
+import type {Room} from './brigade/room.ts';
 import {parseRosterName, rosterName} from './brigade/roster-name.ts';
 import {rankByFuzzyMatch} from './profile-picker.ts';
 import type {ResolvedAgentProfile} from './resolved-agent-profile.ts';
@@ -43,15 +44,36 @@ export const rosterChoices = (
 
 const ROOM_UNKNOWN = 'room unknown';
 
+/** How wide the rooms are drawn, also before they are known, so what follows them stays put. */
+const ROOM_WIDTH = Math.max(
+	ROOM_UNKNOWN.length,
+	'back '.length + SHORT_RESET_WIDTH,
+);
+
+function roomLabel(room: Room, now: number): string {
+	switch (room.kind) {
+		case 'free':
+		case 'low': {
+			return room.kind;
+		}
+
+		case 'limited': {
+			return room.until === null
+				? 'limited'
+				: `back ${shortReset(room.until, now)}`;
+		}
+
+		case 'unknown': {
+			return ROOM_UNKNOWN;
+		}
+	}
+}
+
 export const roomLabels = (
 	agents: readonly OfferedAgent[],
+	now: number,
 ): ReadonlyMap<string, string> =>
-	new Map(
-		agents.map(({name, room}) => [
-			name,
-			room.kind === 'unknown' ? ROOM_UNKNOWN : formatRoom(room),
-		]),
-	);
+	new Map(agents.map(({name, room}) => [name, roomLabel(room, now)]));
 
 /** The dim text beside a row's name, with the agent's room once it is known. */
 export function choiceDetail(
@@ -60,15 +82,8 @@ export function choiceDetail(
 ): string {
 	if (!roster) return source;
 	const room = rooms ? (rooms.get(name) ?? ROOM_UNKNOWN) : '…';
-	return source ? `${room.padEnd(roomWidth(rooms))} · ${source}` : room;
+	return source ? `${room.padEnd(ROOM_WIDTH)} · ${source}` : room;
 }
-
-/** How wide the rooms are drawn, so what follows them lines up and stays put. */
-const roomWidth = (rooms: ReadonlyMap<string, string> | null): number =>
-	Math.max(
-		ROOM_UNKNOWN.length,
-		...[...(rooms?.values() ?? [])].map(room => room.length),
-	);
 
 /** The agent profile a row stands for, with the effort picked for it. */
 export const chosenName = (

@@ -443,7 +443,12 @@ export default function PromptDialog({
 					? undefined
 					: services.brigade
 							.read()
-							.then(({outcome}) => roomLabels(offeredAgents(agents, outcome)));
+							.then(({outcome}) =>
+								roomLabels(
+									offeredAgents(agents, outcome),
+									services.brigade.now(),
+								),
+							);
 			name = await pickAgentProfileInPopup(
 				services,
 				agentProfileRequest(

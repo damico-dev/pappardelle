@@ -94,6 +94,7 @@ const closed: RailDialogState = {
 	showUpdateConfirm: false,
 	showHelp: false,
 	showErrorDialog: false,
+	showCapacity: false,
 	showConfigMigration: false,
 };
 
@@ -109,6 +110,7 @@ const openDialogs: Array<[string, Partial<RailDialogState>]> = [
 	['update confirm', {showUpdateConfirm: true}],
 	['help', {showHelp: true}],
 	['error', {showErrorDialog: true}],
+	['capacity', {showCapacity: true}],
 	['config migration', {showConfigMigration: true}],
 ];
 

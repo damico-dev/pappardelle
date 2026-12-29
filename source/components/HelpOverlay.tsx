@@ -19,6 +19,7 @@ interface Props {
 	onClose: () => void;
 	customKeybindings?: KeybindingConfig[];
 	globalShortcuts?: HelpRow[];
+	hasCapacityView?: boolean;
 	commitSha: string;
 	installedVersion?: string | null;
 	// When true, the version line is rendered with a `-dev` marker (dev/worktree
@@ -34,6 +35,7 @@ export default function HelpOverlay({
 	onClose,
 	customKeybindings,
 	globalShortcuts,
+	hasCapacityView,
 	commitSha,
 	installedVersion,
 	isDevBuild,
@@ -41,7 +43,9 @@ export default function HelpOverlay({
 	availableHeight,
 }: Props) {
 	const [top, setTop] = useState(0);
-	const rows = buildHelpRows(customKeybindings, globalShortcuts);
+	const rows = buildHelpRows(customKeybindings, globalShortcuts, {
+		hasCapacityView,
+	});
 	const lines = buildHelpLines(rows);
 	const viewHeight =
 		availableHeight === undefined

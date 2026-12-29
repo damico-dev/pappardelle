@@ -8,7 +8,7 @@ import type {SpaceStateDao} from '../../source/space-state.ts';
 import type {Checkout} from '../../source/space-target.ts';
 import {IssueReads} from '../../source/tracker.ts';
 import type {TuiServices} from '../../source/tui-services.tsx';
-import {NO_BRIGADE} from './launch-brigade.ts';
+import {NO_BRIGADE, NO_CAPACITY} from './launch-brigade.ts';
 import {fixedConfig} from './memory-config-source.ts';
 import {readStateSettings} from '../../source/state-env.ts';
 
@@ -20,6 +20,7 @@ export function memoryTuiServices(
 		store: createStore(),
 		config: fixedConfig(),
 		brigade: NO_BRIGADE,
+		capacity: NO_CAPACITY,
 		settings: {state: readStateSettings(process.env)},
 		checkout: {repoName: 'repo', repoRoot: '/project', mainRoot: '/project'},
 		providers,
@@ -49,6 +50,7 @@ export async function fileTuiServices(
 			store,
 		),
 		brigade: NO_BRIGADE,
+		capacity: NO_CAPACITY,
 		settings: {state: readStateSettings(process.env)},
 		checkout,
 		providers,

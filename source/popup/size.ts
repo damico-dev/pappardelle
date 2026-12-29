@@ -25,6 +25,7 @@ export type ClientSize = {cols: number; rows: number};
 export type PopupSize = {width: number; height: number};
 
 const CONFIRM_MAX_WIDTH = 72;
+const CAPACITY_MAX_WIDTH = 90;
 // Border (1 each side) plus paddingX={2} on the dialog Box.
 const HORIZONTAL_CHROME = 6;
 const VERTICAL_PADDING = 2;
@@ -192,11 +193,14 @@ export function popupSize(spec: PopupSpec, client: ClientSize): PopupSize {
 			const {
 				customKeybindings,
 				globalShortcuts,
+				hasCapacityView,
 				commitSha,
 				installedVersion,
 				isDevBuild,
 			} = spec.props;
-			const rows = buildHelpRows(customKeybindings, globalShortcuts);
+			const rows = buildHelpRows(customKeybindings, globalShortcuts, {
+				hasCapacityView,
+			});
 			const shortcutRows = [
 				...rows.fixed,
 				...rows.overridable,
@@ -246,6 +250,14 @@ export function popupSize(spec: PopupSpec, client: ClientSize): PopupSize {
 					width: Math.min(96, Math.floor(client.cols * 0.8)),
 					height: Math.min(20, Math.floor(client.rows * 0.82)),
 				},
+				client,
+			);
+		}
+
+		case 'capacity': {
+			const {width, height} = fraction(client);
+			return clamp(
+				{width: Math.min(CAPACITY_MAX_WIDTH, width), height},
 				client,
 			);
 		}

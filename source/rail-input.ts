@@ -35,6 +35,7 @@ export type RailDialogState = {
 	showUpdateConfirm: boolean;
 	showHelp: boolean;
 	showErrorDialog: boolean;
+	showCapacity: boolean;
 	showConfigMigration: boolean;
 };
 
@@ -50,6 +51,7 @@ export function isRailInputBlocked(state: RailDialogState): boolean {
 		state.showUpdateConfirm ||
 		state.showHelp ||
 		state.showErrorDialog ||
+		state.showCapacity ||
 		state.showConfigMigration
 	);
 }

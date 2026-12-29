@@ -3,6 +3,7 @@ import {useEffect, useState} from 'react';
 import type {LogEntry} from '../logger.ts';
 import type {PopupActions, PopupSpec} from '../popup/spec.ts';
 import AgentProfilePicker from './AgentProfilePicker.tsx';
+import CapacityView from './CapacityView.tsx';
 import CloseSpaceDialog from './CloseSpaceDialog.tsx';
 import ConfirmDialog from './ConfirmDialog.tsx';
 import ErrorDialog from './ErrorDialog.tsx';
@@ -74,6 +75,16 @@ export default function PopupRoot({spec, actions, width, height}: Props) {
 						onClear={() => {
 							void actions.clearErrors();
 						}}
+					/>
+				);
+			}
+
+			case 'capacity': {
+				return (
+					<CapacityView
+						width={width}
+						height={height}
+						onClose={actions.cancel}
 					/>
 				);
 			}

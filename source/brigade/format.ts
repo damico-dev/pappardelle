@@ -29,19 +29,49 @@ const localTime = new Intl.DateTimeFormat('en-US', {
 	hourCycle: 'h23',
 });
 
-/** A reset in local time: `Wed Dec 30 02:00`. Built from its parts, since macOS writes `at` before the time. */
+/** The parts of a local time by name, since macOS writes `at` before the time. */
+const partsOf = (at: number) =>
+	new Map(localTime.formatToParts(at).map(({type, value}) => [type, value]));
+
+/** A reset in local time: `Wed Dec 30 02:00`. */
 export function formatReset(at: number): string {
-	const part = new Map(
-		localTime.formatToParts(at).map(({type, value}) => [type, value]),
-	);
+	const part = partsOf(at);
 	return `${part.get('weekday')} ${part.get('month')} ${part.get('day')} ${part.get('hour')}:${part.get('minute')}`;
 }
 
-/** Rounded down, so it reads 80% only for a low window and 100% only for one used up. */
-export function formatUsed(used: number): string {
-	// brigade gives four places; the inner rounding undoes 0.57 * 100 = 56.99….
-	return `${Math.floor(Math.round(used * 10_000) / 100)}% used`;
+const DAY_MS = DAY * 60_000;
+
+/** The widest `shortReset` is. */
+export const SHORT_RESET_WIDTH = 'Wed 02:00'.length;
+
+/** A reset where there is little room: `14:20` today, `Wed 02:00` within the week, `Jan 12` after it. */
+export function shortReset(at: number, now: number): string {
+	const part = partsOf(at);
+	const time = `${part.get('hour')}:${part.get('minute')}`;
+	if (new Date(at).toDateString() === new Date(now).toDateString()) return time;
+	// A weekday a full week away would read as today's.
+	return Math.abs(at - now) < 6 * DAY_MS
+		? `${part.get('weekday')} ${time}`
+		: `${part.get('month')} ${part.get('day')}`;
 }
+
+/** How long ago, or for how long: `<1m`, `45m`, `3h`, `2d`. */
+export function formatSpan(ms: number): string {
+	const minutes = Math.floor(ms / 60_000);
+	if (minutes < 1) return '<1m';
+	if (minutes < HOUR) return `${minutes}m`;
+	return minutes < DAY
+		? `${Math.floor(minutes / HOUR)}h`
+		: `${Math.floor(minutes / DAY)}d`;
+}
+
+/** Rounded down, so it reads 80% only for a low window and 100% only for one used up. */
+export function formatShare(used: number): string {
+	// brigade gives four places; the inner rounding undoes 0.57 * 100 = 56.99….
+	return `${Math.floor(Math.round(used * 10_000) / 100)}%`;
+}
+
+export const formatUsed = (used: number): string => `${formatShare(used)} used`;
 
 const WHY_UNKNOWN: Record<UnknownRoom, string> = {
 	off: 'brigade is off',
@@ -109,7 +139,8 @@ export function formatCapacity(
 	].join('\n');
 }
 
-const oneLine = (text: string): string => text.replaceAll(/\s+/g, ' ').trim();
+export const oneLine = (text: string): string =>
+	text.replaceAll(/\s+/g, ' ').trim();
 
 function accountLines(account: BrigadeAccount, now: number): string[] {
 	const {name, quotasReadAt, quotas, limits, serving} = account;
