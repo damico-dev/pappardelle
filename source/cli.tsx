@@ -960,7 +960,7 @@ async function main(): Promise<number> {
 
 		// Normalize issue identifiers (supports bare numbers like '400')
 		const repository = await repoConfig();
-		await readNeededRoster(repository);
+		await readNeededRoster(repository, {wanted: cli.flags.agentProfile});
 		const {load} = repository.current();
 		if (load.kind === 'invalid') {
 			console.error(formatConfigErrors(load.errors));

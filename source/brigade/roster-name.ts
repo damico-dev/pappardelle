@@ -1,7 +1,7 @@
 // The name a config or a picker gives an agent of brigade's roster: `opus` at
 // its default effort, or `opus:high`.
 
-import type {RosterAgent} from './roster.ts';
+import type {RosterAgent, RosterRoute} from './roster.ts';
 
 export type RosterName = {agent: string; effort: string | null};
 
@@ -16,9 +16,11 @@ export function parseRosterName(name: string): RosterName | undefined {
 }
 
 /** The efforts an agent takes on any of its accounts. */
-export const effortsOf = ({routes}: Pick<RosterAgent, 'routes'>): string[] => [
-	...new Set(routes.flatMap(({efforts}) => efforts)),
-];
+export const effortsOf = ({
+	routes,
+}: {
+	routes: ReadonlyArray<Pick<RosterRoute, 'efforts'>>;
+}): string[] => [...new Set(routes.flatMap(({efforts}) => efforts))];
 
 /** Why `name` is no agent of the roster, or undefined when it is one. Before a first read any well-formed name may be. */
 export function rosterNameProblem(

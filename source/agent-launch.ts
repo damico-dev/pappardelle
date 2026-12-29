@@ -789,11 +789,12 @@ export async function agentStart(
 		// The roster agent of the same name may have left its conversation on
 		// another account.
 		const before = stored?.rosterLaunch(profile.name);
+		const isElsewhere = before !== undefined && !before.sharesAccount;
 		return {
 			kind: 'start',
-			profile,
+			profile: isElsewhere ? {...profile, resumeArgs: undefined} : profile,
 			record: undefined,
-			sessionId: before && !before.sharesAccount ? undefined : sessionId,
+			sessionId: isElsewhere ? undefined : sessionId,
 			warnings: [],
 		};
 	}

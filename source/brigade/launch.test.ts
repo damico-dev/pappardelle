@@ -223,6 +223,19 @@ test('a roster agent picked by name launches on the kept roster when brigade ans
 		reason: 'timed out',
 		timedOut: true,
 	});
+	// Whatever else is slow, one that says it has no open can't launch.
+	expect(
+		await start('mine', {
+			brigade: failing(
+				{kind: 'unreadable', reason: 'timed out', timedOut: true},
+				'no',
+			),
+		}),
+	).toMatchObject({
+		kind: 'start',
+		profile: {name: 'opus', command: 'claude'},
+		warnings: [expect.stringContaining('no "open" command')],
+	});
 	for (const [brigade, warnings] of [
 		[broken, [expect.stringContaining('bad roster')]],
 		[late, []],
@@ -264,6 +277,22 @@ test('an effort brigade takes no more gives way to the default', async () => {
 	expect(started).toMatchObject({
 		profile: {roster: {effort: null}},
 		warnings: [expect.stringContaining('takes no effort "high"')],
+	});
+	// A space stays with its conversation, whatever another account takes.
+	const record = {account: 'claude', from: null, sharesAccount: false};
+	expect(
+		await start('opus:high', {
+			agents: rosterAgents(...TWO),
+			brigade: answeringBrigade(
+				brigadeAgents({opus: {efforts: ['low']}}, TWO[1]),
+			),
+			recorded: record,
+			stores: stored({'opus:high': record}, {'opus:high': 'session'}),
+		}),
+	).toMatchObject({
+		profile: {roster: {effort: null}},
+		record,
+		sessionId: 'session',
 	});
 });
 
@@ -356,13 +385,23 @@ test('a config that names an agent newer than the kept roster loads once brigade
 	const older = rosterAgents().filter(({name}) => name !== 'sol');
 	const stale = await opened('kept', {agentProfile: 'sol:high', agents: older});
 	expect(stale.config.current().load.kind).toBe('invalid');
-	const read = readNeededRoster(stale.config, stale);
+	const read = readNeededRoster(stale.config, {brigade: stale});
 	stale.answer();
 	await read;
 	expect(stale.config.current().load.kind).toBe('valid');
 	// Nothing stands in the way now, so a launch reads no more than its own.
-	await readNeededRoster(stale.config, stale);
+	await readNeededRoster(stale.config, {brigade: stale});
 	expect(stale.reads.count).toBe(1);
+	// Unless it is asked for an agent the kept roster doesn't have either.
+	await readNeededRoster(stale.config, {brigade: stale, wanted: 'opus:low'});
+	expect(stale.reads.count).toBe(1);
+	const again = readNeededRoster(stale.config, {
+		brigade: stale,
+		wanted: 'newer',
+	});
+	stale.answer();
+	await again;
+	expect(stale.reads.count).toBe(2);
 });
 
 test('turning brigade on in a running TUI reads its roster', async () => {

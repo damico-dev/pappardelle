@@ -789,11 +789,11 @@ test('an old profile takes no conversation its name left on another account', as
 			deps,
 		);
 		if (prepared.kind !== 'prepared') throw new Error(prepared.kind);
-		return prepared.launch.command.includes('abc');
+		return /--resume \S+|--continue/.exec(prepared.launch.command)?.[0];
 	};
 
-	expect(await sessionOf(true)).toBe(true);
-	expect(await sessionOf(false)).toBe(false);
+	expect(await sessionOf(true)).toBe('--resume abc');
+	expect(await sessionOf(false)).toBeUndefined();
 });
 
 test('a role opens on the prompt of the harness brigade starts', async () => {

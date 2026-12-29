@@ -1,7 +1,7 @@
 // Starting a space on an agent of brigade's roster: the account it starts on,
 // and what it launches on instead when brigade can't be read.
 
-import {getDefaultHomeConfigDir} from '../config.ts';
+import {checkAgentProfile, getDefaultHomeConfigDir} from '../config.ts';
 import type {ConfigRepository, ConfigSnapshot} from '../config-repository.ts';
 import type {ResolvedAgentProfile} from '../resolved-agent-profile.ts';
 import {openBrigade} from './cli.ts';
@@ -69,8 +69,11 @@ export const launchBrigade = (
 	};
 };
 
-/** Whether the kept roster may be what stands in the way of a launch, so it is read again first. */
-const needsRoster = ({roster, load}: ConfigSnapshot): boolean => {
+/** Whether the kept roster may be what stands in the way of a launch, on `wanted` where one is asked for, so it is read again first. */
+const needsRoster = (
+	{roster, load}: ConfigSnapshot,
+	wanted?: string,
+): boolean => {
 	switch (roster.kind) {
 		case 'off': {
 			return false;
@@ -81,9 +84,14 @@ const needsRoster = ({roster, load}: ConfigSnapshot): boolean => {
 			return true;
 		}
 
-		// The config may name an agent that brigade has only now.
+		// The name in the way may be of an agent that brigade has only now.
 		case 'kept': {
-			return load.kind === 'invalid';
+			return (
+				load.kind === 'invalid' ||
+				(load.kind === 'valid' &&
+					wanted !== undefined &&
+					checkAgentProfile(load.config, wanted).kind === 'unknown')
+			);
 		}
 	}
 };
@@ -91,9 +99,12 @@ const needsRoster = ({roster, load}: ConfigSnapshot): boolean => {
 /** Reads brigade's roster again where the kept one doesn't do, before a launch or a look at a name. */
 export async function readNeededRoster(
 	config: Pick<ConfigRepository, 'current' | 'refresh'>,
-	brigade: Pick<LaunchBrigade, 'read'> = launchBrigade(config),
+	{
+		wanted,
+		brigade = launchBrigade(config),
+	}: {wanted?: string; brigade?: Pick<LaunchBrigade, 'read'>} = {},
 ): Promise<void> {
-	if (!needsRoster(config.current())) return;
+	if (!needsRoster(config.current(), wanted)) return;
 	await brigade.read();
 	await config.refresh();
 }
@@ -187,14 +198,18 @@ function withRoutesOf(
 		: undefined;
 }
 
-/** The launch at its agent's default where no account takes the effort. */
-function withTakenEffort(launch: RosterLaunch): {
-	launch: RosterLaunch;
-	refused: string | undefined;
-} {
-	return launch.effort !== null && routesFor(launch).length === 0
-		? {launch: {...launch, effort: null}, refused: launch.effort}
-		: {launch, refused: launch.from?.refusedEffort};
+/** The launch at its agent's default where the account it has to run on, or every account, doesn't take the effort. */
+function withTakenEffort(
+	launch: RosterLaunch,
+	known: string | undefined,
+): {launch: RosterLaunch; refused: string | undefined} {
+	const {effort, agent} = launch;
+	if (effort === null) return {launch, refused: launch.from?.refusedEffort};
+	const routes = routesFor(launch);
+	const isOn = ({account}: {account: string}) => account === known;
+	return routes.length === 0 || (agent.routes.some(isOn) && !routes.some(isOn))
+		? {launch: {...launch, effort: null}, refused: effort}
+		: {launch, refused: undefined};
 }
 
 /**
@@ -217,10 +232,10 @@ export async function startOnRoster(
 	// Undefined where the conversation is on another account than the profile's.
 	const old = before === undefined || before.sharesAccount ? from : undefined;
 	const why =
-		outcome.kind === 'unreadable' && outcome.timedOut
-			? undefined
-			: open === 'no'
-				? 'the installed brigade has no "open" command; update it'
+		open === 'no'
+			? 'the installed brigade has no "open" command; update it'
+			: outcome.kind === 'unreadable' && outcome.timedOut
+				? undefined
 				: unreadable(outcome);
 	if (why !== undefined) {
 		if (old) return withoutBrigade(name, old, stored, why);
@@ -235,8 +250,8 @@ export async function startOnRoster(
 
 	if (current.agent.routes.length === 0)
 		return failed('brigade took too long to answer');
-	const {launch, refused} = withTakenEffort(current);
 	const known = roster.account ?? before?.account;
+	const {launch, refused} = withTakenEffort(current, known);
 	// The conversation of the profile it stands for, or of one that had its
 	// name before brigade was on, which ran on the harness's own login.
 	const earlier = from

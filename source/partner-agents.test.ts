@@ -362,6 +362,7 @@ test("a partner on brigade's roster restarts when the flags its harness gets cha
 		await onRoster('claude: {dangerously_skip_permissions: true}'),
 	).not.toBe(base);
 	expect(await onRoster('workspace_aware_agents: true')).not.toBe(base);
+	expect(await onRoster("claude: {extra_args: ['--chrome']}")).not.toBe(base);
 	expect(await onRoster('watchlist: {}')).toBe(base);
 });
 

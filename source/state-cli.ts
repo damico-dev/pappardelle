@@ -85,10 +85,10 @@ function usage(message: string): number {
 }
 
 /** idow's config for a launch, with brigade's roster read first where the kept one won't do. */
-async function idowLaunchConfig(paths: ConfigPaths) {
+async function idowLaunchConfig(paths: ConfigPaths, wanted?: string) {
 	const repository = await openConfig(fileConfigSource({paths}));
 	const brigade = launchBrigade(repository);
-	await readNeededRoster(repository, brigade);
+	await readNeededRoster(repository, {brigade, wanted});
 	return {brigade, snapshot: repository.current()};
 }
 
@@ -328,7 +328,7 @@ const verbs: Record<string, Verb> = {
 			return usage(
 				'check-agent-profile needs --project-root <dir>, --main-root <dir> and one agent profile name',
 			);
-		const {snapshot} = await idowLaunchConfig(paths);
+		const {snapshot} = await idowLaunchConfig(paths, name);
 		const check = checkAgentProfile(requireConfig(snapshot), name);
 		if (check.kind === 'known') return 0;
 		console.error(check.message);
@@ -474,7 +474,7 @@ const verbs: Record<string, Verb> = {
 			return usage(
 				'check-config needs --project-root <dir> and --main-root <dir>',
 			);
-		const snapshot = await idowConfig(paths);
+		const {snapshot} = await idowLaunchConfig(paths);
 		if (!configExists(snapshot)) {
 			console.error(missingConfigMessage(paths.projectDir!));
 			return 1;

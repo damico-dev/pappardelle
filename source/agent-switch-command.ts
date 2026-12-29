@@ -177,7 +177,7 @@ async function runningOn(
 
 	return {
 		kind: 'undefined',
-		reason: `${key} runs on ${name}, which is no longer defined`,
+		reason: `${key} runs on ${found.reason}`,
 	};
 }
 
@@ -244,7 +244,10 @@ export async function requestSwitch(
 		return refused(
 			`${key} is a partner agent; change its agent_profile under agents:`,
 		);
-	await readNeededRoster(deps.config, deps.brigade);
+	await readNeededRoster(deps.config, {
+		wanted: askedFor,
+		brigade: deps.brigade,
+	});
 	const {load} = deps.config.current();
 	if (load.kind !== 'valid')
 		return refused(
@@ -319,6 +322,9 @@ export async function requestSwitch(
 	const chosen = await switchTarget(key, wanted.profile, deps);
 	if (chosen.kind === 'undefined') return refused(chosen.reason);
 	const target = chosen.profile;
+	// Without brigade it may start as the profile it stands for.
+	if (!commandFound(target))
+		return refused(`${agentProfile}'s command is not installed`);
 	const id = crypto.randomUUID().slice(0, 8);
 	const begun = await daos.agentSwitches.begin({
 		id,

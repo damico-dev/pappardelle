@@ -13,6 +13,7 @@ import type {
 } from './port.ts';
 import {matchProfile, type ProfileMatch} from './profile-match.ts';
 import {roomOf, type Room} from './room.ts';
+import {effortsOf} from './roster-name.ts';
 
 export type ProfileRoom = {
 	profile: string;
@@ -77,10 +78,16 @@ function roomOfMatch(
 
 		case 'agent': {
 			const {effort} = match;
-			const isTaken =
-				effort !== null &&
-				match.agent.routes.some(({efforts}) => efforts.includes(effort));
-			const stands = {agent: match.agent.name, effort: isTaken ? effort : null};
+			const harnesses = new Set(match.routes.map(({harness}) => harness));
+			const taken = effortsOf({
+				routes: match.agent.routes.filter(({harness}) =>
+					harnesses.has(harness),
+				),
+			});
+			const stands = {
+				agent: match.agent.name,
+				effort: effort !== null && taken.includes(effort) ? effort : null,
+			};
 			const [route, ...others] = match.routes;
 			if (!route || others.length > 0)
 				return {...stands, room: {kind: 'unknown', why: 'ambiguous'}};

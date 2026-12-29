@@ -87,7 +87,7 @@ const MODEL_OR_EFFORT = /^(?:--model|--effort|-m)(?:=|$)/;
 const CODEX_CONFIG = /^(?:-c|--config)(?:=|$)/;
 
 /** A profile's args without the flags brigade passes itself, which codex refuses twice. */
-function argsWithoutModel(command: string, args: string): string {
+function argsWithoutModel(harness: string, args: string): string {
 	const given = args.match(ARGUMENT) ?? [];
 	// One the shell can't read either is its to refuse.
 	if (given.join('') !== args.trimEnd()) return args;
@@ -98,9 +98,9 @@ function argsWithoutModel(command: string, args: string): string {
 		const value = takesNext ? (given[at + 1] ?? '') : flag;
 		const passed =
 			MODEL_OR_EFFORT.test(flag) ||
-			(isCodexCommand(command) &&
+			(isCodexCommand(harness) &&
 				CODEX_CONFIG.test(flag) &&
-				value.includes('model_reasoning_effort'));
+				/model_reasoning_effort\s*=/.test(value));
 		if (!passed) kept.push(given[at]!);
 		else if (takesNext) at++;
 	}
@@ -117,7 +117,7 @@ export function rosterProfile(
 	const harness = routeOf(roster)?.harness;
 	const {definition} = from ?? {};
 	const own = definition
-		? argsWithoutModel(definition.command, definition.args ?? '')
+		? argsWithoutModel(harness ?? definition.command, definition.args ?? '')
 		: '';
 	const profile = resolveAgentProfile(name, {
 		// Before a first read nothing says which harness the agent runs on.

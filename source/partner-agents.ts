@@ -279,6 +279,7 @@ function launchKeyProfile(
 		args: AgentArgs | undefined;
 		skipPermissions: boolean;
 		rules: boolean;
+		extraArgs: readonly string[];
 	};
 } {
 	const profile = partnerAgentProfile(config, agent);
@@ -294,6 +295,7 @@ function launchKeyProfile(
 			args: config.agent_args,
 			skipPermissions: getDangerouslySkipPermissions(config),
 			rules: workspaceAwareAgents(config),
+			extraArgs: roster.settings.extraArgs,
 		},
 	};
 }

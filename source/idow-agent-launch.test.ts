@@ -950,3 +950,26 @@ test("idow opens a space on the agent of brigade's roster its profile stands for
 	});
 	expect(output).toContain('bad roster');
 });
+
+test('idow opens a space on an agent that brigade has only since its roster was kept', async () => {
+	const fixture = setup();
+	const brigade = fakeBrigadeIn(fixture.bin);
+	const configure = (agentProfile: string) => {
+		fs.writeFileSync(
+			path.join(fixture.main, '.pappardelle.local.yml'),
+			stringify({brigade: {enabled: true}, agent_profile: agentProfile}),
+		);
+		const kept = path.join(fixture.home, '.pappardelle/brigade-roster.json');
+		fs.mkdirSync(path.dirname(kept), {recursive: true});
+		fs.writeFileSync(kept, JSON.stringify({open: true, agents: []}));
+	};
+
+	const start = `'${brigade.path}' open opus --account claude --effort high --`;
+	configure('opus:high');
+	await fixture.run();
+	expect(fs.readFileSync(fixture.launchArgs, 'utf8')).toContain(start);
+	configure('claude');
+	fs.rmSync(fixture.launchArgs);
+	await fixture.run({agentProfile: 'opus:high'});
+	expect(fs.readFileSync(fixture.launchArgs, 'utf8')).toContain(start);
+});

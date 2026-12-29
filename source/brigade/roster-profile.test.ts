@@ -68,10 +68,14 @@ agent_args:
     --yolo
 agent_profiles:
   quoted: {command: claude, model: opus, args: "--append-system-prompt 'say --model twice' --model=old --chrome"}
+  wrapper: {command: sol, args: '-c model_reasoning_effort=low -c notes=model_reasoning_effort.md --yolo'}
 `);
 	expect(getNamedAgentProfile(config, 'sol').args).toBe('--yolo');
 	expect(getNamedAgentProfile(config, 'quoted').args).toBe(
 		"--append-system-prompt 'say --model twice' --chrome",
+	);
+	expect(getNamedAgentProfile(config, 'wrapper').args).toBe(
+		'-c notes=model_reasoning_effort.md --yolo',
 	);
 });
 
