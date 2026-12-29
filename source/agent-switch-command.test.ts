@@ -215,6 +215,11 @@ test('a switch hands over the conversation a roster agent shares with the profil
 			roster: {account: 'claude', from: 'mine', sharesAccount: true},
 		},
 	});
+	for (const agentProfile of ['opus', 'mine'])
+		expect(await ask({agentProfile})).toStrictEqual({
+			kind: 'refused',
+			reason: "STA-1 already runs on opus, brigade's agent for mine",
+		});
 	expect(await ask({agentProfile: 'plain'})).toMatchObject({kind: 'started'});
 	expect(daos.agentSwitches.get(started[0]!)?.from).toMatchObject({
 		agentProfile: 'opus',

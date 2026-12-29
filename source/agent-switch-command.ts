@@ -270,10 +270,16 @@ export async function requestSwitch(
 	const wanted = definitions.named(key, askedFor);
 	if (wanted.kind === 'undefined') return refused(wanted.reason);
 	const agentProfile = wanted.profile.name;
+	const standsInFor =
+		askedFor === agentProfile
+			? daos.spaceState.rosterLaunches(key).get(agentProfile)?.from
+			: askedFor;
 	const already = () =>
 		reopen
 			? ({kind: 'no-handoff', reason: null} as const)
-			: refused(`${key} already runs on ${agentProfile}`);
+			: refused(
+					`${key} already runs on ${agentProfile}${standsInFor ? `, brigade's agent for ${standsInFor}` : ''}`,
+				);
 	const lastRun = lastRunAgentProfile(key, daos);
 	if (reopen && lastRun.kind === 'none') return already();
 	if (lastRun.kind === 'last-run' && lastRun.name === agentProfile)
