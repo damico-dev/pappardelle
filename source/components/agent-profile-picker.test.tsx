@@ -59,7 +59,7 @@ test('a roster agent is chosen at the effort the arrows left it on, with its roo
 	await promise;
 	await view.stdin.write('\u001B[C');
 	await view.renderOnce();
-	expect(row()).toMatch(/opus:high\s+free · standard · code/);
+	expect(row()).toMatch(/opus:high\s+free\s+· standard · code/);
 	await view.stdin.write('\r');
 	expect(chosen).toStrictEqual(['opus:high']);
 	await view.unmount();

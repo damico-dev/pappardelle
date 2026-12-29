@@ -222,6 +222,31 @@ test('a switch hands over the conversation a roster agent shares with the profil
 	});
 });
 
+test('a switch to an agent brigade may refuse to start leaves the old one running', async () => {
+	const {ask, daos, deps, started} = await space({
+		on: await rosterConfig(
+			'profiles: {}\nagent_profiles: {plain: {command: codex}}',
+			undefined,
+			process.execPath,
+		),
+	});
+	await daos.spaceState.write('STA-1', {
+		agentProfile: {name: 'plain', isClaude: false},
+	});
+	deps.brigade = {
+		...deps.brigade,
+		read: async () => ({
+			outcome: {kind: 'unreadable', reason: 'bad roster'},
+			open: 'unknown',
+		}),
+	};
+	expect(await ask({agentProfile: 'opus'})).toStrictEqual({
+		kind: 'refused',
+		reason: "opus can't start: bad roster",
+	});
+	expect(started).toStrictEqual([]);
+});
+
 test('a switch whose process does not start is over at once', async () => {
 	const {deps, daos, ask} = await space();
 	deps.spawnRunner = () => 'no such file';

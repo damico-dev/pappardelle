@@ -2,6 +2,7 @@ import {formatRoom} from './brigade/format.ts';
 import type {OfferedAgent} from './brigade/offered.ts';
 import {parseRosterName, rosterName} from './brigade/roster-name.ts';
 import {rankByFuzzyMatch} from './profile-picker.ts';
+import type {ResolvedAgentProfile} from './resolved-agent-profile.ts';
 import {POPUP_WIDTH_METHOD} from './text-measure.ts';
 import {truncateToWidth} from './truncate-to-width.ts';
 
@@ -40,13 +41,15 @@ export const rosterChoices = (
 		roster: {efforts},
 	}));
 
+const ROOM_UNKNOWN = 'room unknown';
+
 export const roomLabels = (
 	agents: readonly OfferedAgent[],
 ): ReadonlyMap<string, string> =>
 	new Map(
 		agents.map(({name, room}) => [
 			name,
-			room.kind === 'unknown' ? 'room unknown' : formatRoom(room),
+			room.kind === 'unknown' ? ROOM_UNKNOWN : formatRoom(room),
 		]),
 	);
 
@@ -56,9 +59,16 @@ export function choiceDetail(
 	rooms: ReadonlyMap<string, string> | null,
 ): string {
 	if (!roster) return source;
-	const room = rooms ? (rooms.get(name) ?? 'room unknown') : '…';
-	return source ? `${room} · ${source}` : room;
+	const room = rooms ? (rooms.get(name) ?? ROOM_UNKNOWN) : '…';
+	return source ? `${room.padEnd(roomWidth(rooms))} · ${source}` : room;
 }
+
+/** How wide the rooms are drawn, so what follows them lines up and stays put. */
+const roomWidth = (rooms: ReadonlyMap<string, string> | null): number =>
+	Math.max(
+		ROOM_UNKNOWN.length,
+		...[...(rooms?.values() ?? [])].map(room => room.length),
+	);
 
 /** The agent profile a row stands for, with the effort picked for it. */
 export const chosenName = (
@@ -148,6 +158,16 @@ export function withAgentProfilePick(
 	const {[key]: _previous, ...rest} = picks;
 	return name === '' ? rest : {...rest, [key]: name};
 }
+
+/**
+ * What a pick launches. The profile's own agent goes by its name in the config,
+ * which has the env and args of its launch.
+ */
+export const pickedAgentProfile = (
+	picked: string,
+	own: Pick<ResolvedAgentProfile, 'name' | 'roster'> | undefined,
+): string =>
+	picked === own?.name ? (own.roster?.from?.profile.name ?? picked) : picked;
 
 /**
  * Rows of the picker besides the options: border, title and its margin, hint

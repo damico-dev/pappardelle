@@ -9,11 +9,14 @@ import {
 	cutAgentProfileName,
 	filterAgentProfiles,
 	openingEfforts,
+	pickedAgentProfile,
 	rosterChoices,
 	withAgentProfilePick,
 	withEffortStep,
 	type AgentProfileChoice,
 } from './agent-profile-picker.ts';
+import {rosterConfig} from '../test/helpers/roster.ts';
+import {getNamedAgentProfile} from './config.ts';
 import {displayWidth} from './text-measure.ts';
 
 test('the picker is as tall as its list until the list scrolls', () => {
@@ -143,11 +146,23 @@ test("the list opens on the picked agent at its effort, else on the profile's ow
 	expect(opened('opus')).toStrictEqual({});
 });
 
+test("a pick of the profile's own agent keeps the env and args the config gives it", async () => {
+	const own = getNamedAgentProfile(
+		await rosterConfig(
+			'profiles: {}\nagent_profiles: {mine: {command: claude, model: opus, effort: high}}',
+		),
+		'mine',
+	);
+	expect(pickedAgentProfile('opus:high', own)).toBe('mine');
+	expect(pickedAgentProfile('opus:low', own)).toBe('opus:low');
+	expect(pickedAgentProfile('opus:high', undefined)).toBe('opus:high');
+});
+
 test("a roster agent's row says its room once brigade has answered", () => {
 	const [opus, fast] = ROSTER as [AgentProfileChoice, AgentProfileChoice];
-	expect(choiceDetail(opus, null)).toBe('… · standard · code');
+	expect(choiceDetail(opus, null)).toBe('…            · standard · code');
 	expect(choiceDetail(opus, new Map([['opus', 'low']]))).toBe(
-		'low · standard · code',
+		'low          · standard · code',
 	);
 	expect(choiceDetail(fast, new Map())).toBe('room unknown');
 });

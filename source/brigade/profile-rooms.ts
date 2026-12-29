@@ -76,7 +76,11 @@ function roomOfMatch(
 		}
 
 		case 'agent': {
-			const stands = {agent: match.agent.name, effort: match.effort};
+			const {effort} = match;
+			const isTaken =
+				effort !== null &&
+				match.agent.routes.some(({efforts}) => efforts.includes(effort));
+			const stands = {agent: match.agent.name, effort: isTaken ? effort : null};
 			const [route, ...others] = match.routes;
 			if (!route || others.length > 0)
 				return {...stands, room: {kind: 'unknown', why: 'ambiguous'}};

@@ -7,6 +7,7 @@ import {
 	getNamedAgentProfile,
 	getSpaceAgentProfile,
 	recordedAgentProfile,
+	whyUndefined,
 	type ResolvedAgentProfile,
 } from './config.ts';
 import type {ConfigRepository} from './config-repository.ts';
@@ -56,14 +57,18 @@ export function configLaunchDefinitions(
 		recorded(key, name) {
 			const {config} = repository.current();
 			if (!config) return none;
+			const roster = spaceState.rosterLaunches(key).get(name);
 			const profile = recordedAgentProfile(
 				config,
-				{name, roster: spaceState.rosterLaunches(key).get(name)},
+				{name, roster},
 				launchedFor(key),
 			);
 			return profile
 				? {kind: 'defined', profile}
-				: {kind: 'undefined', reason: `${name} is no longer defined`};
+				: {
+						kind: 'undefined',
+						reason: `${name}, ${whyUndefined(config, roster)}`,
+					};
 		},
 		configured(key) {
 			const {config} = repository.current();

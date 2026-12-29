@@ -20,12 +20,13 @@ export const rosterAgents = (...given: ReportArgs): RosterAgent[] =>
 export const rosterConfig = async (
 	yaml: string,
 	agents: RosterAgent[] | null = rosterAgents(),
+	brigade = '/bin/brigade',
 ): Promise<PappardelleConfig> =>
 	requireConfig(
 		await readConfigOnce(
 			memoryConfigSource({
 				project: `version: 1\nbrigade: {enabled: true}\n${yaml}`,
-				brigade: {kind: 'installed', path: '/bin/brigade'},
+				brigade: {kind: 'installed', path: brigade},
 				roster: agents ? {kind: 'kept', agents} : {kind: 'none'},
 			}),
 		),

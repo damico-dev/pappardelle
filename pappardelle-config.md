@@ -1005,13 +1005,14 @@ You can turn the switch on before you change anything else. A name in `agent_pro
 What brigade changes for a space:
 
 - A space opened before the switch stays on its agent profile until you [switch it](docs/agents-and-mcp.md#switching-a-space-to-another-agent). The main space and [partner agents](#partner-agents) follow the config at their next start, and keep their conversation when the config still gives them the old profile's name and its roster agent runs on the same account. Give them another name, a roster agent's too, and they start fresh
+- Take a profile out of `agent_profiles` once no space runs on it. A space whose profile is gone starts fresh on the configured agent, with a warning, unless the roster has an agent of the same name: then it goes on there with its conversation
 - A new space starts on the agent's first account with room, in the roster's order, and stays on it: its conversation is there. When there is a choice and a reading is over 10 minutes old, brigade is asked for a fresh one first, for up to 10 seconds
 - `agent_args` gives the arguments for every agent brigade runs in `claude`, `codex` or `agy`; the `args` of a profile go in their place. Don't repeat a flag the roster's own `args` in brigade set: Codex refuses to start on some flags given twice
 - When brigade fails, or no longer has the agent, a profile that stands for an agent launches as itself, with a warning, unless its conversation is on another account. An agent named directly launches on the roster as last read, and so does any agent when brigade only takes too long
 - A pane doesn't bring such an agent back from its own [resume record](#session-resume), which doesn't name the account. Pappardelle resumes the conversation through brigade
 - On an account with a home of its own (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) only brigade knows where that is. Claude asks to trust a new worktree there, and the recap, a handoff made from its transcript and messages through Codex's daemon aren't available
 
-A name is checked against the roster brigade gave last, kept in `~/.pappardelle/brigade-roster.json`: one it doesn't have is a config error that names those it does. The TUI reads it again when it starts, and each launch and the popup do too.
+A name is checked against the roster brigade gave last, kept in `~/.pappardelle/brigade-roster.json`: one it doesn't have is a config error that names those it does. The TUI reads it again when it starts and when you turn the switch on, and each launch and the popup do too.
 
 #### Room
 

@@ -12,6 +12,7 @@ import {
 	STALE_AFTER_MS,
 } from './limits.ts';
 import type {BrigadeOutcome, BrigadeRoute, CapacityReading} from './port.ts';
+import {isOwnLogin} from './profile-match.ts';
 import {preferredRoute, roomOf, type Room} from './room.ts';
 import {
 	onAccount,
@@ -46,6 +47,8 @@ export type RosterStart =
 			record: RosterRecord | undefined;
 			sessionId: string | undefined;
 			warnings: string[];
+			/** Why brigade can't be read, for a launch from the kept roster, which `brigade open` may refuse too. */
+			unread?: string;
 	  }
 	| {kind: 'failed'; reason: string};
 
@@ -234,12 +237,15 @@ export async function startOnRoster(
 		return failed('brigade took too long to answer');
 	const {launch, refused} = withTakenEffort(current);
 	const known = roster.account ?? before?.account;
+	// The conversation of the profile it stands for, or of one that had its
+	// name before brigade was on, which ran on the harness's own login.
+	const earlier = from
+		? {name: from.profile.name, account: from.account}
+		: {name, account: launch.agent.routes.find(isOwnLogin)?.account ?? null};
 	const chosen = await accountOf(launch, {
 		known,
 		carried:
-			from && stored.sessionId(from.profile.name) !== undefined
-				? from.account
-				: null,
+			stored.sessionId(earlier.name) === undefined ? null : earlier.account,
 		outcome,
 		brigade,
 	});
@@ -249,6 +255,9 @@ export async function startOnRoster(
 		);
 	const {account} = chosen;
 	const warnings = [
+		...(why === undefined
+			? []
+			: [`${name} starts on brigade's roster as last read: ${why}`]),
 		...(refused === undefined
 			? []
 			: [
@@ -268,10 +277,11 @@ export async function startOnRoster(
 		sessionId:
 			account === known
 				? stored.sessionId(name)
-				: known === undefined && sharesAccount
-					? stored.sessionId(from.profile.name)
+				: known === undefined && account === earlier.account
+					? stored.sessionId(earlier.name)
 					: undefined,
 		warnings,
+		...(why !== undefined && {unread: why}),
 	};
 }
 

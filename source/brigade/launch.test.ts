@@ -171,6 +171,20 @@ test('the conversation of an old profile goes on under its roster agent, on the 
 	});
 });
 
+test("a space from before brigade goes on with its conversation when its profile's name is now the roster's alone", async () => {
+	// The other account has more room, and none of the conversation.
+	expect(
+		await start('opus', {
+			stores: stored({}, {opus: 'session'}),
+			agents: rosterAgents(...TWO),
+			brigade: answeringBrigade(brigadeAgents({opus: spent}, TWO[1])),
+		}),
+	).toMatchObject({
+		record: {account: 'claude', from: null},
+		sessionId: 'session',
+	});
+});
+
 test('without brigade a translated profile launches as it did before, with the conversation they share', async () => {
 	const record = {account: 'claude', from: 'mine', sharesAccount: true};
 	const started = await start('opus', {
@@ -204,13 +218,19 @@ test("without brigade a conversation on another account isn't started on the old
 });
 
 test('a roster agent picked by name launches on the kept roster when brigade answers late or badly', async () => {
-	for (const brigade of [
-		broken,
-		failing({kind: 'unreadable', reason: 'timed out', timedOut: true}),
-	])
+	const late = failing({
+		kind: 'unreadable',
+		reason: 'timed out',
+		timedOut: true,
+	});
+	for (const [brigade, warnings] of [
+		[broken, [expect.stringContaining('bad roster')]],
+		[late, []],
+	] as const)
 		expect(await start('opus:high', {brigade})).toMatchObject({
 			kind: 'start',
 			record: {account: 'claude'},
+			warnings,
 		});
 	expect(
 		await start('opus', {

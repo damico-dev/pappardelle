@@ -2281,6 +2281,15 @@ export type ResumeAgentProfile =
 /** What a space's agent was last launched on. */
 export type LastRun = {name: string; roster?: RosterRecord};
 
+/** Why a space can't go on with what it last ran, to follow its name. */
+export const whyUndefined = (
+	{brigade}: PappardelleConfig,
+	roster: RosterRecord | undefined,
+): string =>
+	roster && brigade?.enabled !== true
+		? 'which only brigade starts, and brigade is off'
+		: 'which is no longer defined';
+
 type ResumeInputs = ConfiguredInputs & {lastRun?: LastRun};
 
 /**

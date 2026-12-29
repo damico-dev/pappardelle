@@ -58,6 +58,7 @@ import {pickAgentProfileInPopup} from '../popup/agent-profile.ts';
 import {
 	agentProfileRequest,
 	cutAgentProfileName,
+	pickedAgentProfile,
 	roomLabels,
 	rosterChoices,
 	withAgentProfilePick,
@@ -368,7 +369,7 @@ export default function PromptDialog({
 						effectiveInput.trim(),
 						chosen.name,
 						ready.onRow,
-						agentOverrides[rowKey(chosen)] ?? null,
+						pickedAgent(chosen),
 					);
 				}
 
@@ -408,6 +409,19 @@ export default function PromptDialog({
 		}
 	});
 
+	/** The row's own agent, or undefined where idow finds its profile out. */
+	const ownAgent = (option: ProfileOption, from: PappardelleConfig) =>
+		option.kind === 'profile'
+			? getAgentProfile(from, undefined, option.name ?? undefined)
+			: undefined;
+
+	const pickedAgent = (option: ProfileOption): string | null => {
+		const picked = agentOverrides[rowKey(option)];
+		return picked === undefined || config === null
+			? null
+			: pickedAgentProfile(picked, ownAgent(option, config));
+	};
+
 	const chooseAgentProfile = async (
 		option: ProfileOption,
 		loadedConfig: PappardelleConfig,
@@ -434,10 +448,7 @@ export default function PromptDialog({
 				services,
 				agentProfileRequest(
 					agentProfiles,
-					option.kind === 'profile'
-						? getAgentProfile(loadedConfig, undefined, option.name ?? undefined)
-								.name
-						: '',
+					ownAgent(option, loadedConfig)?.name ?? '',
 					agentOverrides[key],
 					rooms,
 				),

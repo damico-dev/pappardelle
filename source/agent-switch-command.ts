@@ -215,9 +215,14 @@ async function switchTarget(
 		storedConversations(key, daos),
 		brigade,
 	);
-	return start.kind === 'failed'
-		? {kind: 'undefined', reason: start.reason}
-		: {kind: 'defined', profile: {...start.profile, name: profile.name}};
+	if (start.kind === 'failed') return {kind: 'undefined', reason: start.reason};
+	// The old agent isn't ended for one that likely can't start.
+	if (start.unread !== undefined)
+		return {
+			kind: 'undefined',
+			reason: `${profile.name} can't start: ${start.unread}`,
+		};
+	return {kind: 'defined', profile: {...start.profile, name: profile.name}};
 }
 
 /**

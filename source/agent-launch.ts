@@ -45,6 +45,7 @@ import {
 	mainSessionName,
 	roleLaunch,
 	sousChefLaunch,
+	whyUndefined,
 	workspaceAwareAgents,
 	type AgentLaunch,
 	type ConfigLoad,
@@ -714,7 +715,10 @@ export function resolveSpaceLaunch(
 					resume.kind === 'last-run-undefined'
 						? {
 								...agent,
-								launch: {...agent.launch, undefinedLastRun: resume.lastRun},
+								launch: {
+									...agent.launch,
+									undefinedLastRun: `"${resume.lastRun}", ${whyUndefined(config, stored.rosterLaunch(resume.lastRun))}`,
+								},
 							}
 						: agent,
 				companionCommand,
@@ -882,7 +886,7 @@ export async function prepareAgentLaunch(
 
 	if (launch?.undefinedLastRun) {
 		log.warn(
-			`${space.key} last ran agent profile "${launch.undefinedLastRun}", which is no longer defined; relaunching ${profile.name}, so its conversation won't resume`,
+			`${space.key} last ran agent profile ${launch.undefinedLastRun}; relaunching ${profile.name}, so its conversation won't resume`,
 		);
 	}
 

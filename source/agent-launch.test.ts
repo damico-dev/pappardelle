@@ -342,6 +342,22 @@ test('an agent started on config says its last-run agent profile is gone', async
 	]);
 });
 
+test('a space that brigade started says brigade is off, not that its agent is gone', () => {
+	const launch = resolveSpaceLaunch('K-1', undefined, SWITCHED_TO_PI, {
+		...lastRan({kind: 'last-run', name: 'opus:high'}),
+		rosterLaunch: () => ({
+			account: 'claude',
+			from: null,
+			sharesAccount: false,
+		}),
+	});
+	expect(launch).toMatchObject({
+		agent: {
+			launch: {undefinedLastRun: expect.stringContaining('brigade is off')},
+		},
+	});
+});
+
 /** How `key` launches beyond its agent profile, under `config`. */
 function launchOf(
 	key: string,

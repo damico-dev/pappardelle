@@ -16,6 +16,7 @@ import {
 	getNamedAgentProfile,
 	resumeAgentProfile,
 	configPathsOf,
+	whyUndefined,
 	workspaceAwareAgents,
 	type ConfigPaths,
 	type PappardelleConfig,
@@ -419,7 +420,7 @@ const verbs: Record<string, Verb> = {
 				warnings: [
 					...(resume.kind === 'last-run-undefined'
 						? [
-								`The space last ran agent profile "${resume.lastRun}", which is no longer defined; launching ${name}, so its conversation won't resume`,
+								`The space last ran agent profile "${resume.lastRun}", ${whyUndefined(config, stored.rosterLaunch(resume.lastRun))}; launching ${name}, so its conversation won't resume`,
 							]
 						: []),
 					...start.warnings,

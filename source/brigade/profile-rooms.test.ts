@@ -53,6 +53,9 @@ test('a profile stands for the agent of its model, at its effort, with the room 
 		const {agent, effort, account, room} = matched(definition, outcome);
 		return [agent, effort, account, room.kind];
 	};
+	expect(
+		stands({command: 'claude', model: 'opus', effort: 'ultra'}).slice(0, 2),
+	).toStrictEqual(['opus', null]);
 	expect(stands({command: 'claude', model: 'claude-opus-5-6'})).toStrictEqual([
 		'opus',
 		null,
@@ -74,8 +77,8 @@ test('a profile stands for the agent of its model, at its effort, with the room 
 		'free',
 	]);
 	expect(
-		stands({command: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh'}),
-	).toStrictEqual(['sol', 'xhigh', 'codex', 'free']);
+		stands({command: 'codex', model: 'gpt-6.2-sol', effort: 'high'}),
+	).toStrictEqual(['sol', 'high', 'codex', 'free']);
 	expect(stands({command: 'agy', model: 'gemini-4-neon-high'})).toStrictEqual([
 		'neon',
 		'high',
@@ -89,7 +92,7 @@ test('a profile stands for the agent of its model, at its effort, with the room 
 
 test('a model or effort written as a flag counts as the one of the profile', () => {
 	for (const [definition, agent, effort] of [
-		[{command: 'claude', args: '--model fable --effort max'}, 'fable', 'max'],
+		[{command: 'claude', args: '--model fable --effort low'}, 'fable', 'low'],
 		[{command: "claude --model='claude-fable-5-2'"}, 'fable', null],
 		[{command: 'claude', model: 'opus', args: '--model sonnet'}, 'opus', null],
 		[
