@@ -177,7 +177,7 @@ class World {
 		const {daos} = await testState({repo: 'repo'});
 		const switches = daos.agentSwitches;
 		await switches.begin(request);
-		let pending: Promise<void> | null = null;
+		let pending: Promise<unknown> | null = null;
 		this.accept = async () => {
 			pending ??= switches.accept(request.id, {
 				task: 't',
@@ -254,6 +254,28 @@ test('the new agent gets the handoff and the switch holds once it records the ta
 		},
 	]);
 	expect(world.restored).toBe(0);
+});
+
+test('a space closed before its new agent took the handoff up opens on the old one again', async () => {
+	const world = new World(
+		{
+			sol(ms, space) {
+				if (ms > 0) space.open = false;
+				return space.open ? 'working' : 'no_session';
+			},
+		},
+		{sharesHome: true},
+	);
+	// Two ways to start it, so the close comes before the last one was tried.
+	const outcome = await world.run(
+		row({
+			to: {...CODEX},
+			from: {...CODEX, agentProfile: 'terra', sessionId: 'a'},
+		}),
+	);
+	expect(outcome).toMatchObject({kind: 'stopped'});
+	expect(world.starts).toHaveLength(1);
+	expect(world.restored).toBe(1);
 });
 
 test('an agent that never takes the handoff up is reminded once, ended, and the old one resumed', async () => {

@@ -226,6 +226,12 @@ export async function requestSwitch(
 		return refused(
 			`${key} is not open; open it with --agent-profile ${agentProfile} instead`,
 		);
+	const underWay = await daos.agentSwitches.underWay(key);
+	if (underWay)
+		return {
+			kind: 'refused',
+			reason: `${key} is already being switched (${underWay.id})`,
+		};
 	const wanted = definitions.named(key, agentProfile);
 	if (wanted.kind === 'undefined') return refused(wanted.reason);
 	const already = () =>
@@ -257,12 +263,6 @@ export async function requestSwitch(
 	const backend = await deps.backend();
 	if (!backend.runtime.endAgent)
 		return refused(`the ${backend.name} backend can't switch agents`);
-	const underWay = await daos.agentSwitches.underWay(key);
-	if (underWay)
-		return {
-			kind: 'refused',
-			reason: `${key} is already being switched (${underWay.id})`,
-		};
 	const own = caller.kind === 'space' && caller.key === key;
 	const read = await deps.readState(key);
 	if (read.kind === 'unavailable')
@@ -749,7 +749,11 @@ export async function readHandoff(
 	deps: SwitchCommandDeps,
 ): Promise<HandoffAnswer> {
 	const row = await handoffOf(key, deps.daos);
-	if (!row) return {kind: 'refused', reason: `${key} has no handoff`};
+	if (!row)
+		return {
+			kind: 'refused',
+			reason: `${key} has no handoff. If yours is another space, pass its key with --space, or call this from its worktree`,
+		};
 	const pages = await handoffPages(handoffDir(deps, key, row.id), part);
 	if (!pages)
 		return {

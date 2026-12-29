@@ -44,6 +44,18 @@ test('a long message is cut in the handoff and whole in the conversation', () =>
 	expect(renderConversation(facts.parts)).toContain(pasted);
 });
 
+test("an earlier switch's order to read its handoff is not handed on as said", () => {
+	const text = renderHandoff(
+		handoffFacts([
+			told('PAINT IT RED'),
+			told('First call space_handoff_read', 'pappardelle'),
+			told('kid-1 is idle', 'pappardelle'),
+		]),
+	);
+	expect(text).toContain('kid-1 is idle');
+	expect(text).not.toContain('First call space_handoff_read');
+});
+
 test('without an issue the task is what the space was opened with, and the handoff says so', () => {
 	const events = [
 		told('You take over its work', 'pappardelle'),

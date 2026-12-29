@@ -387,8 +387,12 @@ async function carryOut(
 	try {
 		const {stints, attempts} = plan();
 		for (const each of attempts) {
-			if (!deps.spaceOpen())
-				return {kind: 'stopped', reason: 'the space was closed'};
+			// It opens again on the old agent, whose records going back restores.
+			if (!deps.spaceOpen()) {
+				failure = {...failure, reason: 'the space was closed'};
+				break;
+			}
+
 			const result = await attempt(
 				row,
 				each,

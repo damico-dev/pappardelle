@@ -185,9 +185,19 @@ function toldText(event: TimedEvent, max = Infinity): string | null {
 	].join('\n');
 }
 
+/** An earlier switch's order to read a handoff, which was for the agent of then. */
+function isHandoffOrder(event: TimedEvent): boolean {
+	return (
+		event.kind === 'told' &&
+		event.from === 'pappardelle' &&
+		event.text.includes('space_handoff_read')
+	);
+}
+
 /** Everything said to the agent, the newest kept whole when it doesn't all fit. */
 function toldBlock(facts: HandoffFacts): Block {
 	const said = events(facts)
+		.filter(event => !isHandoffOrder(event))
 		.map(event => toldText(event, TOLD_MESSAGE_CHARS))
 		.filter(text => text !== null);
 	const kept: string[] = [];
