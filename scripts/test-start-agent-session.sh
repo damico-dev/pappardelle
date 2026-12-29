@@ -438,8 +438,8 @@ tmux -L "$SHIM_SOCKET8" kill-server 2>/dev/null || true
 
 # ==========================================================================
 
-# STA-2663: claude.extra_args arrive inside the rendered launch flags, quoted
-# by resolve-agent-config.sh, and each reaches claude as one argument after
+# STA-2663: claude.extra_args arrive inside the rendered launch flags, already
+# quoted, and each reaches claude as one argument after
 # --effort and before --name.
 section "rendered extra args reach claude as separate arguments"
 ISSUE_KEY9="${TEST_PREFIX}-900"
@@ -603,7 +603,7 @@ tmux -L "$SHIM_SOCKET9" kill-server 2>/dev/null || true
 
 # With empty resume args a non-claude agent launches directly with the
 # prompt argument (init cmd + issue key) — no resume-fallback chain. The
-# resolver sends "" for agents without resume_args; when the flag is omitted
+# idow sends "" for agents without resume_args; when the flag is omitted
 # entirely the leaf script defaults to --continue for claude agents only.
 section "codex agent without resume args launches directly with prompt"
 ISSUE_KEY10="${TEST_PREFIX}-1000"
@@ -680,10 +680,31 @@ wait_until grep -qF -- "$ISSUE_KEY_NO_DAEMON" "$CLAUDE_SHIM_LOG" || true
 assert_eq "a claude launch leaves codex alone" "" "$(cat "$DAEMON_LOG")"
 tmux -L "$SHIM_SOCKET_NO_DAEMON" kill-server 2>/dev/null || true
 
+section "--agent-start begins both sides of the chain, and --no-codex-daemon leaves another login's daemon alone"
+ISSUE_KEY_START="${TEST_PREFIX}-1080"
+WORKTREE_PATH_START="$TMPDIR_ROOT/worktree-start"
+ARGV_LOG_START="$TMPDIR_ROOT/opener-argv.log"
+mkdir -p "$WORKTREE_PATH_START"
+: > "$DAEMON_LOG"
+make_argv_shim opener "$ARGV_LOG_START"
+SHIM_SOCKET_START="pappardelle_inner_shim_start_$$"
+PATH="$SHIM_DIR:$PATH" HOME="$CODEX_HOME" PAPPARDELLE_TMUX_SOCKET="$SHIM_SOCKET_START" \
+    start_session \
+    --issue-key "$ISSUE_KEY_START" --repo-name "$TEST_REPO" --worktree "$WORKTREE_PATH_START" \
+    --agent-start "'$SHIM_DIR/opener' open 'my sol' --" --no-codex-daemon \
+    --agent-command codex --agent-args "--yolo" --agent-resume-args "resume RESUME_FAIL" --agent-is-claude false \
+    2>/dev/null
+wait_until has_lines "$ARGV_LOG_START" 2 || true
+assert_eq "the resume attempt" "<open><my sol><--><--yolo><resume><RESUME_FAIL>" \
+    "$(sed -n 1p "$ARGV_LOG_START" 2>/dev/null)"
+assert_eq "the fresh launch" "<open><my sol><--><--yolo><$ISSUE_KEY_START>" \
+    "$(sed -n 2p "$ARGV_LOG_START" 2>/dev/null)"
+assert_eq "no daemon is started" "" "$(cat "$DAEMON_LOG")"
+tmux -L "$SHIM_SOCKET_START" kill-server 2>/dev/null || true
+
 # ==========================================================================
 
-# The agent profile's model/effort flags arrive rendered and quoted by
-# resolve-agent-config.sh. They must reach the agent as separate literal
+# The agent profile's model/effort flags arrive rendered and quoted. They must reach the agent as separate literal
 # arguments, ahead of codex's `resume` subcommand.
 section "--agent-launch-flags reach the agent before its resume args"
 ISSUE_KEY_LF="${TEST_PREFIX}-1050"
@@ -1219,6 +1240,9 @@ assert_eq "the binary starts the space with the launch command" \
         --env "A=b c" -- "claude --name OFF-1 /idow\\ OFF-1")" \
     "$(cat "$OFF_ARGS" 2>/dev/null)"
 rm -f "$OFF_ARGS"
+off_tmux_session --not-resumable >/dev/null 2>&1 || true
+assert_eq "--not-resumable is passed on" "1" "$(grep -cx -- --not-resumable "$OFF_ARGS" 2>/dev/null)"
+rm -f "$OFF_ARGS"
 off_tmux_session --no-agent >/dev/null 2>&1 || true
 assert_eq "--no-agent asks for shells" "--no-agent" "$(tail -n 1 "$OFF_ARGS" 2>/dev/null)"
 assert_eq "tmux never ran" "" "$(cat "$OFF_TMUX_RAN" 2>/dev/null)"
@@ -1235,8 +1259,9 @@ if [[ -x "$SCRIPT_DIR/../dist/pappardelle" ]]; then
     RESUME_FIXTURE="$SCRIPT_DIR/../integration-tests/program-resume-fixture.sh"
     RESUME_AGENT="agent-$TEST_REPO-$RESUME_KEY"
     mkdir -p "$RESUME_WT" "$RESUME_OUT"
+    # resume_start <agent arg> <companion arg> [flag...]
     resume_start() {
-        start_session --issue-key "$RESUME_KEY" --repo-name "$TEST_REPO" --worktree "$RESUME_WT" \
+        start_session "${@:3}" --issue-key "$RESUME_KEY" --repo-name "$TEST_REPO" --worktree "$RESUME_WT" \
             --agent-command "$RESUME_FIXTURE" --agent-is-claude false --agent-resume-args "" \
             --agent-args "$RESUME_OUT agent $1" --companion-command "'$RESUME_FIXTURE' '$RESUME_OUT' main $2" 2>/dev/null
     }
@@ -1292,7 +1317,15 @@ print(db.execute("SELECT count(*) FROM resume_records WHERE key = ? AND pane = ?
     resume_start second two
     wait_for "the agent pane restores its record, not the new command" started_with agent first
     wait_for "the companion main pane restores its record" started_with main one
-    wait_for "the restored programs report again" has_record agent
+    wait_for "the restored agent reports again" has_record agent
+    wait_for "the restored companion program reports again" has_record main
+
+    tmux -L "$PAPPARDELLE_TMUX_SOCKET" kill-server 2>/dev/null || true
+    sleep 1
+    rm -f "$RESUME_OUT/agent.argv" "$RESUME_OUT/main.argv"
+    resume_start third three --not-resumable
+    wait_for "--not-resumable runs the new command in place of the record" started_with agent third
+    wait_for "and leaves the companion's record to it" started_with main one
     tmux -L "$PAPPARDELLE_TMUX_SOCKET" kill-server 2>/dev/null || true
 else
     skip "no dist/pappardelle; run bun run build"

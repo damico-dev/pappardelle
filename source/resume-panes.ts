@@ -11,6 +11,7 @@ import {
 	preparePaneLaunch,
 	prepareRestoreLaunch,
 	type PaneLaunch,
+	type PaneStart,
 	type RestoreLaunch,
 } from './resume-launch.ts';
 import {resumeMonitorCommand} from './resume-monitor.ts';
@@ -40,7 +41,7 @@ export class ResumePanes {
 		identity: SpaceIdentity,
 		pane: ResumePane,
 		startDir: string,
-		restore = true,
+		start: PaneStart = {},
 	): Promise<PaneLaunch | undefined> {
 		try {
 			return await preparePaneLaunch(
@@ -52,7 +53,7 @@ export class ResumePanes {
 				identity.key,
 				pane,
 				startDir,
-				{restore},
+				start,
 			);
 		} catch (error) {
 			log.warn(

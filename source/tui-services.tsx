@@ -2,6 +2,7 @@ import {Provider} from 'jotai/react';
 import type {Store} from 'jotai/vanilla';
 import {createContext, useContext, type ReactNode} from 'react';
 import type {Settings} from './backends.ts';
+import type {LaunchBrigade} from './brigade/launch.ts';
 import type {ConfigRepository} from './config-repository.ts';
 import type {ErrorLog} from './logger.ts';
 import type {PopupLayer} from './popup/layer.ts';
@@ -14,6 +15,8 @@ export type TuiServices = {
 	/** The process's jotai store, which holds the config snapshot. */
 	store: Store;
 	config: ConfigRepository;
+	/** What a launch, and the choice of an agent for one, asks of brigade. */
+	brigade: LaunchBrigade;
 	/** The checkout the TUI runs in, read once at start-up. */
 	checkout: Checkout;
 	/** Read once at start-up, after the repo's .envrc. */

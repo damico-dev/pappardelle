@@ -8,7 +8,7 @@ import {
 } from '../../test/helpers/brigade-reports.ts';
 import type {AgentProfileConfig, PappardelleConfig} from '../config.ts';
 import type {BrigadeOutcome, CapacityReading} from './port.ts';
-import {profileRooms, type ProfileRoom} from './profile-match.ts';
+import {profileRooms, type ProfileRoom} from './profile-rooms.ts';
 import type {UnknownRoom} from './room.ts';
 import {agentsReport} from './schema.ts';
 
@@ -53,6 +53,9 @@ test('a profile stands for the agent of its model, at its effort, with the room 
 		const {agent, effort, account, room} = matched(definition, outcome);
 		return [agent, effort, account, room.kind];
 	};
+	expect(
+		stands({command: 'claude', model: 'opus', effort: 'ultra'}).slice(0, 2),
+	).toStrictEqual(['opus', null]);
 	expect(stands({command: 'claude', model: 'claude-opus-5-6'})).toStrictEqual([
 		'opus',
 		null,
@@ -74,8 +77,8 @@ test('a profile stands for the agent of its model, at its effort, with the room 
 		'free',
 	]);
 	expect(
-		stands({command: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh'}),
-	).toStrictEqual(['sol', 'xhigh', 'codex', 'free']);
+		stands({command: 'codex', model: 'gpt-6.2-sol', effort: 'high'}),
+	).toStrictEqual(['sol', 'high', 'codex', 'free']);
 	expect(stands({command: 'agy', model: 'gemini-4-neon-high'})).toStrictEqual([
 		'neon',
 		'high',
@@ -89,7 +92,7 @@ test('a profile stands for the agent of its model, at its effort, with the room 
 
 test('a model or effort written as a flag counts as the one of the profile', () => {
 	for (const [definition, agent, effort] of [
-		[{command: 'claude', args: '--model fable --effort max'}, 'fable', 'max'],
+		[{command: 'claude', args: '--model fable --effort low'}, 'fable', 'low'],
 		[{command: "claude --model='claude-fable-5-2'"}, 'fable', null],
 		[{command: 'claude', model: 'opus', args: '--model sonnet'}, 'opus', null],
 		[
@@ -184,7 +187,7 @@ test("a command is matched only on its own login: brigade's account, or the user
 	);
 	const only = (account: string) => {
 		const user = {account, source: 'user'};
-		return read({opus: user, fable: user});
+		return read({opus: user, fable: user, haiku: user});
 	};
 	expect(matched(plain, only('claude')).account).toBe('claude');
 	expect(matched(plain, only('claude-work'))).toStrictEqual(
@@ -193,7 +196,7 @@ test("a command is matched only on its own login: brigade's account, or the user
 });
 
 test('a model no agent of the roster runs is named as the reason', () => {
-	expect(matched({command: 'claude', model: 'haiku'})).toStrictEqual(
+	expect(matched({command: 'claude', model: 'mythos'})).toStrictEqual(
 		unknown('no-agent'),
 	);
 });
@@ -220,7 +223,11 @@ test('a profile that names no model has a room only where every agent on its acc
 		}).room,
 	).toStrictEqual(differs);
 	expect(
-		plain({fable: held(WEEK_RESET), opus: held(SESSION_RESET)}).room,
+		plain({
+			fable: held(WEEK_RESET),
+			opus: held(SESSION_RESET),
+			haiku: held(SESSION_RESET),
+		}).room,
 	).toStrictEqual({kind: 'limited', until: WEEK_RESET * 1000});
 });
 

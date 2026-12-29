@@ -4,12 +4,18 @@ import {
 	runAgentProfileCommand,
 	type AgentProfileCommandDeps,
 } from './agent-profile-command.ts';
+import {rosterConfig} from '../test/helpers/roster.ts';
+import type {OfferedAgent} from './brigade/offered.ts';
 import type {PappardelleConfig} from './config.ts';
 
-function deps(loadConfig: () => PappardelleConfig) {
+function deps(
+	loadConfig: () => PappardelleConfig,
+	agents: OfferedAgent[] = [],
+) {
 	const out: string[] = [];
 	const err: string[] = [];
 	const commandDeps: AgentProfileCommandDeps = {
+		loadAgents: async () => agents,
 		loadConfig: async () => loadConfig(),
 		loadSources: async () => ({
 			'codex-sol:high': [
@@ -48,6 +54,46 @@ test('list --json gives each name with the files defining it as a list', async (
 			name: 'codex-sol:high',
 			sources: ['.pappardelle.local.yml', '~/.pappardelle/.pappardelle.yml'],
 		},
+		{name: 'aider', sources: []},
+	]);
+});
+
+test('list gives the agents of the roster first, in place of the profiles that stand for them', async () => {
+	const onRoster = await rosterConfig(`profiles: {}
+agent_profiles:
+  mine: {command: claude, model: opus}
+  aider: {command: aider}
+`);
+	const agents: OfferedAgent[] = [
+		{
+			name: 'opus',
+			agentClass: 'standard',
+			bestFor: 'code',
+			effort: null,
+			efforts: ['low', 'high'],
+			room: {kind: 'limited', until: Date.UTC(2026, 0, 1)},
+		},
+	];
+	const text = deps(() => onRoster, agents);
+	await runAgentProfileCommand(['list'], text.commandDeps);
+	expect(text.out[0]!.split('\n')).toStrictEqual([
+		expect.stringMatching(/^opus +standard +low,high +limited.* code$/),
+		'claude',
+		'aider',
+	]);
+
+	const json = deps(() => onRoster, agents);
+	await runAgentProfileCommand(['list', '--json'], json.commandDeps);
+	expect(JSON.parse(json.out[0]!)).toStrictEqual([
+		{
+			name: 'opus',
+			class: 'standard',
+			bestFor: 'code',
+			effort: null,
+			efforts: ['low', 'high'],
+			room: {kind: 'limited', until: '2026-01-01T00:00:00.000Z'},
+		},
+		{name: 'claude', sources: []},
 		{name: 'aider', sources: []},
 	]);
 });
@@ -134,6 +180,20 @@ test('flags exits 1 for a name that is no partner agent', async () => {
 	expect(d.out).toStrictEqual([]);
 	expect(d.err).toStrictEqual([
 		'nobody is not a partner agent in agents: in the config',
+	]);
+});
+
+test("flags gives the model of a roster agent's first account, and the effort in its name", async () => {
+	// What `agent_args` adds is for brigade's own launches.
+	const onRoster = await rosterConfig(`profiles: {}
+agent_args: {codex: --yolo}
+agents:
+  bot: {attach: {socket: b, session: b}, agent_profile: 'sol:high'}
+`);
+	const d = deps(() => onRoster);
+	await runAgentProfileCommand(['flags', 'bot'], d.commandDeps);
+	expect(d.out).toStrictEqual([
+		'-m gpt-6.2-sol -c model_reasoning_effort=high',
 	]);
 });
 

@@ -1,8 +1,20 @@
+import {formatRoom} from './brigade/format.ts';
+import type {OfferedAgent} from './brigade/offered.ts';
+import {parseRosterName, rosterName} from './brigade/roster-name.ts';
 import {rankByFuzzyMatch} from './profile-picker.ts';
+import type {ResolvedAgentProfile} from './resolved-agent-profile.ts';
 import {POPUP_WIDTH_METHOD} from './text-measure.ts';
 import {truncateToWidth} from './truncate-to-width.ts';
 
-export type AgentProfileChoice = {name: string; source: string};
+export type AgentProfileChoice = {
+	name: string;
+	source: string;
+	/** Set for an agent of brigade's roster, whose effort is chosen beside it. */
+	roster?: {efforts: string[]};
+};
+
+/** The effort picked for each agent of the roster; none is the agent's default. */
+export type PickedEfforts = Readonly<Record<string, string>>;
 
 /** What the popup shows, resolved by the TUI, which holds the current override. */
 export type AgentProfileRequest = {
@@ -11,7 +23,94 @@ export type AgentProfileRequest = {
 	selected: string;
 	/** The profile's own agent profile, marked "(default)" in the list. */
 	profileDefault: string;
+	/** The room of each agent of the roster, once brigade has answered. */
+	rooms?: Promise<ReadonlyMap<string, string>>;
 };
+
+/** The agents of brigade's roster as rows, above the config's own profiles. */
+export const rosterChoices = (
+	agents: ReadonlyArray<
+		Pick<OfferedAgent, 'name' | 'agentClass' | 'bestFor'> & {
+			efforts: string[];
+		}
+	>,
+): AgentProfileChoice[] =>
+	agents.map(({name, agentClass, bestFor, efforts}) => ({
+		name,
+		source: [agentClass, bestFor].filter(Boolean).join(' · '),
+		roster: {efforts},
+	}));
+
+const ROOM_UNKNOWN = 'room unknown';
+
+export const roomLabels = (
+	agents: readonly OfferedAgent[],
+): ReadonlyMap<string, string> =>
+	new Map(
+		agents.map(({name, room}) => [
+			name,
+			room.kind === 'unknown' ? ROOM_UNKNOWN : formatRoom(room),
+		]),
+	);
+
+/** The dim text beside a row's name, with the agent's room once it is known. */
+export function choiceDetail(
+	{name, source, roster}: AgentProfileChoice,
+	rooms: ReadonlyMap<string, string> | null,
+): string {
+	if (!roster) return source;
+	const room = rooms ? (rooms.get(name) ?? ROOM_UNKNOWN) : '…';
+	return source ? `${room.padEnd(roomWidth(rooms))} · ${source}` : room;
+}
+
+/** How wide the rooms are drawn, so what follows them lines up and stays put. */
+const roomWidth = (rooms: ReadonlyMap<string, string> | null): number =>
+	Math.max(
+		ROOM_UNKNOWN.length,
+		...[...(rooms?.values() ?? [])].map(room => room.length),
+	);
+
+/** The agent profile a row stands for, with the effort picked for it. */
+export const chosenName = (
+	{name, roster}: AgentProfileChoice,
+	efforts: PickedEfforts,
+): string =>
+	roster ? rosterName({agent: name, effort: efforts[name] ?? null}) : name;
+
+/** The efforts the list opens with: the profile's own agent at its, and the current pick at its. */
+export function openingEfforts({
+	options,
+	selected,
+	profileDefault,
+}: AgentProfileRequest): PickedEfforts {
+	const efforts = new Map(
+		[profileDefault, selected].flatMap(name => {
+			const parsed = parseRosterName(name);
+			return parsed &&
+				options.some(option => option.roster && option.name === parsed.agent)
+				? [[parsed.agent, parsed.effort] as const]
+				: [];
+		}),
+	);
+	return Object.fromEntries(
+		[...efforts].flatMap(([agent, effort]) =>
+			effort === null ? [] : [[agent, effort]],
+		),
+	);
+}
+
+/** The efforts after ←/→ on a row, which stop at the agent's default and at its last. */
+export function withEffortStep(
+	efforts: PickedEfforts,
+	{name, roster}: AgentProfileChoice,
+	step: -1 | 1,
+): PickedEfforts {
+	if (!roster) return efforts;
+	const at = roster.efforts.indexOf(efforts[name] ?? '') + step;
+	const {[name]: _previous, ...rest} = efforts;
+	const effort = roster.efforts[Math.min(at, roster.efforts.length - 1)];
+	return effort === undefined ? rest : {...rest, [name]: effort};
+}
 
 export const AGENT_POPUP_MAX_VISIBLE = 16;
 
@@ -27,8 +126,10 @@ export function agentProfileRequest(
 	agentProfiles: AgentProfileChoice[],
 	profileDefault: string,
 	picked: string | undefined,
+	rooms?: Promise<ReadonlyMap<string, string>>,
 ): AgentProfileRequest {
 	return {
+		...(rooms && {rooms}),
 		options: [
 			{
 				name: '',
@@ -59,6 +160,16 @@ export function withAgentProfilePick(
 }
 
 /**
+ * What a pick launches. The profile's own agent goes by its name in the config,
+ * which has the env and args of its launch.
+ */
+export const pickedAgentProfile = (
+	picked: string,
+	own: Pick<ResolvedAgentProfile, 'name' | 'roster'> | undefined,
+): string =>
+	picked === own?.name ? (own.roster?.from?.profile.name ?? picked) : picked;
+
+/**
  * Rows of the picker besides the options: border, title and its margin, hint
  * and its margin.
  */
@@ -68,8 +179,11 @@ export const AGENT_PICKER_CHROME_ROWS = 6;
 const HORIZONTAL_CHROME = 4;
 
 /** The picker's hint, which sets its minimum width. */
-export const AGENT_PICKER_HINT =
-	'↑/↓ select · / filter · Enter choose · Esc cancel';
+const AGENT_PICKER_HINT = '↑/↓ select · / filter · Enter choose · Esc cancel';
+const EFFORT_HINT = '←/→ effort · ';
+
+export const hasEfforts = (options: readonly AgentProfileChoice[]): boolean =>
+	options.some(({roster}) => roster);
 
 /** Names longer than this are cut so the source column keeps its room. */
 export const AGENT_PICKER_NAME_MAX_WIDTH = 32;
@@ -91,10 +205,15 @@ export function agentPickerHeight(optionCount: number): number {
 }
 
 /** Columns the picker wants: 60% of the client, but never narrower than its hint. */
-export function agentPickerWidth(clientCols: number): number {
+export function agentPickerWidth(
+	clientCols: number,
+	options: readonly AgentProfileChoice[],
+): number {
 	return Math.max(
 		Math.floor(clientCols * 0.6),
-		AGENT_PICKER_HINT.length + HORIZONTAL_CHROME,
+		AGENT_PICKER_HINT.length +
+			(hasEfforts(options) ? EFFORT_HINT.length : 0) +
+			HORIZONTAL_CHROME,
 	);
 }
 

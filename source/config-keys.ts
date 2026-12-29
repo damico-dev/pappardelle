@@ -4,6 +4,7 @@
 // typecheck.
 
 import {isAlias, isMap, isNode, parseDocument} from 'yaml';
+import type {AgentArgs} from './brigade/roster-profile.ts';
 import type {
 	AgentProfileConfig,
 	AppConfig,
@@ -130,6 +131,7 @@ const profile = fields<Profile>({
 	team_prefix: value,
 	claude,
 	agent_profile: value,
+	agent_env: value,
 	initialization_command: value,
 	vars: value,
 	github: fields<GitHubConfig>({label: value}),
@@ -155,7 +157,9 @@ const profile = fields<Profile>({
 });
 
 /** `experimental` is no setting any more; a config that has it is told to drop it as deprecated. */
-const config = fields<PappardelleConfig & {experimental: unknown}>({
+const config = fields<
+	Omit<PappardelleConfig, 'roster'> & {experimental: unknown}
+>({
 	version: value,
 	default_profile: value,
 	default_emoji: value,
@@ -169,6 +173,8 @@ const config = fields<PappardelleConfig & {experimental: unknown}>({
 	claude,
 	agent_profiles: each(agentProfile),
 	agent_profile: value,
+	agent_env: value,
+	agent_args: fields<AgentArgs>({claude: value, codex: value, agy: value}),
 	agents: each(partner),
 	initialization_command: value,
 	issue_watchlist: issueWatchlist,
@@ -176,6 +182,7 @@ const config = fields<PappardelleConfig & {experimental: unknown}>({
 	sous_chef: fields<SousChefConfig>({
 		enabled: value,
 		agent_profile: value,
+		agent_env: value,
 		key: value,
 		emoji: value,
 	}),

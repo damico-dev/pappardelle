@@ -148,6 +148,7 @@ const verbs: Record<string, Verb> = {
 	 * at its shell again: what start-agent-session.sh does with tmux. The
 	 * command after `--` is the agent's launch, already built by the script;
 	 * `--no-agent` leaves shells, and `--companion-only` leaves the agent be.
+	 * `--not-resumable` is PreparedLaunch's `resumable: false`.
 	 * `--env K=V` is the agent profile's env, given once per variable.
 	 */
 	async 'start-space'(args, {backend, runtime, mainRoot, stateDb}) {
@@ -160,6 +161,7 @@ const verbs: Record<string, Verb> = {
 				worktree: {type: 'string'},
 				'no-agent': {type: 'boolean'},
 				'companion-only': {type: 'boolean'},
+				'not-resumable': {type: 'boolean'},
 				'companion-command': {type: 'string'},
 				env: {type: 'string', multiple: true},
 			},
@@ -199,6 +201,7 @@ const verbs: Record<string, Verb> = {
 				launch: {
 					command: command ?? '',
 					reportExit: true,
+					...(values['not-resumable'] && {resumable: false}),
 					cwd: worktree,
 					env: {
 						...sessionEnv(key, repo, context.mainRepoRoot(), backend),

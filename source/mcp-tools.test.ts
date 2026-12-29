@@ -281,6 +281,7 @@ test('agent_capacity reports the room of each profile as JSON', async () => {
 					project:
 						'version: 1\nprofiles: {}\nbrigade: {enabled: true}\nagent_profiles: {sol: {command: codex, model: gpt-6.2-sol}}\n',
 					brigade: {kind: 'installed', path: fakeBrigade().path},
+					roster: {kind: 'none'},
 				}),
 			),
 		brigade: snapshot => openBrigade(snapshot, process.env),
@@ -300,6 +301,7 @@ test('agent_profiles_list maps onto agent-profile list as JSON', async () => {
 	const out: string[] = [];
 	const errors: string[] = [];
 	const code = await runAgentProfileCommand(argv, {
+		loadAgents: async () => [],
 		loadConfig: async () =>
 			({
 				agent_profiles: {codex: {command: 'codex'}},

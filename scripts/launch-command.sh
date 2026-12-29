@@ -15,6 +15,7 @@ COMPANION_SESSION=""
 COMPANION_COMMAND="GIT_OPTIONAL_LOCKS=0 gitui"
 SKIP_PERMISSIONS=false
 # start-agent-session.sh's header says what these options mean.
+AGENT_START=""
 AGENT_COMMAND=""
 AGENT_ARGS=""
 AGENT_RESUME_ARGS=""
@@ -46,6 +47,7 @@ parse_launch_option() {
         --companion-session) COMPANION_SESSION="$2" ;;
         --companion-command) COMPANION_COMMAND="$2" ;;
         --skip-permissions) SKIP_PERMISSIONS=true; OPTION_WORDS=1 ;;
+        --agent-start) AGENT_START="$2" ;;
         --agent-command) AGENT_COMMAND="$2" ;;
         --agent-args) AGENT_ARGS="$2" ;;
         --agent-resume-args) AGENT_RESUME_ARGS="$2"; AGENT_RESUME_ARGS_SET=true ;;
@@ -80,6 +82,7 @@ check_launch_options() {
     elif [[ "$AGENT_IS_CLAUDE" != "true" && "$AGENT_IS_CLAUDE" != "false" ]]; then
         launch_error "--agent-command requires --agent-is-claude true|false"
     fi
+    [[ -n "$AGENT_START" ]] || AGENT_START="$AGENT_COMMAND"
 }
 
 # Sets TMUX_SOCKET_ARGS to the flag and socket of the space's tmux server, by
@@ -106,8 +109,8 @@ bash_quoted() {
     printf '%q' "$1"
 }
 
-# build_agent_words <quoting function>: sets the words that follow the agent
-# command, for the shell that runs it. LAUNCH_FLAGS and NAME_FLAG start with a
+# build_agent_words <quoting function>: sets the words that follow the agent's
+# start, for the shell that runs it. LAUNCH_FLAGS and NAME_FLAG start with a
 # space when they are not empty. PROMPT_WORDS, a fresh launch's prompt, and
 # RESUME_PROMPT_WORDS, a resume attempt's, don't.
 #
@@ -190,7 +193,7 @@ build_terminal_lines() {
     # shellcheck disable=SC2016 # expanded by the pane's shell, not here
     local agent='$AGENT_CMD$AGENT_FLAGS$AGENT_NAME' prompt="" resume_prompt="" resume=""
     local assignments
-    assignments="AGENT_CMD=$(single_quoted "$AGENT_COMMAND"); AGENT_FLAGS=$(single_quoted "$LAUNCH_FLAGS"); AGENT_RESUME=$(single_quoted "${AGENT_RESUME_ARGS:+ $AGENT_RESUME_ARGS}"); AGENT_NAME=$(single_quoted "$NAME_FLAG"); "
+    assignments="AGENT_CMD=$(single_quoted "$AGENT_START"); AGENT_FLAGS=$(single_quoted "$LAUNCH_FLAGS"); AGENT_RESUME=$(single_quoted "${AGENT_RESUME_ARGS:+ $AGENT_RESUME_ARGS}"); AGENT_NAME=$(single_quoted "$NAME_FLAG"); "
     if [[ -n "$PROMPT_WORDS" ]]; then
         assignments="${assignments}AGENT_PROMPT_WORDS=$(single_quoted "$PROMPT_WORDS"); "
         # shellcheck disable=SC2016 # expanded by the pane's shell, not here

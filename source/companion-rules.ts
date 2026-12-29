@@ -1,7 +1,6 @@
 // The rules that keep the companion showing an agent's work, in one file for
 // every route to the model: the MCP server's instructions, the launch flags
-// below, agy's rule file and Codex's project config. resolve-agent-config.sh
-// renders the same flags for sessions idow starts. The messaging rule for
+// below, agy's rule file and Codex's project config. The messaging rule for
 // agents other than Claude Code is kept the same way, for the MCP server and
 // agy's rule file, and so are the sentences that tell a space whom it reports
 // to and a station chef what it is.

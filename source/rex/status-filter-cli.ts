@@ -39,6 +39,8 @@ const repo = argv[0] ?? '';
 const key = argv[1] ?? '';
 const sep = argv.indexOf('--');
 const command = sep === -1 ? argv.slice(2) : argv.slice(sep + 1);
+/** Rex may start what is reported to it by itself, so it hears nothing of an agent only its own launch line starts. */
+const resumable = !argv.slice(2, sep).includes('--not-resumable');
 
 async function filterStatus(): Promise<void> {
 	const blockId = process.env['REX_BLOCK'] ?? `rex-pid-${process.pid}`;
@@ -128,10 +130,11 @@ async function filterStatus(): Promise<void> {
 
 	const rexToken = inheritedResumeToken();
 	const agentToken =
-		rexToken &&
-		crypto
-			.getRandomValues(new Uint8Array(24))
-			.toBase64({alphabet: 'base64url', omitPadding: true});
+		resumable && rexToken
+			? crypto
+					.getRandomValues(new Uint8Array(24))
+					.toBase64({alphabet: 'base64url', omitPadding: true})
+			: undefined;
 	const program = new PtyProcess(
 		command,
 		windowSize(STDIN) ?? {rows: 24, cols: 80, xPixels: 0, yPixels: 0},
@@ -205,7 +208,7 @@ async function filterStatus(): Promise<void> {
 
 if (!repo || !key || command.length === 0) {
 	console.error(
-		'Usage: pappardelle --internal-status-filter <repo> <key> -- <command...>',
+		'Usage: pappardelle --internal-status-filter <repo> <key> [--not-resumable] -- <command...>',
 	);
 	process.exitCode = 2;
 } else {

@@ -8,10 +8,18 @@
 import {parseArgs} from 'node:util';
 import {AGENT_PROFILE_HELP, AGENT_PROFILE_USAGE} from './cli-args.ts';
 import {
-	agentProfileNames,
+	definesAgentProfile,
+	getConfigAgentProfile,
 	getNamedAgentProfile,
+	listAgentProfiles,
+	listRosterAgents,
 	type PappardelleConfig,
+	type ResolvedAgentProfile,
 } from './config.ts';
+import {formatRoom, roomJson, table} from './brigade/format.ts';
+import {launchBrigade} from './brigade/launch.ts';
+import {offeredAgents, type OfferedAgent} from './brigade/offered.ts';
+import {routeOf} from './brigade/roster-profile.ts';
 import {
 	agentProfileSources,
 	requireConfig,
@@ -24,6 +32,8 @@ import {findPartnerAgent} from './partner-agents.ts';
 export type AgentProfileCommandDeps = {
 	/** Throws when the config can't be read. */
 	loadConfig: () => Promise<PappardelleConfig>;
+	/** The agents of brigade's roster, read from it now; none with brigade off. */
+	loadAgents: () => Promise<OfferedAgent[]>;
 	/** The config files that define each agent profile. */
 	loadSources: () => Promise<Record<string, string[]>>;
 	out: (text: string) => void;
@@ -34,6 +44,25 @@ function usage(deps: AgentProfileCommandDeps, message?: string): number {
 	if (message) deps.err(message);
 	deps.err(AGENT_PROFILE_USAGE);
 	return 2;
+}
+
+/** brigade starts no attach partner, so one on its roster gets the route's model as a flag, and none of `agent_args`. */
+function attachedProfile(
+	config: PappardelleConfig,
+	name: string,
+): ResolvedAgentProfile {
+	if (definesAgentProfile(config, name))
+		return getConfigAgentProfile(config, name);
+	const profile = getNamedAgentProfile(config, name);
+	const route = profile.roster && routeOf(profile.roster);
+	return route
+		? {
+				...profile,
+				args: '',
+				model: route.model,
+				effort: profile.roster?.effort ?? route.effort ?? '',
+			}
+		: profile;
 }
 
 /**
@@ -48,11 +77,25 @@ export function partnerProfileFlags(
 	const agent = findPartnerAgent(config, partner);
 	if (!agent) return undefined;
 	if (!agent.agent_profile) return '';
-	const profile = getNamedAgentProfile(config, agent.agent_profile);
+	const profile = attachedProfile(config, agent.agent_profile);
 	return [profile.args, renderAgentLaunchFlags(profile).trim()]
 		.filter(Boolean)
 		.join(' ');
 }
+
+const agentRow = ({
+	name,
+	agentClass,
+	efforts,
+	room,
+	bestFor,
+}: OfferedAgent): string[] => [
+	name,
+	agentClass ?? '-',
+	efforts.join(',') || '-',
+	formatRoom(room),
+	bestFor ?? '',
+];
 
 async function runFlags(
 	args: string[],
@@ -105,10 +148,15 @@ export async function runAgentProfileCommand(
 		return usage(deps, error instanceof Error ? error.message : String(error));
 	}
 
+	let agents: OfferedAgent[];
 	let names: string[];
 	let sources: Record<string, string[]>;
 	try {
-		names = agentProfileNames(await deps.loadConfig());
+		// First, since it brings the config's copy of the roster up to date.
+		agents = await deps.loadAgents();
+		names = listAgentProfiles(await deps.loadConfig(), {}).map(
+			({name}) => name,
+		);
 		sources = json ? await deps.loadSources() : {};
 	} catch (error) {
 		deps.err(
@@ -120,11 +168,19 @@ export async function runAgentProfileCommand(
 	deps.out(
 		json
 			? JSON.stringify(
-					names.map(name => ({name, sources: sources[name] ?? []})),
+					[
+						...agents.map(({name, agentClass, room, ...agent}) => ({
+							name,
+							class: agentClass,
+							...agent,
+							room: roomJson(room),
+						})),
+						...names.map(name => ({name, sources: sources[name] ?? []})),
+					],
 					null,
 					2,
 				)
-			: names.join('\n'),
+			: [...table(agents.map(agent => agentRow(agent))), ...names].join('\n'),
 	);
 	return 0;
 }
@@ -133,6 +189,13 @@ export function defaultAgentProfileCommandDeps(
 	openConfig: () => Promise<ConfigRepository>,
 ): AgentProfileCommandDeps {
 	return {
+		async loadAgents() {
+			const repository = await openConfig();
+			if (repository.current().roster.kind === 'off') return [];
+			const {outcome} = await launchBrigade(repository).read();
+			const {config} = await repository.refresh();
+			return config ? offeredAgents(listRosterAgents(config), outcome) : [];
+		},
 		loadConfig: async () => requireConfig(await currentConfig(openConfig)),
 		loadSources: async () =>
 			agentProfileSources(await currentConfig(openConfig)),

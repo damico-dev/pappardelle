@@ -18,6 +18,7 @@ import {
 	readConfigOnce,
 } from '../../source/config-repository.ts';
 import {showSpace} from '../../source/show-space.ts';
+import {NO_BRIGADE} from './launch-brigade.ts';
 import type {StateDaos} from '../../source/state-daos.ts';
 import {readCheckout} from '../../source/space-target.ts';
 import {
@@ -53,7 +54,11 @@ export function agentStartPolicy(
 			prepareAgentLaunch(
 				{repo: spaces.checkout.repoName, key: issueKey},
 				inputs,
-				{...launchContext(spaces), states: spaces.daos.spaceState},
+				{
+					...launchContext(spaces),
+					brigade: NO_BRIGADE,
+					states: spaces.daos.spaceState,
+				},
 			),
 	};
 }

@@ -13,11 +13,18 @@ import {
 import {
 	checkAgentProfile,
 	getDefaultHomeConfigDir,
+	getNamedAgentProfile,
 	resumeAgentProfile,
 	configPathsOf,
-	unknownAgentProfileMessage,
+	whyUndefined,
+	workspaceAwareAgents,
 	type ConfigPaths,
+	type PappardelleConfig,
+	type ResumeAgentProfile,
 } from './config.ts';
+import {agentStart, launchRecord, storedConversations} from './agent-launch.ts';
+import {launchBrigade, readNeededRoster} from './brigade/launch.ts';
+import {idowAgentLaunch} from './idow-launch.ts';
 import {readCheckout, type CheckoutLookup} from './space-target.ts';
 import {
 	configExists,
@@ -75,6 +82,50 @@ async function repoConfig(): Promise<ConfigRepository> {
 function usage(message: string): number {
 	console.error(`pappardelle --internal-state: ${message}`);
 	return 2;
+}
+
+/** idow's config for a launch, with brigade's roster read first where the kept one won't do. */
+async function idowLaunchConfig(paths: ConfigPaths, wanted?: string) {
+	const repository = await openConfig(fileConfigSource({paths}));
+	const brigade = launchBrigade(repository);
+	await readNeededRoster(repository, {brigade, wanted});
+	return {brigade, snapshot: repository.current()};
+}
+
+function idowAgentProfile(
+	config: PappardelleConfig,
+	daos: StateDaos,
+	{
+		key = '',
+		profile,
+		forced,
+		stationChef,
+		createdIssue,
+	}: {
+		key: string | undefined;
+		profile: string;
+		forced: string | undefined;
+		stationChef: boolean;
+		createdIssue: boolean;
+	},
+): ResumeAgentProfile {
+	if (forced)
+		return {
+			kind: 'configured',
+			profile: getNamedAgentProfile(config, forced, {profile, key}),
+		};
+	const lastRun =
+		key === '' || createdIssue
+			? ({kind: 'none'} as const)
+			: lastRunAgentProfile(key, daos);
+	if (lastRun.kind === 'unreadable') throw lastRun.error;
+	return resumeAgentProfile(config, key, {
+		lastRun: lastRun.kind === 'last-run' ? lastRun : undefined,
+		profile,
+		stationChef:
+			stationChef ||
+			(key !== '' && daos.spaceState.read(key)?.stationChef === true),
+	});
 }
 
 /** The config layers idow reads: `--project-root` is the checkout it runs for, `--main-root` the main checkout it falls back to. */
@@ -199,41 +250,6 @@ const verbs: Record<string, Verb> = {
 	},
 
 	/**
-	 * Record that idow is starting a space's agent session with the agent
-	 * profile `--agent-profile <name>`, a claude one when `--claude` is given.
-	 * The session's hook records the agent's session id under it.
-	 */
-	async 'launch-agent'(args) {
-		const {values, positionals} = parseArgs({
-			args,
-			allowPositionals: true,
-			options: {
-				repo: {type: 'string'},
-				'agent-profile': {type: 'string'},
-				claude: {type: 'boolean'},
-			},
-		});
-		const [key] = positionals;
-		const {repo, 'agent-profile': name} = values;
-		if (!repo || !name || !key || positionals.length !== 1)
-			return usage(
-				'launch-agent needs --repo <name>, --agent-profile <name> and one space key',
-			);
-		const daos = await preparedDaos(repo);
-		if (await daos.agentSwitches.underWay(key)) {
-			console.error(
-				`${key} is switching to another agent; open it again once it has`,
-			);
-			return 1;
-		}
-
-		await daos.spaceState.write(key, {
-			agentProfile: {name, isClaude: values.claude === true},
-		});
-		return 0;
-	},
-
-	/**
 	 * Where the space's worktree is: the one stored for it, else where a new
 	 * space's goes. idow creates it there.
 	 */
@@ -312,50 +328,105 @@ const verbs: Record<string, Verb> = {
 			return usage(
 				'check-agent-profile needs --project-root <dir>, --main-root <dir> and one agent profile name',
 			);
-		const config = requireConfig(await idowConfig(paths));
-		const check = checkAgentProfile(config, name);
+		const {snapshot} = await idowLaunchConfig(paths, name);
+		const check = checkAgentProfile(requireConfig(snapshot), name);
 		if (check.kind === 'known') return 0;
-		console.error(unknownAgentProfileMessage(name, check.names));
+		console.error(check.message);
 		return 1;
 	},
 
 	/**
-	 * The agent profile idow launches a space's agent on, as JSON: the
-	 * ResumeAgentProfile `kind` and its fields, with `name` the agent profile
-	 * to launch. `--profile` is the workspace profile idow selected.
+	 * What idow launches a space's agent on, as JSON (`IdowAgentLaunch`), as the
+	 * TUI resolves it: `--agent-profile`, else what the space last ran, else what
+	 * config gives it. `--profile` is the workspace profile idow selected.
 	 * `--station-chef` says this open marks the space a station chef, which idow
 	 * records only later, and `--created-issue` that this run created the
-	 * space's issue, so nothing its key last ran is the space's. Takes the same
-	 * roots as `check-agent-profile`.
+	 * space's issue, so nothing its key last ran is the space's. Before a new
+	 * issue has its key there is none to give.
+	 *
+	 * `--start` is for the launch itself: it chooses the account of an agent that
+	 * brigade starts, records the launch, under which the agent's hook records
+	 * its session, and adds the `session_id` to resume, a `notice` and
+	 * `warnings`. Takes the same roots as `check-agent-profile`.
 	 */
-	async 'resume-agent-profile'(args) {
+	async 'agent-launch'(args) {
 		const {paths, positionals, values} = idowConfigPaths(
 			args,
-			['repo', 'profile'],
-			['station-chef', 'created-issue'],
+			['repo', 'profile', 'agent-profile'],
+			['station-chef', 'created-issue', 'start'],
 		);
 		const [key] = positionals;
-		const {repo, profile} = values;
-		if (!paths || !repo || !profile || !key || positionals.length !== 1)
+		const {repo, profile, 'agent-profile': forced, start: starts} = values;
+		if (
+			!paths ||
+			!repo ||
+			!profile ||
+			positionals.length > 1 ||
+			(starts && !key)
+		)
 			return usage(
-				'resume-agent-profile needs --project-root <dir>, --main-root <dir>, --repo <name>, --profile <name> and one space key',
+				'agent-launch needs --project-root <dir>, --main-root <dir>, --repo <name>, --profile <name> and, for --start, one space key',
 			);
-		const config = requireConfig(await idowConfig(paths));
+		const {brigade, snapshot} = await idowLaunchConfig(paths);
+		const config = requireConfig(snapshot);
+		const rules = workspaceAwareAgents(config);
 		const daos = await preparedDaos(repo);
-		const lastRun = lastRunAgentProfile(key, daos);
-		if (lastRun.kind === 'unreadable') throw lastRun.error;
-		const resume = resumeAgentProfile(config, key, {
-			lastRun:
-				lastRun.kind === 'last-run' && !values['created-issue']
-					? lastRun.name
-					: undefined,
+		const resume = idowAgentProfile(config, daos, {
+			key,
 			profile,
-			stationChef:
-				values['station-chef'] === true ||
-				daos.spaceState.read(key)?.stationChef === true,
+			forced,
+			stationChef: values['station-chef'] === true,
+			createdIssue: values['created-issue'] === true,
 		});
-		const {profile: launched, ...facts} = resume;
-		console.log(JSON.stringify({...facts, name: launched.name}));
+		if (!starts || !key) {
+			console.log(JSON.stringify(idowAgentLaunch(resume.profile, {rules})));
+			return 0;
+		}
+
+		if (await daos.agentSwitches.underWay(key)) {
+			console.error(
+				`${key} is switching to another agent; open it again once it has`,
+			);
+			return 1;
+		}
+
+		const stored = storedConversations(key, daos);
+		const start = await agentStart(
+			key,
+			{
+				profile: resume.profile,
+				sessionId: stored.sessionId(resume.profile.name),
+				stored,
+			},
+			{brigade},
+		);
+		if (start.kind === 'failed') {
+			console.error(start.reason);
+			return 1;
+		}
+
+		await daos.spaceState.write(key, {
+			agentProfile: launchRecord(start.profile, start.record),
+		});
+		const {name} = start.profile;
+		console.log(
+			JSON.stringify({
+				...idowAgentLaunch(start.profile, {rules}),
+				session_id: start.sessionId ?? '',
+				notice:
+					resume.kind === 'last-run' && resume.configured !== name
+						? `Agent profile: ${name} (the space's last run; config has ${resume.configured})`
+						: '',
+				warnings: [
+					...(resume.kind === 'last-run-undefined'
+						? [
+								`The space last ran agent profile "${resume.lastRun}", ${whyUndefined(config, {name: resume.lastRun, roster: stored.rosterLaunch(resume.lastRun)})}; launching ${name}, so its conversation won't resume`,
+							]
+						: []),
+					...start.warnings,
+				],
+			}),
+		);
 		return 0;
 	},
 
@@ -403,7 +474,7 @@ const verbs: Record<string, Verb> = {
 			return usage(
 				'check-config needs --project-root <dir> and --main-root <dir>',
 			);
-		const snapshot = await idowConfig(paths);
+		const {snapshot} = await idowLaunchConfig(paths);
 		if (!configExists(snapshot)) {
 			console.error(missingConfigMessage(paths.projectDir!));
 			return 1;

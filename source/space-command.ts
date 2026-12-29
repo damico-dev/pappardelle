@@ -21,7 +21,6 @@ import {
 	getSpaceAgentProfile,
 	roleLaunch,
 	sousChefLaunch,
-	unknownAgentProfileMessage,
 	type ConfigLoad,
 	type PappardelleConfig,
 } from './config.ts';
@@ -218,12 +217,11 @@ async function roleOf(
 	const launchedIn = (config: PappardelleConfig) =>
 		agentProfile === undefined
 			? getSpaceAgentProfile(config, key, state)
-			: getNamedAgentProfile(
-					config,
-					agentProfile,
-					state?.issueTitle,
-					state?.profile,
-				);
+			: getNamedAgentProfile(config, agentProfile, {
+					key,
+					issueTitle: state?.issueTitle,
+					profile: state?.profile,
+				});
 	const profile = config ? launchedIn(config) : DEFAULT_RESOLVED_AGENT_PROFILE;
 	return {
 		role,
@@ -532,8 +530,7 @@ async function runGet(args: string[], deps: SpaceCommandDeps): Promise<number> {
 			load.kind === 'valid'
 				? checkAgentProfile(load.config, agentProfile)
 				: undefined;
-		if (check?.kind === 'unknown')
-			return usage(deps, unknownAgentProfileMessage(agentProfile, check.names));
+		if (check?.kind === 'unknown') return usage(deps, check.message);
 	}
 
 	const wanted = fields.length > 0 ? groups : ALL_GROUPS;

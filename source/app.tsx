@@ -269,6 +269,7 @@ import {
 import {qaSimulatorCleanup} from './qa-simulator.ts';
 import {listOpenSpaces} from './space-registry.ts';
 import type {StateDaos} from './state-daos.ts';
+import {launchBrigade} from './brigade/launch.ts';
 import {forgetClosedSpace, forgetConversation} from './space-cleanup.ts';
 import {partnerStartTarget, type StartTarget} from './start-target.ts';
 import {
@@ -1454,6 +1455,7 @@ export default function App({
 								getWorktreePath(daos.spaceIdentities, key),
 							stateDb: daos.dbPath,
 							states: spaceState,
+							brigade: launchBrigade(repository),
 						},
 					);
 					return {

@@ -143,17 +143,12 @@ export function validatePartnerAgents(
 			);
 
 		const profile = raw['agent_profile'];
-		if (
-			typeof profile === 'string' &&
-			profile !== '' &&
-			!references.agentProfiles.has(profile)
-		)
-			errors.push(
-				configError(
-					[...prefix, 'agent_profile'],
-					`agent profile "${profile}" not found in agent_profiles`,
-				),
-			);
+		const problem =
+			typeof profile === 'string' && profile !== ''
+				? references.agentProfileProblem(profile)
+				: undefined;
+		if (problem !== undefined)
+			errors.push(configError([...prefix, 'agent_profile'], problem));
 
 		const init = raw['initialization_command'];
 		if (typeof init === 'string' && /[\r\n]/.test(init.trimEnd()))

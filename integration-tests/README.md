@@ -33,6 +33,15 @@ bun run test:integration agent-switch --backend=rex
 
 Switches a space between stub `claude`, `codex` and `agy` agents through the real commands and hooks: a switch that is taken up, a switch back that resumes the first agent, a profile of the same CLI that goes on with a copy of the conversation, a new agent that can't start, one that never takes the handoff up, one that did work without recording it, one that asks for permission first, which wakes the sous-chef, a switch whose process died, and a closed space opened on another agent. With `--backend=rex` it starts a Rex server of its own. CI runs it on tmux.
 
+## Roster launches
+
+```bash
+bun run test:integration roster-launch
+bun run test:integration roster-launch --backend=rex
+```
+
+Starts spaces with `brigade.enabled` on, a fake `brigade` and stub `claude` and `codex` agents: a space opened before the switch resumes on its old agent profile, that profile's name starts new spaces on the roster agent it stands for, a roster name starts at its effort, a profile no agent stands for launches as before, a failing brigade stops no launch, and a space switches between two agents of the roster. Each space is started again to check its conversation, account and resume record. With `--backend=rex` it starts a Rex server of its own. CI runs it on tmux.
+
 ## Rail boxes
 
 ```bash
@@ -165,7 +174,7 @@ bun integration-tests/verify-workspace-deinit.ts
 # Bash keyword matching (idow match_profiles function)
 bash integration-tests/verify-bash-keyword-matching.sh
 
-# claude.model / claude.effort, config → both resolvers → real launch → live claude
+# claude.model / claude.effort, config → resolved launch → real launch → live claude
 # (--no-live skips the one real `claude --print` call)
 test/helpers/tmux-guard-run.sh bun integration-tests/verify-claude-model-effort.ts
 
@@ -178,19 +187,19 @@ bun integration-tests/verify-watchlist.ts
 
 ## Scripts
 
-| Script                            | What it verifies                                                                                                                                             |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `verify-linear.ts`                | getIssue, searchAssignedIssues, label parsing, caching, batch fetch, state colors                                                                            |
-| `verify-jira.ts`                  | Same as Linear but via acli CLI                                                                                                                              |
-| `verify-beads.ts`                 | Same as Linear but via the bd CLI; read-only unless `BEADS_WRITE=1`                                                                                          |
-| `verify-github.ts`                | PR detection by branch name, changedFiles count, buildPRUrl                                                                                                  |
-| `verify-gitlab.ts`                | MR detection by branch name, diff file count, buildPRUrl                                                                                                     |
-| `verify-config.ts`                | Config loading, validation, profiles, watchlist, keybindings, Claude config                                                                                  |
-| `verify-watchlist.ts`             | Full pipeline: config → provider fetch → label filter → workspace decision                                                                                   |
-| `verify-comments.ts`              | createComment on Linear and/or Jira (posts real comments)                                                                                                    |
-| `verify-workspace-deinit.ts`      | Command execution, variable expansion, continue_on_error, cwd fallback                                                                                       |
-| `verify-bash-keyword-matching.sh` | Bash `match_profiles()` in idow: word boundaries, multi-word keywords, false positives                                                                       |
-| `verify-claude-model-effort.ts`   | `claude.model`/`claude.effort` across all 3 config layers: bash and TS resolvers agree, flags reach the real `claude` command line, live claude accepts them |
+| Script                            | What it verifies                                                                                                                |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `verify-linear.ts`                | getIssue, searchAssignedIssues, label parsing, caching, batch fetch, state colors                                               |
+| `verify-jira.ts`                  | Same as Linear but via acli CLI                                                                                                 |
+| `verify-beads.ts`                 | Same as Linear but via the bd CLI; read-only unless `BEADS_WRITE=1`                                                             |
+| `verify-github.ts`                | PR detection by branch name, changedFiles count, buildPRUrl                                                                     |
+| `verify-gitlab.ts`                | MR detection by branch name, diff file count, buildPRUrl                                                                        |
+| `verify-config.ts`                | Config loading, validation, profiles, watchlist, keybindings, Claude config                                                     |
+| `verify-watchlist.ts`             | Full pipeline: config → provider fetch → label filter → workspace decision                                                      |
+| `verify-comments.ts`              | createComment on Linear and/or Jira (posts real comments)                                                                       |
+| `verify-workspace-deinit.ts`      | Command execution, variable expansion, continue_on_error, cwd fallback                                                          |
+| `verify-bash-keyword-matching.sh` | Bash `match_profiles()` in idow: word boundaries, multi-word keywords, false positives                                          |
+| `verify-claude-model-effort.ts`   | `claude.model`/`claude.effort` across all 3 config layers: flags reach the real `claude` command line, live claude accepts them |
 
 ## Environment Variables
 

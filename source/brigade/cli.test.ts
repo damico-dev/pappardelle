@@ -14,20 +14,13 @@ import {stopPids} from '../../test/helpers/processes.ts';
 import {teardown} from '../../test/helpers/teardown.ts';
 import {tempDir} from '../../test/helpers/temp-dir.ts';
 import {until} from '../../test/helpers/wait.ts';
-import type {PappardelleConfig} from '../config.ts';
 import {isPidAlive} from '../file-lock.ts';
 import {brigadeCli, openBrigade} from './cli.ts';
-
-const config = (enabled: boolean): PappardelleConfig => ({
-	version: 1,
-	profiles: {},
-	brigade: {enabled},
-});
 
 const opened = (fake: FakeBrigade, enabled = true) =>
 	openBrigade(
 		{
-			config: config(enabled),
+			roster: {kind: enabled ? 'none' : 'off'},
 			brigade: {kind: 'installed', path: fake.path},
 		},
 		process.env,
@@ -141,6 +134,20 @@ test('a refresh that fails asks brigade nothing more', async () => {
 	]);
 });
 
+test('the agents are read in what a slow refresh left of its time', async () => {
+	const fake = fakeBrigade({
+		body: `[ "$1" = agents ] && exec sleep 5
+sleep 0.4
+cat "$(dirname "$0")/brigade-capacity.json"`,
+	});
+	const from = Date.now();
+	const outcome = await brigadeCli(fake.path, process.env, {
+		refreshTimeoutMs: 800,
+	}).capacity({refresh: true});
+	expect(outcome).toMatchObject({kind: 'unreadable', timedOut: true});
+	expect(Date.now() - from).toBeLessThan(2500);
+});
+
 test('with the switch off nothing is started', async () => {
 	const fake = fakeBrigade();
 	const brigade = opened(fake, false);
@@ -232,4 +239,22 @@ test('lists only the runs going, wherever they run', async () => {
 			},
 		],
 	});
+});
+
+test('only a brigade that refuses the command itself has no open; one that fails may have it', async () => {
+	const canOpen = async (fake: FakeBrigade) =>
+		brigadeCli(fake.path, process.env).canOpen();
+	expect(await canOpen(fakeBrigade())).toBe('yes');
+	expect(
+		await canOpen(
+			fakeBrigade({
+				body: `echo "error: unrecognized subcommand 'open'" >&2; exit 2`,
+			}),
+		),
+	).toBe('no');
+	expect(
+		await canOpen(
+			fakeBrigade({body: 'echo "brigade: bad roster" >&2; exit 1'}),
+		),
+	).toBe('unknown');
 });

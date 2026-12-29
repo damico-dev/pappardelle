@@ -20,14 +20,21 @@ import {
 	ensuredRunning,
 	prepareAgentLaunch,
 	spaceAgentLaunch,
+	storedConversations,
 	storedLaunchOf,
 } from './agent-launch.ts';
 import {submitPrompt} from './agent-send.ts';
 import type {AgentStateRead} from './agent-state.ts';
 import type {SpaceRef, TerminalBackend} from './backend-port.ts';
+import {
+	readNeededRoster,
+	startOnRoster,
+	type LaunchBrigade,
+} from './brigade/launch.ts';
+import {onAccount, onOtherLogin} from './brigade/roster-profile.ts';
 import {codexControlSocket, endThread} from './codex-app-server.ts';
 import type {ConfigRepository} from './config-repository.ts';
-import {bareAgentProfile} from './config.ts';
+import {bareAgentProfile, type ResolvedAgentProfile} from './config.ts';
 import {
 	cliHome,
 	eventsWithin,
@@ -103,8 +110,9 @@ export type SwitchCommandDeps = {
 		| 'spaceState'
 		| 'dbPath'
 	>;
-	config: Pick<ConfigRepository, 'current'>;
+	config: Pick<ConfigRepository, 'current' | 'refresh'>;
 	definitions: LaunchDefinitions;
+	brigade: LaunchBrigade;
 	tracker: Pick<IssueTrackerProvider, 'name' | 'buildIssueUrl'>;
 	/** The backend this process may end sessions with, which supervision may not. */
 	backend(): Promise<TerminalBackend>;
@@ -157,9 +165,9 @@ async function runningOn(
 			reason: `what ${key}'s agent runs on can't be read`,
 		};
 	const {name} = lastRun;
-	const found = definitions.named(key, name);
+	const found = definitions.recorded(key, name);
 	if (found.kind === 'defined') return found;
-	const sessionId = daos.agentSessions.read(key, name);
+	const sessionId = storedConversations(key, daos).sessionId(name);
 	if (sessionId !== undefined)
 		for (const cli of HANDOFF_CLIS) {
 			const profile = bareAgentProfile(name, cli);
@@ -169,7 +177,7 @@ async function runningOn(
 
 	return {
 		kind: 'undefined',
-		reason: `${key} runs on ${name}, which is no longer defined`,
+		reason: `${key} runs on ${found.reason}`,
 	};
 }
 
@@ -184,8 +192,9 @@ function maySwitch(caller: Caller, key: string, stations: Stations): boolean {
 }
 
 function commandFound(
-	profile: Parameters<typeof profileSideCommand>[0],
+	profile: Pick<ResolvedAgentProfile, 'command' | 'env' | 'roster'>,
 ): boolean {
+	if (profile.roster) return Bun.which(profile.roster.brigade) !== null;
 	const side = profileSideCommand(profile);
 	// A command line that can't be read is the shell's to find.
 	if (!side) return true;
@@ -193,12 +202,35 @@ function commandFound(
 	return Bun.which(executable, {PATH: env['PATH'] ?? ''}) !== null;
 }
 
+/** The agent to switch to with its account chosen, or why it can't start. */
+async function switchTarget(
+	key: string,
+	profile: ResolvedAgentProfile,
+	{daos, brigade}: Pick<SwitchCommandDeps, 'daos' | 'brigade'>,
+): Promise<LaunchDefinition> {
+	const {roster} = profile;
+	if (!roster) return {kind: 'defined', profile};
+	const start = await startOnRoster(
+		{...profile, roster},
+		storedConversations(key, daos),
+		brigade,
+	);
+	if (start.kind === 'failed') return {kind: 'undefined', reason: start.reason};
+	// The old agent isn't ended for one that likely can't start.
+	if (start.unread !== undefined)
+		return {
+			kind: 'undefined',
+			reason: `${profile.name} can't start: ${start.unread}`,
+		};
+	return {kind: 'defined', profile: {...start.profile, name: profile.name}};
+}
+
 /**
  * Checks everything that can be checked while the old agent still runs, and
  * starts the switch. A refusal has changed nothing.
  */
 export async function requestSwitch(
-	{key, agentProfile, interrupt, note, caller, reopen}: SwitchRequest,
+	{key, agentProfile: askedFor, interrupt, note, caller, reopen}: SwitchRequest,
 	deps: SwitchCommandDeps,
 ): Promise<SwitchRequested> {
 	const refused = (reason: string) =>
@@ -212,6 +244,10 @@ export async function requestSwitch(
 		return refused(
 			`${key} is a partner agent; change its agent_profile under agents:`,
 		);
+	await readNeededRoster(deps.config, {
+		wanted: askedFor,
+		brigade: deps.brigade,
+	});
 	const {load} = deps.config.current();
 	if (load.kind !== 'valid')
 		return refused(
@@ -226,7 +262,7 @@ export async function requestSwitch(
 		);
 	if (!reopen && !stations.open.has(key))
 		return refused(
-			`${key} is not open; open it with --agent-profile ${agentProfile} instead`,
+			`${key} is not open; open it with --agent-profile ${askedFor} instead`,
 		);
 	const underWay = await daos.agentSwitches.underWay(key);
 	if (underWay)
@@ -234,12 +270,19 @@ export async function requestSwitch(
 			kind: 'refused',
 			reason: `${key} is already being switched (${underWay.id})`,
 		};
-	const wanted = definitions.named(key, agentProfile);
+	const wanted = definitions.named(key, askedFor);
 	if (wanted.kind === 'undefined') return refused(wanted.reason);
+	const agentProfile = wanted.profile.name;
+	const standsInFor =
+		askedFor === agentProfile
+			? daos.spaceState.rosterLaunches(key).get(agentProfile)?.from
+			: askedFor;
 	const already = () =>
 		reopen
 			? ({kind: 'no-handoff', reason: null} as const)
-			: refused(`${key} already runs on ${agentProfile}`);
+			: refused(
+					`${key} already runs on ${agentProfile}${standsInFor ? `, brigade's agent for ${standsInFor}` : ''}`,
+				);
 	const lastRun = lastRunAgentProfile(key, daos);
 	if (reopen && lastRun.kind === 'none') return already();
 	if (lastRun.kind === 'last-run' && lastRun.name === agentProfile)
@@ -248,19 +291,19 @@ export async function requestSwitch(
 	if (worktree === null) return refused(`${key} has no worktree`);
 	const running = await runningOn(key, lastRun, worktree, deps);
 	if (running.kind === 'undefined') return refused(running.reason);
-	const [old, target] = [running.profile, wanted.profile];
+	const old = running.profile;
 	const from = old.name;
 	if (from === agentProfile) return already();
-	const [fromCli, toCli] = [handoffCli(old), handoffCli(target)];
+	const fromCli = handoffCli(old);
 	for (const [name, cli] of [
 		[from, fromCli],
-		[agentProfile, toCli],
+		[agentProfile, handoffCli(wanted.profile)],
 	])
 		if (cli === null)
 			return refused(
 				`${name} runs neither Claude, Codex nor agy, the agents a handoff can be made for`,
 			);
-	if (!commandFound(target))
+	if (!commandFound(wanted.profile))
 		return refused(`${agentProfile}'s command is not installed`);
 	const backend = await deps.backend();
 	if (!backend.runtime.endAgent)
@@ -273,15 +316,27 @@ export async function requestSwitch(
 		return refused(
 			`${key} is in the middle of a turn. Wait until it is idle, or pass --interrupt to end it as it is`,
 		);
-	const sessionId = daos.agentSessions.read(key, from) ?? null;
+	const sessionId = storedConversations(key, daos).sessionId(from) ?? null;
 	if (reopen && sessionId === null)
 		return refused(`no conversation of ${from} is on record`);
+	const chosen = await switchTarget(key, wanted.profile, deps);
+	if (chosen.kind === 'undefined') return refused(chosen.reason);
+	const target = chosen.profile;
+	// Without brigade it may start as the profile it stands for.
+	if (!commandFound(target))
+		return refused(`${agentProfile}'s command is not installed`);
 	const id = crypto.randomUUID().slice(0, 8);
 	const begun = await daos.agentSwitches.begin({
 		id,
 		key,
 		from: {agentProfile: from, cli: fromCli!, sessionId},
-		to: {agentProfile, cli: toCli!},
+		to: {
+			agentProfile,
+			cli: handoffCli(target)!,
+			...(wanted.profile.roster && {
+				roster: {name: askedFor, account: target.roster?.account ?? null},
+			}),
+		},
 		requestedBy: caller.kind === 'space' ? caller.key : null,
 		note,
 		interrupt,
@@ -436,18 +491,37 @@ async function runDeps(
 	// A name with no definition left, or one of another CLI by now, still has
 	// its conversation in its own CLI's files.
 	const profileOf = (name: string, cli: HandoffCli) => {
-		const found = deps.definitions.named(key, name);
-		return found.kind === 'defined' && handoffCli(found.profile) === cli
-			? found.profile
-			: bareAgentProfile(name, cli);
+		const {roster} = row.to;
+		const found =
+			name === row.to.agentProfile
+				? deps.definitions.named(key, roster?.name ?? name)
+				: deps.definitions.recorded(key, name);
+		if (found.kind === 'undefined') return bareAgentProfile(name, cli);
+		const profile =
+			found.profile.roster && roster?.account && name === row.to.agentProfile
+				? onAccount(
+						{...found.profile, roster: found.profile.roster},
+						roster.account,
+					)
+				: found.profile;
+		return handoffCli(profile) === cli ? profile : bareAgentProfile(name, cli);
 	};
 
 	const before = daos.registry.phase(key);
 	const homeOf = (name: string, cli: HandoffCli): CliHome =>
 		cliHome(cli, profileOf(name, cli), worktree);
+	/** Only brigade knows where another login keeps its conversations. */
+	const ownHome = ({
+		agentProfile,
+		cli,
+	}: {
+		agentProfile: string;
+		cli: HandoffCli;
+	}) => !onOtherLogin(profileOf(agentProfile, cli));
 	const recorded = {
 		agentProfile: state?.agentProfile,
 		sessions: daos.agentSessions.records(key),
+		launches: daos.spaceState.rosterLaunches(key),
 	};
 	let running: {agentProfile: string; cli: HandoffCli} = row.from;
 	let startedAt = deps.now().toISOString();
@@ -493,6 +567,7 @@ async function runDeps(
 						worktreePath: async () => worktree,
 						stateDb: daos.dbPath,
 						states: daos.spaceState,
+						brigade: deps.brigade,
 					},
 				),
 		});
@@ -580,7 +655,8 @@ async function runDeps(
 	const toHome = homeOf(row.to.agentProfile, row.to.cli);
 	return {
 		switches: daos.agentSwitches,
-		sharesHome: fromHome.dir === toHome.dir,
+		sharesHome:
+			fromHome.dir === toHome.dir && ownHome(row.from) && ownHome(row.to),
 		now: deps.now,
 		waitForChange: async ms => stateChange(daos.dbPath, ms),
 		spaceOpen() {
@@ -626,8 +702,15 @@ async function runDeps(
 		},
 		async endAgent() {
 			const ended = await runtime.endAgent!(space);
-			if (ended.kind !== 'killed' || running.cli !== 'codex') return ended;
-			const threadId = daos.agentSessions.read(key, running.agentProfile);
+			if (
+				ended.kind !== 'killed' ||
+				running.cli !== 'codex' ||
+				!ownHome(running)
+			)
+				return ended;
+			const threadId = storedConversations(key, daos).sessionId(
+				running.agentProfile,
+			);
 			if (!threadId) return ended;
 			// Codex's daemon goes on with a turn its TUI left.
 			const home = homeOf(running.agentProfile, 'codex');
@@ -655,12 +738,15 @@ async function runDeps(
 		async restoreRecords() {
 			await daos.agentSessions.restore(key, recorded.sessions);
 			await daos.spaceState.write(key, {agentProfile: recorded.agentProfile});
+			await daos.spaceState.restoreRosterLaunches(key, recorded.launches);
 		},
 		markWorktree,
 		async didWork(mark) {
 			const {agentProfile, cli} = running;
 			return !(await sameWork(mark, markWorktree, async () => {
-				const sessionId = daos.agentSessions.read(key, agentProfile);
+				const sessionId = storedConversations(key, daos).sessionId(
+					agentProfile,
+				);
 				if (!sessionId) return null;
 				const home = homeOf(agentProfile, cli);
 				const transcript = await transcriptOf(home, sessionId);

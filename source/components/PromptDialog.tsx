@@ -10,10 +10,11 @@ import {maybeStripSkinTones, useTmuxSkinToneWide} from '../tmux-skin-tone.ts';
 import {
 	determineProfileForInput,
 	exampleIssueKeys,
+	getAgentProfile,
 	listAgentProfiles,
+	listRosterAgents,
 	loadBeadsIssuePrefix,
 	readBeadsIssuePrefix,
-	resolveAgentProfileName,
 	type PappardelleConfig,
 	type ProfileSelection,
 } from '../config.ts';
@@ -57,8 +58,13 @@ import {pickAgentProfileInPopup} from '../popup/agent-profile.ts';
 import {
 	agentProfileRequest,
 	cutAgentProfileName,
+	pickedAgentProfile,
+	roomLabels,
+	rosterChoices,
 	withAgentProfilePick,
 } from '../agent-profile-picker.ts';
+import {offeredAgents} from '../brigade/offered.ts';
+import {effortsOf} from '../brigade/roster-name.ts';
 import {useTuiServices} from '../tui-services.tsx';
 import {ReadyWorkList, useReadyWork} from './ReadyWork.tsx';
 import {INPUT_INDEX, resolveSubmission} from './ready-picker.ts';
@@ -235,7 +241,10 @@ export default function PromptDialog({
 	}, [config, effectiveInput, beadsPrefix]);
 	const canOverrideAgent = useMemo(
 		() =>
-			hasPopup && config !== null && listAgentProfiles(config, {}).length > 1,
+			hasPopup &&
+			config !== null &&
+			listRosterAgents(config).length + listAgentProfiles(config, {}).length >
+				1,
 		[config, hasPopup],
 	);
 	const opensPicker =
@@ -360,7 +369,7 @@ export default function PromptDialog({
 						effectiveInput.trim(),
 						chosen.name,
 						ready.onRow,
-						agentOverrides[rowKey(chosen)] ?? null,
+						pickedAgent(chosen),
 					);
 				}
 
@@ -400,6 +409,19 @@ export default function PromptDialog({
 		}
 	});
 
+	/** The row's own agent, or undefined where idow finds its profile out. */
+	const ownAgent = (option: ProfileOption, from: PappardelleConfig) =>
+		option.kind === 'profile'
+			? getAgentProfile(from, undefined, option.name ?? undefined)
+			: undefined;
+
+	const pickedAgent = (option: ProfileOption): string | null => {
+		const picked = agentOverrides[rowKey(option)];
+		return picked === undefined || config === null
+			? null
+			: pickedAgentProfile(picked, ownAgent(option, config));
+	};
+
 	const chooseAgentProfile = async (
 		option: ProfileOption,
 		loadedConfig: PappardelleConfig,
@@ -408,22 +430,27 @@ export default function PromptDialog({
 		agentPopupOpen.current = true;
 		let name: string | null;
 		try {
-			const agentProfiles = listAgentProfiles(
-				loadedConfig,
-				agentProfileSources(openedWith),
-			);
+			const agents = listRosterAgents(loadedConfig);
+			const agentProfiles = [
+				...rosterChoices(
+					agents.map(agent => ({...agent, efforts: effortsOf(agent)})),
+				),
+				...listAgentProfiles(loadedConfig, agentProfileSources(openedWith)),
+			];
+			// The read also keeps the roster, so the next picker has what is new.
+			const rooms =
+				openedWith.roster.kind === 'off'
+					? undefined
+					: services.brigade
+							.read()
+							.then(({outcome}) => roomLabels(offeredAgents(agents, outcome)));
 			name = await pickAgentProfileInPopup(
 				services,
 				agentProfileRequest(
 					agentProfiles,
-					option.kind === 'profile'
-						? resolveAgentProfileName(
-								loadedConfig,
-								undefined,
-								option.name ?? undefined,
-							)
-						: '',
+					ownAgent(option, loadedConfig)?.name ?? '',
 					agentOverrides[key],
+					rooms,
 				),
 			);
 		} finally {

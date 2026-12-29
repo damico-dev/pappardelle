@@ -73,7 +73,7 @@ pip install pytest
 test/helpers/tmux-guard-run.sh pytest plugins/pappardelle/hooks/ -v
 ```
 
-Hook status and program status go through the status daemon, which keeps them in memory; the rest of the state is in SQLite. Each test process gets a database and a status socket of its own, never yours. The hook tests need `bun` on `PATH`: the CLI creates the database they write to.
+Hook status and program status go through the status daemon, which keeps them in memory; the rest of the state is in SQLite. brigade's roster is the exception, in `~/.pappardelle/brigade-roster.json`: whether a config is valid depends on it, and what reads the config has no database open yet, and may run before there is one. Each test process gets a database and a status socket of its own, never yours. The hook tests need `bun` on `PATH`: the CLI creates the database they write to.
 
 `scripts/unit-tests.ts` runs `bun test --parallel`: test files spread across worker processes, each file in a fresh global with its own copy of every module, and the tests within a file one after another. Run the unit tests through it, not with a bare `bun test`: `test/helpers/test-guard.ts`, preloaded into every test file by `bunfig.toml`, stops any file that runs outside the environment it sets up.
 
@@ -129,7 +129,7 @@ To add a backend:
 
 ## Adding a built-in agent
 
-`scripts/builtin-agents.json` holds the defaults each known agent CLI gets (model, effort and prompt flag templates, resume args, skill prefix, and `rules_args`, the flag that hands it the companion rules at launch), keyed by the command's basename. An entry holds only what its CLI has, so pi's has just `rules_args`. The claude entry follows Claude gating (`is_claude`). Both the TUI (`source/builtin-agents.ts`) and `idow` (`scripts/resolve-agent-config.sh`) read it, so supporting a new CLI is one entry there. If the CLI has hooks, `plugins/pappardelle/hooks/record-agent-session.py` can record its session id for `{session_id}`; register it from `source/plugin-install.ts`, in the plugin the way `.antigravity-plugin/` does for agy, or in the CLI's own hooks file the way Codex gets it when the CLI trusts plugin hooks by the whole plugin's contents.
+`scripts/builtin-agents.json` holds the defaults each known agent CLI gets (model, effort and prompt flag templates, resume args, skill prefix, and `rules_args`, the flag that hands it the companion rules at launch), keyed by the command's basename. An entry holds only what its CLI has, so pi's has just `rules_args`. The claude entry follows Claude gating (`is_claude`). The TUI and `idow` resolve a launch with the same code (`source/config.ts`; `idow` asks for it with `--internal-state agent-launch`), so supporting a new CLI is one entry there. If the CLI has hooks, `plugins/pappardelle/hooks/record-agent-session.py` can record its session id for `{session_id}`; register it from `source/plugin-install.ts`, in the plugin the way `.antigravity-plugin/` does for agy, or in the CLI's own hooks file the way Codex gets it when the CLI trusts plugin hooks by the whole plugin's contents.
 
 For `space_state` and `space_answer` to read a CLI's pending prompt from its own record rather than the screen, write an `AgentPrompts` adapter (`source/agent-prompts.ts`), add its case to `promptsFor` (`source/prompts-for.ts`) and run `promptsContract` (`test/helpers/prompts-contract.ts`) against it. An adapter whose agent takes answers by API returns a `reply`; one read from hooks or a transcript returns `reply: null` and the answer is pressed as keys.
 

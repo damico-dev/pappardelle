@@ -1,5 +1,5 @@
 // What `brigade capacity --json`, `agents --json` and `runs --json` print, as
-// version 0.22.3 does for the built-in accounts and one local server.
+// version 0.23.0 does for the built-in accounts and one local server.
 
 type Json = Record<string, unknown>;
 
@@ -56,12 +56,12 @@ const account = (name: string, agents: string[], rest: Json): Json => ({
 export function capacityReport(over: Record<string, Json> = {}): Json {
 	return {
 		accounts: [
-			account('claude', ['fable', 'opus', 'sonnet'], {
+			account('claude', ['fable', 'opus', 'sonnet', 'haiku'], {
 				quotas: [...CLAUDE_QUOTAS, FABLE_QUOTA],
 				quotas_read_at: READ_AT,
 				...over['claude'],
 			}),
-			account('codex', ['sol', 'astra'], {
+			account('codex', ['sol', 'astra', 'luna'], {
 				quotas: CODEX_QUOTAS,
 				quotas_read_at: READ_AT,
 				...over['codex'],
@@ -118,12 +118,27 @@ const AGENTS: Json[] = [
 		routes: [claude('opus')],
 	},
 	{
+		name: 'haiku',
+		class: 'fast',
+		best_for: 'cheap tasks',
+		free: true,
+		routes: [claude('haiku')],
+	},
+	{
 		name: 'sol',
+		class: 'standard',
 		free: true,
 		routes: [route('codex', 'codex', 'gpt-6.2-sol', {quotas: CODEX_QUOTAS})],
 	},
 	{
+		name: 'luna',
+		class: 'fast',
+		free: true,
+		routes: [route('codex', 'codex', 'gpt-6-luna', {quotas: CODEX_QUOTAS})],
+	},
+	{
 		name: 'neon',
+		class: 'standard',
 		free: true,
 		routes: [route('agy', 'agy', 'gemini-4-neon', {quotas: AGY_QUOTAS})],
 	},

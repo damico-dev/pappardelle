@@ -47,11 +47,32 @@ import {
 	warnDeprecatedClaudeFields,
 } from './config-deprecation.ts';
 import {
-	builtinAgentDefaults,
 	isClaudeAgentProfile,
 	supportsSousChefPrompt,
 	type LaunchField,
 } from './config-launch-flags.ts';
+import {
+	BUILTIN_CLAUDE_AGENT_PROFILE,
+	resolveAgentProfile,
+	type ResolvedAgentProfile,
+} from './resolved-agent-profile.ts';
+import {
+	effortsOf,
+	parseRosterName,
+	rosterName,
+	rosterNameProblem,
+} from './brigade/roster-name.ts';
+import {
+	onAccount,
+	sharesConversation,
+	rosterProfile,
+	translate,
+	type AgentArgs,
+	type RosterLaunch,
+	type RosterProfile,
+	type RosterRecord,
+} from './brigade/roster-profile.ts';
+import type {RosterAgent} from './brigade/roster.ts';
 import {WHOLE_CONFIG, type ConfigChecks} from './config-checks.ts';
 import {configErrors} from './config-validation.ts';
 import type {TerminalBackendName} from './backend.ts';
@@ -60,6 +81,12 @@ import {
 	type StatusNotificationsMode,
 } from './status-notifications.ts';
 import type {PartnerAgentConfig} from './partner-agent-config.ts';
+
+export {
+	bareAgentProfile,
+	DEFAULT_RESOLVED_AGENT_PROFILE,
+	type ResolvedAgentProfile,
+} from './resolved-agent-profile.ts';
 
 // ============================================================================
 // Types
@@ -315,6 +342,8 @@ export interface Profile {
 	 * `companion_command`).
 	 */
 	agent_profile?: string;
+	/** Replaces the top-level `agent_env` for the profile's spaces; `{}` clears it. */
+	agent_env?: Record<string, string>;
 	/**
 	 * Initial prompt sent to the agent on first launch (positional argument,
 	 * agent-agnostic). Overrides the top-level `initialization_command`.
@@ -401,6 +430,8 @@ export interface SousChefConfig {
 	 * mode is on. Absent or '' ⇒ the top-level `agent_profile`.
 	 */
 	agent_profile?: string;
+	/** Replaces the top-level `agent_env` for the sous-chef; `{}` clears it. */
+	agent_env?: Record<string, string>;
 	/**
 	 * tmux key (e.g. `M-s`) that jumps to the sous-chef: it selects the main
 	 * space and focuses its agent pane from any pane in Pappardelle's window.
@@ -424,7 +455,10 @@ export interface StationChefConfig {
 }
 
 export interface BrigadeConfig {
-	/** Read what each account has left from the brigade CLI. Off by default. */
+	/**
+	 * Launch spaces on the agents of brigade's roster, and read what each
+	 * account has left. Off by default.
+	 */
 	enabled?: boolean;
 }
 
@@ -445,8 +479,20 @@ export interface PappardelleConfig {
 	 * always exists; defining `agent_profiles.claude` shadows it.
 	 */
 	agent_profiles?: Record<string, AgentProfileConfig>;
-	/** Default agent profile for all profiles — a name from `agent_profiles:` (or `claude`). */
+	/**
+	 * Default agent profile for all profiles — a name from `agent_profiles:` (or
+	 * `claude`), or with `brigade.enabled` an agent of brigade's roster such as
+	 * `opus:high`.
+	 */
 	agent_profile?: string;
+	/**
+	 * Environment variables every agent starts with. A profile's or the
+	 * sous-chef's own `agent_env` replaces the whole map, and an agent profile's
+	 * `env` goes over it.
+	 */
+	agent_env?: Record<string, string>;
+	/** Arguments for the agents brigade starts, by the harness they run on. */
+	agent_args?: AgentArgs;
 	/**
 	 * Partner agents: permanent rows under the main agent in the top section
 	 * of the rail, keyed by name. They have no issue and no worktree; each runs
@@ -541,7 +587,17 @@ export interface PappardelleConfig {
 	hooks?: HooksConfig;
 	keybindings?: KeybindingConfig[];
 	profiles: Record<string, Profile>;
+	/** Not a setting: what the loaded config has of brigade, while it is on. */
+	roster?: BrigadeRoster;
 }
+
+/** The agents a config can launch through brigade. */
+export type BrigadeRoster = {
+	/** brigade's executable. */
+	brigade: string;
+	/** Null when brigade was never read. */
+	agents: RosterAgent[] | null;
+};
 
 // ============================================================================
 // Config Loading
@@ -1883,11 +1939,8 @@ function resolveClaudeLaunchField(
 	profileName?: string,
 ): string {
 	const profile = selectProfile(config, issueTitle, profileName);
-	const profileValue = profile?.claude?.[field];
-	if (profileValue !== undefined) {
-		return profileValue;
-	}
-	return config.claude?.[field] ?? '';
+	// Trimmed as an agent profile's own fields are (lookupAgentProfile).
+	return (profile?.claude?.[field] ?? config.claude?.[field] ?? '').trimEnd();
 }
 
 /**
@@ -1914,34 +1967,26 @@ function resolveAgentLaunchField(
 }
 
 /**
- * The deprecated `claude.extra_args` for a claude agent profile, profile list
- * over top-level list. Other CLIs never get them, since they are claude flags.
+ * The deprecated `claude.extra_args`, profile list over top-level list, for a
+ * claude agent alone: they are claude flags.
  */
 function resolveClaudeExtraArgs(
 	config: PappardelleConfig,
-	definition: AgentProfileConfig,
 	issueTitle?: string,
 	profileName?: string,
 ): string[] {
-	if (!isClaudeAgentProfile(definition)) return [];
-	return (
+	const args =
 		selectProfile(config, issueTitle, profileName)?.claude?.extra_args ??
 		config.claude?.extra_args ??
-		[]
-	);
+		[];
+	// One written as a YAML block scalar ends in a newline.
+	return args.map(arg => arg.trimEnd());
 }
-
-/**
- * The agent profile every config gets without any `agent_profiles:` section.
- * Defining `agent_profiles.claude` shadows this.
- */
-const BUILTIN_CLAUDE_AGENT_PROFILE: AgentProfileConfig = {command: 'claude'};
 
 /**
  * The named agent profile's definition, built-in claude when undefined.
  * Trailing whitespace is trimmed: a YAML block scalar (`args: >`) ends in a
  * newline, which would submit the typed launch line early.
- * resolve-agent-config.sh trims the same way.
  */
 function lookupAgentProfile(
 	config: PappardelleConfig,
@@ -1958,86 +2003,6 @@ function lookupAgentProfile(
 }
 
 /**
- * An agent profile resolved for a workspace, ready for command assembly.
- * `resumeArgs === undefined` means "no resume attempt — launch directly".
- */
-export interface ResolvedAgentProfile {
-	name: string;
-	command: string;
-	args: string;
-	resumeArgs?: string;
-	isClaude: boolean;
-	/**
-	 * Values to launch with. `''` passes no flag, which keeps the launch
-	 * byte-identical for configs that never mention model, effort, or mode.
-	 */
-	model: string;
-	effort: string;
-	mode: string;
-	/** Flag templates for model/effort/mode; undefined means the CLI gets none. */
-	modelArgs?: string;
-	effortArgs?: string;
-	modeArgs?: string;
-	promptArgs?: string;
-	/** The deprecated `claude.extra_args`, rendered after model/effort/mode. */
-	extraArgs: string[];
-	skillPrefix: string;
-	/** How the agent takes the companion rules at launch; see agentRulesFlags. */
-	rulesArgs: string[];
-	env: Record<string, string>;
-}
-
-/**
- * Apply the claude-gating predicate and built-in defaults to one agent
- * profile. `resume_args: ''` is an explicit "no resume attempt", matching the
- * bash resolvers, where an empty value means launch directly; only an absent
- * field gets the built-in default.
- */
-function resolveAgentProfile(
-	name: string,
-	definition: AgentProfileConfig,
-): ResolvedAgentProfile {
-	const isClaude = isClaudeAgentProfile(definition);
-	const builtin = builtinAgentDefaults(definition);
-	const resumeArgs =
-		(definition.resume_args ?? builtin.resume_args) || undefined;
-
-	return {
-		name,
-		command: definition.command,
-		args: definition.args ?? '',
-		resumeArgs,
-		isClaude,
-		model: definition.model ?? '',
-		effort: definition.effort ?? '',
-		mode: definition.mode ?? '',
-		modelArgs: definition.model_args ?? builtin.model_args,
-		effortArgs: definition.effort_args ?? builtin.effort_args,
-		modeArgs: definition.mode_args ?? builtin.mode_args,
-		promptArgs: definition.prompt_args ?? builtin.prompt_args,
-		extraArgs: [],
-		skillPrefix: definition.skill_prefix ?? builtin.skill_prefix ?? '/',
-		rulesArgs: builtin.rules_args ?? [],
-		env: definition.env ?? {},
-	};
-}
-
-/** An agent CLI as it comes, with no settings of the user's, under `name`. */
-export function bareAgentProfile(
-	name: string,
-	command: string,
-): ResolvedAgentProfile {
-	return resolveAgentProfile(name, {command});
-}
-
-/**
- * What getAgentProfile returns for a config with no agent profile settings.
- * buildAgentResumeCommand defaults to it.
- */
-export const DEFAULT_RESOLVED_AGENT_PROFILE: ResolvedAgentProfile =
-	resolveAgentProfile('claude', BUILTIN_CLAUDE_AGENT_PROFILE);
-
-/**
  * Resolve which agent profile a workspace profile's spaces run, the main
  * space and station chefs aside (see spaceAgentProfileName).
  *
@@ -2051,7 +2016,7 @@ export const DEFAULT_RESOLVED_AGENT_PROFILE: ResolvedAgentProfile =
  *
  * Built-in defaults come from scripts/builtin-agents.json (see
  * builtinAgentDefaults); agents without an entry launch directly unless they
- * declare `resume_args`. Mirrored by resolve-agent-config.sh — keep in sync.
+ * declare `resume_args`.
  */
 export function getAgentProfile(
 	config: PappardelleConfig,
@@ -2061,21 +2026,48 @@ export function getAgentProfile(
 	return getNamedAgentProfile(
 		config,
 		resolveAgentProfileName(config, issueTitle, profileName),
-		issueTitle,
-		profileName,
+		{issueTitle, profile: profileName},
 	);
 }
 
-/** getAgentProfile for an agent profile chosen by name rather than resolved. */
+/** What decides the settings a launch adds to its agent profile. */
+export type LaunchFor = {
+	issueTitle?: string;
+	/** The workspace profile the space was created with. */
+	profile?: string;
+	key?: string;
+};
+
+/**
+ * getAgentProfile for an agent profile chosen by name rather than resolved:
+ * with brigade on, the agent of its roster the name is or stands for. `key`
+ * tells the main space, whose `agent_env` may be the sous-chef's own.
+ */
 export function getNamedAgentProfile(
 	config: PappardelleConfig,
 	name: string,
-	issueTitle?: string,
-	profileName?: string,
+	space: LaunchFor = {},
 ): ResolvedAgentProfile {
+	return (
+		rosterAgentProfile(config, name, space) ??
+		getConfigAgentProfile(config, name, space)
+	);
+}
+
+/** The agent profile the config itself defines under `name`, as it launches without brigade. */
+export function getConfigAgentProfile(
+	config: PappardelleConfig,
+	name: string,
+	space: LaunchFor = {},
+): ResolvedAgentProfile {
+	const {issueTitle, profile: profileName} = space;
 	const definition = lookupAgentProfile(config, name);
+	const env = {
+		...agentEnv(config, space),
+		...definition.env,
+	};
 	return {
-		...resolveAgentProfile(name, definition),
+		...resolveAgentProfile(name, {...definition, env}),
 		model: resolveAgentLaunchField(
 			config,
 			definition,
@@ -2090,13 +2082,170 @@ export function getNamedAgentProfile(
 			issueTitle,
 			profileName,
 		),
-		extraArgs: resolveClaudeExtraArgs(
-			config,
-			definition,
-			issueTitle,
-			profileName,
-		),
+		extraArgs: isClaudeAgentProfile(definition)
+			? resolveClaudeExtraArgs(config, issueTitle, profileName)
+			: [],
 	};
+}
+
+/** The nearest `agent_env`: the sous-chef's own for main, else the profile's, else the top-level one. */
+function agentEnv(
+	config: PappardelleConfig,
+	{issueTitle, profile, key}: LaunchFor,
+): Record<string, string> {
+	const sousChef =
+		key === MAIN_WORKTREE_KEY && config.sous_chef?.enabled === true
+			? config.sous_chef.agent_env
+			: undefined;
+	return (
+		sousChef ??
+		selectProfile(config, issueTitle, profile)?.agent_env ??
+		config.agent_env ??
+		{}
+	);
+}
+
+/** Whether `agent_profiles` defines the name, or it is the built-in one. */
+export const definesAgentProfile = (
+	config: PappardelleConfig,
+	name: string,
+): boolean => name === 'claude' || config.agent_profiles?.[name] !== undefined;
+
+/** The agent of brigade's roster that `name` is or stands for, or undefined when it is neither. */
+function rosterAgentProfile(
+	config: PappardelleConfig,
+	name: string,
+	space: LaunchFor = {},
+): RosterProfile | undefined {
+	return definesAgentProfile(config, name)
+		? translatedAgentProfile(config, name, space)
+		: rosterAgentNamed(config, name, space);
+}
+
+function onRoster(
+	config: PappardelleConfig,
+	{brigade}: BrigadeRoster,
+	name: string,
+	found: Pick<RosterLaunch, 'agent' | 'effort' | 'from'>,
+	space: LaunchFor = {},
+): RosterProfile {
+	const {issueTitle, profile} = space;
+	const roster: RosterLaunch = {
+		brigade,
+		account: null,
+		settings: {
+			env: agentEnv(config, space),
+			args: config.agent_args ?? {},
+			extraArgs: resolveClaudeExtraArgs(config, issueTitle, profile),
+		},
+		...found,
+	};
+	return {...rosterProfile(name, roster), roster};
+}
+
+/** The agent that the config's own profile `from` stands for, called `name` where a space already runs on it. */
+function translatedAgentProfile(
+	config: PappardelleConfig,
+	from: string,
+	space: LaunchFor = {},
+	name?: string,
+): RosterProfile | undefined {
+	const {roster} = config;
+	const translated =
+		roster?.agents &&
+		translate(
+			lookupAgentProfile(config, from),
+			getConfigAgentProfile(config, from, space),
+			roster.agents,
+		);
+	if (!translated) return undefined;
+	const {agent, effort} = translated;
+	const given =
+		name === undefined ? {agent: agent.name, effort} : parseRosterName(name);
+	if (given?.agent !== agent.name) return undefined;
+	return onRoster(
+		config,
+		roster,
+		name ?? rosterName(given),
+		{...translated, effort: takenEffort(agent, given.effort)},
+		space,
+	);
+}
+
+const takenEffort = (
+	agent: RosterAgent,
+	effort: string | null,
+): string | null =>
+	effort !== null && effortsOf(agent).includes(effort) ? effort : null;
+
+/** The agent of brigade's roster called `name`, such as `opus:high`. */
+function rosterAgentNamed(
+	config: PappardelleConfig,
+	name: string,
+	space: LaunchFor = {},
+): RosterProfile | undefined {
+	const {roster} = config;
+	const parsed = parseRosterName(name);
+	if (!roster || !parsed) return undefined;
+	const agent = roster.agents
+		? roster.agents.find(agent => agent.name === parsed.agent)
+		: {name: parsed.agent, agentClass: null, bestFor: null, routes: []};
+	return (
+		agent &&
+		onRoster(
+			config,
+			roster,
+			name,
+			{
+				agent,
+				effort: roster.agents
+					? takenEffort(agent, parsed.effort)
+					: parsed.effort,
+			},
+			space,
+		)
+	);
+}
+
+/**
+ * What a space last ran on, or undefined when nothing defines it any more.
+ * Its name alone doesn't say: a config's own profile can have the name of a
+ * roster agent, and only a launch through brigade recorded an account.
+ */
+export function recordedAgentProfile(
+	config: PappardelleConfig,
+	{name, roster: recorded}: LastRun,
+	space: LaunchFor = {},
+): ResolvedAgentProfile | undefined {
+	if (!recorded)
+		return definesAgentProfile(config, name)
+			? getConfigAgentProfile(config, name, space)
+			: rosterAgentNamed(config, name, space);
+	const from =
+		recorded.from !== null && definesAgentProfile(config, recorded.from)
+			? recorded.from
+			: undefined;
+	const launched =
+		(from === undefined
+			? undefined
+			: translatedAgentProfile(config, from, space, name)) ??
+		rosterAgentNamed(config, name, space);
+	if (launched) {
+		const {routes} = launched.roster.agent;
+		// One that left the roster is chosen anew at the next launch.
+		return routes.length > 0 &&
+			routes.every(({account}) => account !== recorded.account)
+			? launched
+			: onAccount(launched, recorded.account);
+	}
+
+	const own = [from, name].flatMap(own =>
+		own !== undefined && definesAgentProfile(config, own)
+			? [getConfigAgentProfile(config, own, space)]
+			: [],
+	);
+	// On another account a profile has none of its conversation.
+	return own.find(profile => sharesConversation(profile, recorded));
 }
 
 /** What is stored of a space that decides the agent profile config gives it. */
@@ -2113,10 +2262,10 @@ type ConfiguredInputs = {
 export function getSpaceAgentProfile(
 	config: PappardelleConfig,
 	key: string,
-	state?: (ConfiguredInputs & {agentProfile?: {name: string}}) | null,
+	state?: (ConfiguredInputs & {agentProfile?: LastRun}) | null,
 ): ResolvedAgentProfile {
 	return lastRunOrConfigured(config, key, {
-		lastRun: state?.agentProfile?.name,
+		lastRun: state?.agentProfile,
 		issueTitle: state?.issueTitle,
 		profile: state?.profile,
 		stationChef: state?.stationChef,
@@ -2133,7 +2282,22 @@ export type ResumeAgentProfile =
 			profile: ResolvedAgentProfile;
 	  };
 
-type ResumeInputs = ConfiguredInputs & {lastRun?: string};
+/** What a space's agent was last launched on. */
+export type LastRun = {name: string; roster?: RosterRecord};
+
+/** Why a space can't go on with what it last ran, to follow its name. */
+export function whyUndefined(
+	config: PappardelleConfig,
+	{name, roster}: LastRun,
+): string {
+	if (!roster || config.brigade?.enabled === true)
+		return 'which is no longer defined';
+	return definesAgentProfile(config, name)
+		? `which ran on brigade's account ${roster.account}, where the config's own "${name}" doesn't run`
+		: 'which only brigade starts, and brigade is off';
+}
+
+type ResumeInputs = ConfiguredInputs & {lastRun?: LastRun};
 
 /**
  * The agent profile a relaunch of a space starts: its last-run one, so a
@@ -2156,14 +2320,24 @@ function lastRunOrConfigured(
 	key: string,
 	{lastRun, ...space}: ResumeInputs,
 ): ResumeAgentProfile {
-	const configured = spaceAgentProfileName(config, key, space);
-	const resolve = (name: string) =>
-		getNamedAgentProfile(config, name, space.issueTitle, space.profile);
-	if (lastRun === undefined)
-		return {kind: 'configured', profile: resolve(configured)};
-	if (checkAgentProfile(config, lastRun).kind === 'unknown')
-		return {kind: 'last-run-undefined', lastRun, profile: resolve(configured)};
-	return {kind: 'last-run', profile: resolve(lastRun), configured};
+	const launchedFor = {...space, key};
+	const configured = getNamedAgentProfile(
+		config,
+		spaceAgentProfileName(config, key, space),
+		launchedFor,
+	);
+	if (lastRun === undefined) return {kind: 'configured', profile: configured};
+	const recorded = recordedAgentProfile(config, lastRun, launchedFor);
+	if (recorded)
+		return {kind: 'last-run', profile: recorded, configured: configured.name};
+	// The config's own of that name, whose start says where the conversation is.
+	if (configured.name === lastRun.name)
+		return {kind: 'configured', profile: configured};
+	return {
+		kind: 'last-run-undefined',
+		lastRun: lastRun.name,
+		profile: configured,
+	};
 }
 
 export function resolveAgentProfileName(
@@ -2205,21 +2379,34 @@ export function spaceAgentProfileName(
 }
 
 /**
- * Every agent profile a session can launch with, labeled with the config files
- * that define it (see agentProfileSources). The built-in claude is
- * selectable even in configs that never define `agent_profiles:`.
+ * The config's own agent profiles, labeled with the config files that define
+ * them (see agentProfileSources). The built-in claude is selectable even in
+ * configs that never define `agent_profiles:`. One that stands for an agent
+ * of brigade's roster is left out: the agent is offered in its place.
  */
 export function listAgentProfiles(
 	config: PappardelleConfig,
 	sources: Record<string, string[]>,
 ): Array<{name: string; source: string}> {
-	return agentProfileNames(config).map(name => ({
-		name,
-		source: sources[name]?.join(' + ') ?? 'built-in',
-	}));
+	return agentProfileNames(config)
+		.filter(name => rosterAgentProfile(config, name) === undefined)
+		.map(name => ({
+			name,
+			source: sources[name]?.join(' + ') ?? 'built-in',
+		}));
 }
 
-/** Every agent profile a session can launch with, the built-in claude first. */
+/**
+ * The agents of brigade's roster a session can launch on by name, none with
+ * brigade off. One is left out when its name launches a profile of the config
+ * that isn't in its place.
+ */
+export const listRosterAgents = (config: PappardelleConfig): RosterAgent[] =>
+	(config.roster?.agents ?? []).filter(
+		({name}) => rosterAgentProfile(config, name)?.roster.agent.name === name,
+	);
+
+/** Every agent profile the config defines, the built-in claude first. */
 export function agentProfileNames(config: PappardelleConfig): string[] {
 	const names = Object.keys(config.agent_profiles ?? {});
 	if (!names.includes('claude')) names.unshift('claude');
@@ -2228,21 +2415,27 @@ export function agentProfileNames(config: PappardelleConfig): string[] {
 
 export type AgentProfileCheck =
 	| {kind: 'known'}
-	| {kind: 'unknown'; names: string[]};
+	| {kind: 'unknown'; message: string};
 
+/** Whether a session can launch on `name`: a profile of the config, or with brigade on an agent of its roster. */
 export function checkAgentProfile(
 	config: PappardelleConfig,
 	name: string,
 ): AgentProfileCheck {
-	const names = agentProfileNames(config);
-	return names.includes(name) ? {kind: 'known'} : {kind: 'unknown', names};
-}
-
-export function unknownAgentProfileMessage(
-	name: string,
-	names: string[],
-): string {
-	return `Unknown agent profile "${name}". Agent profiles: ${names.join(', ')}`;
+	if (definesAgentProfile(config, name)) return {kind: 'known'};
+	const {roster} = config;
+	if (!roster)
+		return {
+			kind: 'unknown',
+			message: `Unknown agent profile "${name}". Agent profiles: ${agentProfileNames(config).join(', ')}`,
+		};
+	const problem = rosterNameProblem(name, roster.agents);
+	return problem === undefined
+		? {kind: 'known'}
+		: {
+				kind: 'unknown',
+				message: `Unknown agent profile "${name}": agent_profiles doesn't have it, and ${problem}`,
+			};
 }
 
 /**

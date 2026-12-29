@@ -343,29 +343,40 @@ test("a held Claude partner's prompt is read from its own transcript, not the ne
 	});
 });
 
-test("a configured OpenCode partner's prompts are read from the screen, since it has a server of its own", async () => {
-	const state = await testState();
-	const deps = await defaultSuperviseDeps(
-		async raw => raw,
-		'tmux',
-		state.daos,
-		fixedConfig(
-			testConfig({
-				agent_profile: 'oc',
-				agent_profiles: {oc: {command: 'opencode'}},
-				agents: {bot: {}},
-			}),
-		),
-		testCheckout(state.repo),
-		NO_TRACKER,
-		await readSettings(process.env),
-	);
-	const prompts = await deps.prompts('bot');
-	expect(await prompts.read({permission: null, question: null})).toMatchObject({
-		kind: 'unavailable',
-		reason: expect.stringContaining('a server of its own'),
-	});
-});
+test.each([
+	['its config', 'oc'],
+	['the config it was launched on, edited since', 'claude'],
+])(
+	"a configured OpenCode partner's prompts are read from the screen, since it has a server of its own, by %s",
+	async (_, agentProfile) => {
+		const state = await testState();
+		await state.daos.spaceState.write('bot', {
+			agentProfile: {name: 'oc', isClaude: false},
+		});
+		const deps = await defaultSuperviseDeps(
+			async raw => raw,
+			'tmux',
+			state.daos,
+			fixedConfig(
+				testConfig({
+					agent_profile: agentProfile,
+					agent_profiles: {oc: {command: 'opencode'}},
+					agents: {bot: {}},
+				}),
+			),
+			testCheckout(state.repo),
+			NO_TRACKER,
+			await readSettings(process.env),
+		);
+		const prompts = await deps.prompts('bot');
+		expect(
+			await prompts.read({permission: null, question: null}),
+		).toMatchObject({
+			kind: 'unavailable',
+			reason: expect.stringContaining('a server of its own'),
+		});
+	},
+);
 
 test('a supervised wait ends early when a hook status or a native status changes', async () => {
 	const state = await testState();

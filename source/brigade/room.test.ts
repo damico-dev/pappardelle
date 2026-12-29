@@ -44,8 +44,10 @@ test('each agent has its class and a room on each account, in roster order', () 
 				['claude-2', 'opus', 'low'],
 			],
 		],
-		['sol', null, [['codex', 'gpt-6.2-sol', 'free']]],
-		['neon', null, [['agy', 'gemini-4-neon', 'free']]],
+		['haiku', 'fast', [['claude', 'haiku', 'free']]],
+		['sol', 'standard', [['codex', 'gpt-6.2-sol', 'free']]],
+		['luna', 'fast', [['codex', 'gpt-6-luna', 'free']]],
+		['neon', 'standard', [['agy', 'gemini-4-neon', 'free']]],
 		['claude-local', null, [['local', 'local', 'free']]],
 	]);
 	const [fable] = found;

@@ -1,4 +1,5 @@
 import type {BrigadeLookup} from '../../source/brigade/lookup.ts';
+import type {KeptRoster} from '../../source/brigade/roster.ts';
 import {
 	HOME_CONFIG_LABEL,
 	PROJECT_CONFIG_LABEL,
@@ -25,6 +26,7 @@ export function fixedConfig(
 		scope: {kind: 'repo', projectDir: '/project'},
 		layers: [],
 		brigade: {kind: 'unknown'},
+		roster: {kind: 'off'},
 		load: config ? {kind: 'valid', config} : {kind: 'missing'},
 		config,
 	};
@@ -44,6 +46,8 @@ export type ConfigFiles = {
 	local?: string;
 	/** What looking for brigade finds; unknown when absent. */
 	brigade?: BrigadeLookup;
+	/** What is kept of brigade's roster; off when absent. */
+	roster?: KeptRoster;
 };
 
 /** A config source whose files a test sets, telling the repository as the file watch would. */
@@ -60,6 +64,7 @@ export function memoryConfigSource(initial: ConfigFiles = {}): ConfigSource & {
 			return {
 				scope: {kind: 'repo', projectDir: '/project'},
 				brigade: files.brigade ?? {kind: 'unknown'},
+				roster: files.roster ?? {kind: 'off'},
 				layers: [
 					layerFile(
 						HOME_CONFIG_LABEL,

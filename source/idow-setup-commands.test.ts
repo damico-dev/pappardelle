@@ -404,11 +404,11 @@ function stateCli(fixture: ReturnType<typeof setup>, exitCode: number) {
 	const executable = path.join(fixture.bin, 'pappardelle-state-stub');
 	writeScript(
 		executable,
-		`if [[ "$2" != space && "$2" != worktree-path && "$2" != check-config && "$2" != backend && "$2" != resume-agent-profile && "$2" != tracker-issue ]]; then
+		`if [[ "$2" != space && "$2" != worktree-path && "$2" != check-config && "$2" != backend && ("$2" != agent-launch || " $* " == *" --start "*) && "$2" != tracker-issue ]]; then
     test ! -f "$IDOW_TEST_LAUNCH_ARGS" || echo "after sessions" >> ${JSON.stringify(calls)}
     printf '%s\\n' "$*" >> ${JSON.stringify(calls)}
 fi
-${exitCode === 0 ? '' : `if [[ "$2" != space && "$2" != worktree-path && "$2" != check-config && "$2" != backend && "$2" != resume-agent-profile && "$2" != tracker-issue ]]; then\n    echo "no state for you" >&2\n    exit ${exitCode}\nfi\n`}exec ${JSON.stringify(path.join(fixture.bin, 'pappardelle-state'))} "$@"`,
+${exitCode === 0 ? '' : `if [[ "$2" != space && "$2" != worktree-path && "$2" != check-config && "$2" != backend && ("$2" != agent-launch || " $* " == *" --start "*) && "$2" != tracker-issue ]]; then\n    echo "no state for you" >&2\n    exit ${exitCode}\nfi\n`}exec ${JSON.stringify(path.join(fixture.bin, 'pappardelle-state'))} "$@"`,
 	);
 	return {
 		calls: () => fs.readFileSync(calls, 'utf8').trim().split('\n'),
@@ -426,7 +426,7 @@ test('idow started by Pappardelle records the space under its own pid before sta
 	const [call, ...rest] = state.calls();
 	// The agent's hook records its session id under this agent profile.
 	expect(rest).toStrictEqual([
-		`--internal-state launch-agent --repo ${path.basename(fixture.main)} --agent-profile claude --claude -- test-abc`,
+		`--internal-state agent-launch --project-root ${fixture.linked} --main-root ${fixture.main} --repo ${path.basename(fixture.main)} --profile dev --start -- test-abc`,
 	]);
 	expect(call!).toMatch(
 		new RegExp(
@@ -454,7 +454,7 @@ test('idow run by hand saves the profile of a new workspace without registering 
 	await fixture.run({extraEnv});
 	expect(state.calls()).toStrictEqual([
 		`--internal-state prepare-space --repo ${repo} --title=Test issue --worktree ${fixture.workspace} --main-root ${fixture.main} --profile dev -- test-abc`,
-		`--internal-state launch-agent --repo ${repo} --agent-profile claude --claude -- test-abc`,
+		`--internal-state agent-launch --project-root ${fixture.linked} --main-root ${fixture.main} --repo ${repo} --profile dev --start -- test-abc`,
 	]);
 	expect(fs.existsSync(fixture.launchArgs)).toBe(true);
 

@@ -69,6 +69,31 @@ export const agentRooms = (agents: readonly BrigadeAgent[]): AgentRooms[] =>
 		})),
 	}));
 
+/**
+ * The route a session starts on, given an agent's in brigade's order: the
+ * first with room, else the first whose room isn't known, else the limited one
+ * that resets first. Undefined when the roster reads a variable that isn't set
+ * for each of them.
+ */
+export function preferredRoute<Route extends {room: Room}>(
+	routes: readonly Route[],
+): Route | undefined {
+	const [firstBack] = routes
+		.flatMap(route =>
+			route.room.kind === 'limited'
+				? [{route, until: route.room.until ?? Number.POSITIVE_INFINITY}]
+				: [],
+		)
+		.sort((a, b) => a.until - b.until);
+	return (
+		routes.find(({room}) => room.kind === 'free' || room.kind === 'low') ??
+		routes.find(
+			({room}) => room.kind === 'unknown' && room.why !== 'unset-var',
+		) ??
+		firstBack?.route
+	);
+}
+
 /** An account with all of brigade's runs taken still has room: a space isn't one of them. */
 export function roomOf({state, quotas, serving}: BrigadeRoute): Room {
 	if (state.kind === 'unset-var') return {kind: 'unknown', why: 'unset-var'};

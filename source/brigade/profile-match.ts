@@ -1,12 +1,7 @@
 // Which agent of brigade's roster an agent profile of the config stands for,
-// by its command and model, and the room a space on it has.
+// by its command and model.
 
-import {
-	agentProfileNames,
-	getNamedAgentProfile,
-	type PappardelleConfig,
-	type ResolvedAgentProfile,
-} from '../config.ts';
+import type {ResolvedAgentProfile} from '../resolved-agent-profile.ts';
 import {
 	AGY_EFFORT_SUFFIX_PATTERN,
 	commandName,
@@ -14,109 +9,43 @@ import {
 	renderAgentLaunchFlags,
 	unwrapCommand,
 } from '../config-launch-flags.ts';
-import type {
-	BrigadeAgent,
-	BrigadeOutcome,
-	BrigadeRoute,
-	CapacityReading,
-	Quota,
-} from './port.ts';
-import {roomOf, type Room} from './room.ts';
 
-export type ProfileMatch =
+/** What tells one route of an agent from another. */
+export type RouteIdentity = {
+	account: string;
+	harness: string;
+	model: string;
+	/** Whether the account is one of brigade's own, not one the user's roster adds. */
+	builtIn: boolean;
+};
+
+type MatchableAgent<Route> = {name: string; routes: Route[]};
+
+export type ProfileMatch<Route extends RouteIdentity> =
 	| {
 			kind: 'agent';
-			agent: BrigadeAgent;
+			agent: MatchableAgent<Route>;
 			/** Null when the profile names none. */
 			effort: string | null;
 			/** The one it runs on, or each it may when nothing says which. */
-			routes: BrigadeRoute[];
+			routes: Route[];
 	  }
 	/** It names no model, so it may be any agent on its account. */
-	| {kind: 'any-agent'; routes: BrigadeRoute[]}
+	| {kind: 'any-agent'; routes: Route[]}
 	| {kind: 'none'; why: 'no-match' | 'no-agent' | 'other-account'};
 
-export type ProfileRoom = {
-	profile: string;
-	/** The agent of the roster it stands for, and the effort it names. */
-	agent: string | null;
-	effort: string | null;
-	account: string | null;
-	room: Room;
-	/** The usage windows that cover what it runs. */
-	quotas: Quota[];
-	quotasReadAt: number | null;
-};
+/** The harness's own login is brigade's account of the harness's name, its own or the user's in its place. */
+export const isOwnLogin = ({
+	builtIn,
+	account,
+	harness,
+}: Pick<RouteIdentity, 'builtIn' | 'account' | 'harness'>): boolean =>
+	builtIn || account === harness;
 
-export const profileRooms = (
-	config: PappardelleConfig,
-	outcome: BrigadeOutcome<CapacityReading>,
-): ProfileRoom[] =>
-	agentProfileNames(config).map(name => ({
-		profile: name,
-		agent: null,
-		effort: null,
-		account: null,
-		quotas: [],
-		quotasReadAt: null,
-		...(outcome.kind === 'read'
-			? roomOfMatch(
-					matchProfile(
-						getNamedAgentProfile(config, name),
-						outcome.reading.agents,
-					),
-				)
-			: {room: {kind: 'unknown', why: outcome.kind}}),
-	}));
-
-function roomOfMatch(
-	match: ProfileMatch,
-): Partial<ProfileRoom> & Pick<ProfileRoom, 'room'> {
-	switch (match.kind) {
-		case 'none': {
-			return {room: {kind: 'unknown', why: match.why}};
-		}
-
-		case 'any-agent': {
-			const [{account, quotas, quotasReadAt}, ...others] = match.routes as [
-				BrigadeRoute,
-				...BrigadeRoute[],
-			];
-			return {
-				account,
-				room: roomOnAny(match.routes),
-				quotas: quotas.filter(({name, windowMinutes}) =>
-					others.every(route =>
-						route.quotas.some(
-							other =>
-								other.name === name && other.windowMinutes === windowMinutes,
-						),
-					),
-				),
-				quotasReadAt,
-			};
-		}
-
-		case 'agent': {
-			const stands = {agent: match.agent.name, effort: match.effort};
-			const [route, ...others] = match.routes;
-			if (!route || others.length > 0)
-				return {...stands, room: {kind: 'unknown', why: 'ambiguous'}};
-			return {
-				...stands,
-				account: route.account,
-				room: roomOf(route),
-				quotas: route.quotas,
-				quotasReadAt: route.quotasReadAt,
-			};
-		}
-	}
-}
-
-export function matchProfile(
+export function matchProfile<Route extends RouteIdentity>(
 	profile: ResolvedAgentProfile,
-	agents: readonly BrigadeAgent[],
-): ProfileMatch {
+	agents: ReadonlyArray<MatchableAgent<Route>>,
+): ProfileMatch<Route> {
 	// Another program that is only named `claude`.
 	if (isClaudeCommand(profile.command) && !profile.isClaude)
 		return {kind: 'none', why: 'no-match'};
@@ -140,11 +69,8 @@ export function matchProfile(
 			routes: namesake!.routes,
 		};
 
-	// The harness's own login is brigade's account of the harness's name, its
-	// own or the user's in its place. Any other account is another login.
-	const own = onHarness.filter(
-		({route}) => route.builtIn || route.account === command,
-	);
+	// Any other account is another login.
+	const own = onHarness.filter(({route}) => isOwnLogin(route));
 	if (own.length === 0) return {kind: 'none', why: 'no-match'};
 	const model = launchModel(profile);
 	if (model === '')
@@ -162,20 +88,18 @@ export function matchProfile(
 		: {kind: 'none', why: 'no-agent'};
 }
 
-/** Known only where every agent it may be has the same: brigade can't tell which model the harness starts on. */
-function roomOnAny(routes: readonly BrigadeRoute[]): Room {
-	const rooms = routes.map(route => roomOf(route));
-	const [first] = rooms as [Room];
-	const why = (room: Room) => (room.kind === 'unknown' ? room.why : undefined);
-	if (rooms.some(room => room.kind !== first.kind || why(room) !== why(first)))
-		return {kind: 'unknown', why: 'no-model'};
-	if (first.kind !== 'limited') return first;
-	const ends = rooms.map(room => (room.kind === 'limited' ? room.until : null));
-	const known = ends.filter(at => at !== null);
-	return {
-		kind: 'limited',
-		until: known.length === ends.length ? Math.max(...known) : null,
-	};
+/**
+ * Whether a profile runs on the account brigade started `agent` on, told
+ * without the roster: the login of the harness it starts, or that of a wrapper
+ * named as the agent.
+ */
+export function runsOnAccountOf(
+	profile: ResolvedAgentProfile,
+	{account, agent}: {account: string; agent: string},
+): boolean {
+	if (isClaudeCommand(profile.command) && !profile.isClaude) return false;
+	const command = commandName(profile.command);
+	return (command === account || command === agent) && !movesAccount(profile);
 }
 
 /** Claude Code's `[1m]`. */

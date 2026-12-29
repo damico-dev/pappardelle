@@ -350,7 +350,7 @@ export async function respawnCompanionPane(
 		identity,
 		pane,
 		identity.worktreePath,
-		false,
+		{restore: false},
 	);
 	const respawn = [
 		'respawn-pane',
@@ -5016,6 +5016,7 @@ export async function ensureAgentSession(
 		identity,
 		{kind: 'agent'},
 		launch.cwd,
+		{resumable: launch.resumable},
 	);
 	try {
 		await readTmux(
@@ -5239,12 +5240,9 @@ export async function createCompanionSplit(
 	const session = splitSessionName(main, split.name);
 	const startDir = cwd.stdout.trim();
 	const pane = {kind: 'split', name: split.name} as const;
-	const resume = await spaces.resumePanes.prepare(
-		identity,
-		pane,
-		startDir,
-		options.restore,
-	);
+	const resume = await spaces.resumePanes.prepare(identity, pane, startDir, {
+		restore: options.restore,
+	});
 	const order = split.order ?? Date.now();
 	const createArgs = [
 		...companionSessionArgs(

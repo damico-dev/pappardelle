@@ -3457,7 +3457,8 @@ test('checkAgentProfile knows the built-in claude and every configured agent pro
 	});
 	expect(checkAgentProfile(config, 'antigravity-neon')).toStrictEqual({
 		kind: 'unknown',
-		names: ['claude', 'antigravity-neon:high'],
+		message:
+			'Unknown agent profile "antigravity-neon". Agent profiles: claude, antigravity-neon:high',
 	});
 });
 
@@ -4052,7 +4053,9 @@ test('a launch recorded for the main space wins over sous_chef.agent_profile', (
 test('a relaunch resumes the last-run agent profile, and says when config names another', () => {
 	const config = sousChefTestConfig({enabled: true, agent_profile: 'neon'});
 	const resume = (key: string, lastRun?: string) => {
-		const result = resumeAgentProfile(config, key, {lastRun});
+		const result = resumeAgentProfile(config, key, {
+			lastRun: lastRun === undefined ? undefined : {name: lastRun},
+		});
 		return {...result, profile: result.profile.name};
 	};
 
@@ -4126,7 +4129,7 @@ test('a station chef relaunches on its last-run agent profile, with station_chef
 	const config = stationChefTestConfig({agent_profile: 'sol'});
 	const resume = (lastRun?: string) => {
 		const result = resumeAgentProfile(config, 'STA-1', {
-			lastRun,
+			lastRun: lastRun === undefined ? undefined : {name: lastRun},
 			stationChef: true,
 		});
 		return {...result, profile: result.profile.name};

@@ -8,8 +8,13 @@ import {readdir, stat} from 'node:fs/promises';
 import {setImmediate as yieldToInput} from 'node:timers/promises';
 import {homedir} from 'node:os';
 import path from 'node:path';
-import {spaceAgentProfileName, type PappardelleConfig} from './config.ts';
-import {isAgyCommand, isClaudeAgentProfile} from './config-launch-flags.ts';
+import type {RosterRecord} from './brigade/roster-profile.ts';
+import {
+	getSpaceAgentProfile,
+	type LastRun,
+	type PappardelleConfig,
+} from './config.ts';
+import {isAgyCommand} from './config-launch-flags.ts';
 import type {AgentSessionsDao} from './agent-sessions.ts';
 import type {PipelineStatus} from './providers/types.ts';
 import type {Unreadable} from './state-db.ts';
@@ -59,7 +64,12 @@ export interface SpaceState {
 }
 
 /** The agent profile an agent session was started with. */
-export type LaunchedAgentProfile = {name: string; isClaude: boolean};
+export type LaunchedAgentProfile = {
+	name: string;
+	isClaude: boolean;
+	/** Set when brigade started it. */
+	roster?: RosterRecord;
+};
 
 /**
  * The fields a writer sets. A key present with the value `undefined` removes
@@ -98,11 +108,21 @@ export interface SpaceStateDao {
 	 * branch) has one link, so an earlier one for the same checkout is replaced.
 	 */
 	addPrLink(key: string, link: SpacePrLink): Promise<void>;
+	/**
+	 * What brigade last started each agent profile of a space on, by its name.
+	 * A launch without brigade under the same name takes the entry out.
+	 */
+	rosterLaunches(key: string): ReadonlyMap<string, RosterRecord>;
+	/** Puts back what was recorded before a launch that didn't hold. */
+	restoreRosterLaunches(
+		key: string,
+		launches: ReadonlyMap<string, RosterRecord>,
+	): Promise<void>;
 }
 
 /** The agent profile a space's agent was last launched with, if any. */
 export type LastRunLookup =
-	| {kind: 'last-run'; name: string}
+	| ({kind: 'last-run'} & LastRun)
 	| {kind: 'none'}
 	| Unreadable;
 
@@ -120,8 +140,12 @@ export function lastRunAgentProfile(
 	const stored = daos.spaceState.lookup(key);
 	if (stored.kind === 'unreadable') return stored;
 	const launched =
-		stored.kind === 'state' ? stored.state.agentProfile?.name : undefined;
-	if (launched) return {kind: 'last-run', name: launched};
+		stored.kind === 'state' ? stored.state.agentProfile : undefined;
+	if (launched) {
+		const {name, roster} = launched;
+		return {kind: 'last-run', name, ...(roster && {roster})};
+	}
+
 	const sessions = daos.agentSessions.sessions(key);
 	if (sessions.kind === 'unreadable') return sessions;
 	const latest = daos.agentSessions.latestProfile(key);
@@ -187,14 +211,12 @@ export function resolveSpaceAgentKind(
 	config?: PappardelleConfig | null,
 ): {kind: SpaceAgentKind; agentProfileName: string} {
 	const launched = state?.agentProfile;
-	const agentProfileName =
-		launched?.name ??
-		(config ? spaceAgentProfileName(config, key, state ?? {}) : 'claude');
-	const defined = config?.agent_profiles?.[agentProfileName];
-	const isClaude =
-		launched?.isClaude ??
-		(defined ? isClaudeAgentProfile(defined) : agentProfileName === 'claude');
-	if (isClaude) return {kind: 'claude', agentProfileName};
+	const profile = config && getSpaceAgentProfile(config, key, state);
+	const agentProfileName = launched?.name ?? profile?.name ?? 'claude';
+	// The config may no longer define what the space last ran on.
+	const defined = profile?.name === agentProfileName ? profile : undefined;
+	if (launched?.isClaude ?? defined?.isClaude ?? agentProfileName === 'claude')
+		return {kind: 'claude', agentProfileName};
 	const isAgy = defined
 		? isAgyCommand(defined.command)
 		: agentProfileName === 'agy';
