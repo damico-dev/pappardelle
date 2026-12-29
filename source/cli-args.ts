@@ -1,3 +1,4 @@
+import {LOW_SHARE, REFRESH_TIMEOUT_MS} from './brigade/limits.ts';
 import {isSuperviseVerb} from './supervise-args.ts';
 
 export const CLI_HELP = `
@@ -18,6 +19,7 @@ export const CLI_HELP = `
     $ pappardelle space list [--json]
     $ pappardelle agent-profile list [--json]
     $ pappardelle agent-profile flags <partner>
+    $ pappardelle capacity [--json] [--refresh]
     $ pappardelle config check [--json]
     $ pappardelle partner add <name> --layer local|project --description=<text> ...
     $ pappardelle partner remove <name>
@@ -71,6 +73,9 @@ export const CLI_HELP = `
     agent-profile list
                      The agent profiles a space can be opened on with
                      --agent-profile (--json with the files defining each)
+    capacity         The room each of brigade's agents has on its accounts, and
+                     each agent profile (--refresh reads the quotas again,
+                     --json)
     config check     Whether the config loads, and each config file's state
                      (--json). Exits 1 when it is invalid
     partner add|remove|dry-run
@@ -266,6 +271,38 @@ export const PARTNER_HELP = `
 	  --attach-resize           let the viewer size the session's window
 
 	Pass text as --flag=value so a value starting with - stays a value.
+`;
+
+export const CAPACITY_USAGE =
+	'Usage: pappardelle capacity [--json] [--refresh]';
+
+export const CAPACITY_HELP = `
+	Usage
+	  $ pappardelle capacity [--json] [--refresh]
+
+	What each brigade account has left of its usage windows, then the room that
+	gives each agent of brigade's roster, and each agent profile of the config
+	with the agent it stands for: free, low (a window at ${LOW_SHARE * 100}% or more), limited
+	until a reset where one is known, or unknown and why. Needs brigade.enabled:
+	true in the config; without it every profile is unknown and brigade isn't
+	started.
+
+	Options
+	  --refresh  Have brigade ask each harness for its quotas first, instead of
+	             printing what it last read. Takes seconds, up to ${REFRESH_TIMEOUT_MS / 1000} when one
+	             hangs
+	  --json     {brigade: read|off|not-installed|unreadable, agents: [{agent,
+	             agentClass, bestFor, routes: [{account, harness, model, effort,
+	             efforts, room, quotas, quotasReadAt, quotasAgeMinutes}]}],
+	             profiles: [{profile, agent, effort, account, room, quotas,
+	             quotasReadAt, quotasAgeMinutes}], accounts, refreshFailures},
+	             with the reason when it is unreadable
+
+	Exit codes
+	  0  Printed
+	  1  brigade failed or printed something Pappardelle can't read
+	  2  Usage
+	  3  The config could not be read
 `;
 
 export const AGENT_PROFILE_USAGE =
@@ -690,6 +727,7 @@ const FIRST_WORD_COMMANDS: ReadonlySet<string> = new Set([
 	...Object.keys(subcommands).map(name => name.split(' ', 1)[0]!),
 	'space',
 	'agent-profile',
+	'capacity',
 	'config',
 	'partner',
 	'companion',

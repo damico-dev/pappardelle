@@ -516,6 +516,9 @@ interface PappardelleConfig {
 	initialization_command?: string; // Skill the agent runs on new sessions, without its prefix (e.g. "idow"). Agent-agnostic; replaces claude.initialization_command.
 	agent_profiles?: Record<string, AgentProfileConfig>; // Named agent profiles for the agent pane. Built-in "claude" always exists.
 	agent_profile?: string; // Default agent profile name for all profiles (default: "claude"). Per-profile overridable.
+	brigade?: {
+		enabled?: boolean; // Read what each account has left from brigade (default: false). See "Brigade".
+	};
 	approval_classifier?: {
 		command?: string; // "claude", "agy", or an absolute path to one. Unset tries claude and falls back to agy on ENOENT.
 		model?: string; // Model passed to the classifier CLI; requires command (defaults to "haiku" for claude, "gemini-4-hydrogen-low" for agy).
@@ -948,6 +951,23 @@ Relaunching a workspace's agent (the TUI recreating a dead session, `idow` reope
 - Agents started from inside the agent (Claude running codex for a review, `claude -p` in a script) inherit the pane's environment, so the hook only records the agent that is the pane's top-level process, and only when it is the same kind as the agent profile: Claude's hook records for a claude agent profile, `record-agent-session.py` for any other. The agent profile's `command` can be a wrapper (`claude-local`, `env FOO=1 codex`). Claude started by hand in a non-claude pane, or the reverse, isn't recorded. Two non-claude agents look the same to the hook: agy run by hand in a pane whose codex has exited saves its id under the codex profile, and the relaunch falls back to a fresh codex.
 - codex 0.159+ runs hooks in its shared app-server daemon, outside the pane. For those the hook finds the agent session whose directory holds the hook's `cwd` and records into that space, when its agent profile isn't a claude one. A new conversation in the pane (`/new`, `/clear`, `/fork` or `/resume`) replaces the id at its first prompt, unless another codex runs in the space's directory, such as one started by hand in the companion pane: the hook can't tell which of the two it is for, so the recorded id stays. A partner agent's codex doesn't count when it runs in-process. Until that first prompt, a relaunch opens the conversation before it, and after `/fork` or `/resume` a space message goes there too. A `/side` chat is never recorded. The hook only tells claude apart from other agents: a codex run by hand in an agy space's companion pane, before the agy has recorded, saves its id under the agy profile, and the relaunch then opens a new agy conversation
 - `idow` deletes the recorded sessions and the last-run agent profile when it starts a new issue, since they belonged to an earlier workspace with the same key. Recreating the worktree of an existing issue keeps them
+
+### Brigade
+
+[brigade](https://github.com/sddamico/brigade) keeps a roster of agents (`opus`, `sol`, `neon`) and reads how much of each account's usage windows is used. With it on, `pappardelle capacity` and the `agent_capacity` MCP tool say how much room each agent has on the accounts it runs on. Agents get the tool only with [`workspace_aware_agents`](#workspace-aware-agents) on too:
+
+```yaml
+brigade:
+  enabled: true # Default: false. In any config layer
+```
+
+An agent's room on an account is `free`, `low` (a window that covers its model is at 80% or more), `limited` until the window resets, where brigade knows when, or `unknown` with the reason. It counts every session on the account, brigade's or not, and is what brigade last read: `pappardelle capacity --refresh` has it ask each harness again. The MCP tool never refreshes, and gives the age of each account's reading.
+
+- An agent's class comes from the roster, `deep`, `standard`, `light` or `fast`: agents of one class can stand in for each other. A `-` means the roster gives none
+- Each [agent profile](#agent-profiles) is listed too, with the roster's agent and the effort it stands for, and the room of a space that runs on it. It is matched by its `command` (`claude`, `codex`, `agy`) and `model` to an agent on that program's own login: `claude-opus-5-6` and `opus` are both `opus`, and `gemini-4-neon-high` is `neon` at `high`. A wrapper with the name of an agent, such as `claude-local`, stands for that agent
+- A profile that names no model stands for no agent, and its room is `unknown` when some of the account's agents have less room than others, as Pappardelle can't tell which model it starts on: set `model` to settle it. It is also `unknown` for a profile whose `env`, `command` or `args` give it a login or server of its own (`ANTHROPIC_BASE_URL`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, codex's `model_provider`)
+- `enabled: true` without brigade installed is a config error. Pappardelle looks on its PATH, in mise's shims, `~/.cargo/bin`, `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. If you keep it anywhere else, a program that starts `pappardelle` with a shorter PATH than your shell's gets the error although brigade is installed: link it into one of these. A program whose PATH has no `pappardelle` on it can't tell, so there it is no error and the room is unknown
+- With the switch off, Pappardelle never looks for brigade or starts it
 
 ## Claude Configuration
 

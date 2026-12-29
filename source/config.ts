@@ -423,6 +423,11 @@ export interface StationChefConfig {
 	agent_profile?: string;
 }
 
+export interface BrigadeConfig {
+	/** Read what each account has left from the brigade CLI. Off by default. */
+	enabled?: boolean;
+}
+
 export interface PappardelleConfig {
 	version: number;
 	default_profile?: string;
@@ -467,6 +472,7 @@ export interface PappardelleConfig {
 	auto_remove_when_done?: boolean;
 	sous_chef?: SousChefConfig;
 	station_chef?: StationChefConfig;
+	brigade?: BrigadeConfig;
 	/**
 	 * How spaces are reported to the TUI's terminal, and which can make it
 	 * notify. Absent ⇒ DEFAULT_STATUS_NOTIFICATIONS.
@@ -750,6 +756,7 @@ function unshareAliases(value: unknown): unknown {
  */
 export function buildConfigFromLayers(
 	layers: ParsedLayer[],
+	checks: ConfigChecks = WHOLE_CONFIG,
 ): PappardelleConfig {
 	const conflictErrors = commandSpellingConflicts(layers);
 	if (conflictErrors.length > 0) {
@@ -761,7 +768,7 @@ export function buildConfigFromLayers(
 		if (layer) warnDeprecatedClaudeFields(layer, label, agentProfiles);
 	}
 
-	const {merged, errors} = checkedMerge(layers, WHOLE_CONFIG);
+	const {merged, errors} = checkedMerge(layers, checks);
 	if (errors.length > 0) throw new ConfigValidationError(errors);
 	return merged as unknown as PappardelleConfig;
 }

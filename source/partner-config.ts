@@ -153,7 +153,7 @@ export function planPartnerAdd(
 	}
 
 	const load = loadOf({
-		scope: read.scope,
+		...read,
 		layers: read.layers.map(file => (file === target ? edited : file)),
 	});
 	if (load.kind === 'invalid')

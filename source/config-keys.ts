@@ -8,6 +8,7 @@ import type {
 	AgentProfileConfig,
 	AppConfig,
 	ApprovalClassifierConfig,
+	BrigadeConfig,
 	ClaudeConfig,
 	CommandConfig,
 	CompanionSplitConfig,
@@ -179,6 +180,7 @@ const config = fields<PappardelleConfig & {experimental: unknown}>({
 		emoji: value,
 	}),
 	station_chef: fields<StationChefConfig>({agent_profile: value}),
+	brigade: fields<BrigadeConfig>({enabled: value}),
 	status_notifications: value,
 	approval_classifier: fields<ApprovalClassifierConfig>({
 		command: value,
