@@ -259,6 +259,7 @@ test('a prompt is fingerprinted by the first 8 hex of the sha256 of its JSON', (
 		permission: null,
 		question: null,
 		usageLimit: null,
+		failure: null,
 		codexDialog: null,
 		agyDialog: 'trust',
 		composer: null,

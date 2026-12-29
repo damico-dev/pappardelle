@@ -4,12 +4,14 @@ import {testState} from '../test/helpers/state.ts';
 import {unreachable} from '../test/helpers/unreachable.ts';
 import {withSwitchHold} from './agent-switch-hold.ts';
 import type {AgentState} from './agent-state.ts';
+import type {PendingPrompt} from './pending-prompt.ts';
 import type {
 	EnsureOutcome,
 	StartPolicy,
 	TerminalRuntime,
 } from './backend-port.ts';
 import {
+	describeOutcome,
 	judgeTakeUp,
 	startAttempts,
 	stintsOf,
@@ -155,6 +157,7 @@ class World {
 	open = true;
 	agent: {start: SwitchStart; at: number} | null = null;
 	oldState: AgentState = 'idle';
+	oldPrompt: PendingPrompt | null = null;
 	readonly starts: SwitchStart[] = [];
 	readonly handoffs: StartAttempt[] = [];
 	readonly reminders: number[] = [];
@@ -207,9 +210,13 @@ class World {
 								this,
 							);
 				if (pending) await pending;
-				return {kind: 'report', report: reportOf('STA-1', '', state)};
+				return {
+					kind: 'report',
+					report: {...reportOf('STA-1', '', state), prompt: this.oldPrompt},
+				};
 			},
-			describeOld: async () => this.old,
+			describeOld: () => this.old,
+			withLimit: async read => read,
 			writeHandoff: async (_stints, _old, attempt) => {
 				this.handoffs.push(attempt);
 			},
@@ -227,6 +234,7 @@ class World {
 			},
 			markWorktree: async () => 'mark',
 			didWork: async () => this.worked,
+			goesOnAfterLimit: () => false,
 			remind: async () => {
 				this.reminders.push(this.ms);
 			},
@@ -279,6 +287,77 @@ test('a space closed before its new agent took the handoff up opens on the old o
 	expect(world.restored).toBe(1);
 });
 
+test('an agent that goes on while its limit is looked up is not ended, at a prompt or not', async () => {
+	for (const state of ['working', 'permission', 'question'] as const) {
+		const world: World = new World(
+			{sol: accepts},
+			{
+				async withLimit(read) {
+					world.oldState = state;
+					return read;
+				},
+			},
+		);
+		expect(await world.run(row())).toMatchObject({kind: 'nothing-changed'});
+		expect(world.agent?.start.agentProfile).toBe('old');
+		expect(world.starts).toEqual([]);
+	}
+});
+
+test('an agent at a prompt since before the switch is switched, and one at another prompt is not', async () => {
+	const asking = (command: string): PendingPrompt => ({
+		kind: 'approval',
+		source: {kind: 'screen', because: 'no daemon'},
+		tool: 'Bash',
+		subagent: null,
+		description: '',
+		action: {kind: 'command', command, cwd: null, joined: null},
+	});
+	for (const [next, kind] of [
+		['rm -rf dist', 'taken-up'],
+		['rm -rf src', 'nothing-changed'],
+	] as const) {
+		const world: World = new World(
+			{sol: accepts},
+			{
+				async withLimit(read) {
+					world.oldPrompt = asking(next);
+					return read;
+				},
+			},
+		);
+		world.oldState = 'permission';
+		world.oldPrompt = asking('rm -rf dist');
+		expect(await world.run(row())).toMatchObject({kind});
+	}
+});
+
+test('an agent interrupted after its limit was looked up comes back told so, not as limited', async () => {
+	const limited: OldAgent = {
+		stopped: {kind: 'usage-limit', resetsAt: null},
+		draft: null,
+		queued: [],
+	};
+	const world: World = new World(
+		{sol: () => 'exited', opus: idle},
+		{
+			describeOld: read =>
+				read.kind === 'report' && read.report.state === 'working'
+					? {...limited, stopped: {kind: 'interrupted'}}
+					: limited,
+			async withLimit(read) {
+				world.oldState = 'working';
+				return read;
+			},
+		},
+	);
+	world.oldState = 'usage_limit';
+	const outcome = await world.run(row({interrupt: true}));
+	expect(outcome.kind).toBe('went-back');
+	expect(outcome).not.toHaveProperty('atLimit');
+	expect(world.starts.at(-1)!.prompt).not.toBeNull();
+});
+
 test('an agent that never takes the handoff up is reminded once, ended, and the old one resumed', async () => {
 	const world = new World({sol: idle, opus: idle});
 	expect(await world.run(row())).toMatchObject({kind: 'went-back'});
@@ -304,6 +383,23 @@ test('the old agent is told what went with its session when it comes back', asyn
 	const {prompt} = world.starts.at(-1)!;
 	expect(prompt?.kind === 'text' && prompt.text).toContain('ask it again');
 	expect(prompt?.kind === 'text' && prompt.text).toContain('use the blue one');
+});
+
+test('an old agent that comes back to its usage limit says so unless a job goes on for it', async () => {
+	const back = async (goesOn: boolean) => {
+		const world = new World(
+			{sol: () => 'exited', opus: () => 'usage_limit'},
+			{goesOnAfterLimit: () => goesOn},
+		);
+		world.old = {
+			...world.old,
+			stopped: {kind: 'usage-limit', resetsAt: null},
+		};
+		return describeOutcome(row(), await world.run(row()));
+	};
+
+	expect(await back(false)).toContain('no after_limit job is set');
+	expect(await back(true)).not.toContain('after_limit');
 });
 
 test('a new agent that did work without confirming keeps the space', async () => {

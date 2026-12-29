@@ -31,6 +31,8 @@ import {unreachable} from '../test/helpers/unreachable.ts';
 import {tmuxDetails} from './tmux-details.ts';
 
 const REPO = 'test-repo';
+const noScreen = async () => ({kind: 'no-session' as const});
+const brigadeOff = {capacity: async () => ({kind: 'off' as const})};
 
 const states = new Map<string, TestState>();
 
@@ -61,11 +63,13 @@ function spacesDeps(home: string) {
 	return {
 		...daos,
 		runtime: {
+			capture: noScreen,
 			agents: async () => ({
 				kind: 'agents' as const,
 				facts: new Map<string, AgentFacts>(),
 			}),
 		},
+		brigade: brigadeOff,
 		tmuxDetails: tmuxDetails({
 			identities: daos.spaceIdentities,
 			runner: () => unreachable('spaces lists no panes'),
@@ -166,6 +170,7 @@ test('a runtime that cannot be asked about the agents is said, in the report and
 		repoName: REPO,
 		...spacesDeps(home),
 		runtime: {
+			capture: noScreen,
 			agents: async () => ({
 				kind: 'unavailable' as const,
 				reason: 'hc is not installed',
@@ -736,7 +741,9 @@ async function setupOscSpaces(
 			},
 		]),
 	);
-	return {runtime: {agents: async () => ({kind: 'agents', facts})}};
+	return {
+		runtime: {capture: noScreen, agents: async () => ({kind: 'agents', facts})},
+	};
 }
 
 test('OSC program status reports Claude-vocabulary status and minutesAgo for agy and Codex spaces without Claude hooks', async () => {
@@ -1004,6 +1011,7 @@ test('the board lists partner agents beside the spaces: their kind, hook status,
 		repoName: REPO,
 		...spacesDeps(home),
 		runtime: {
+			capture: noScreen,
 			agents: async () => ({
 				kind: 'agents' as const,
 				facts: new Map<string, AgentFacts>([
@@ -1078,6 +1086,7 @@ test('a partner whose agent is back at its shell is not running', async () => {
 		repoName: REPO,
 		...spacesDeps(home),
 		runtime: {
+			capture: noScreen,
 			agents: async () => ({
 				kind: 'agents' as const,
 				facts: new Map<string, AgentFacts>([
@@ -1197,4 +1206,119 @@ test('a config with no agents leaves partners off the board', async () => {
 		gitSummary: async () => null,
 	});
 	expect('partners' in report).toBe(false);
+});
+
+/** A space whose agent runs, for its status to count as of now. */
+const running = (key: string, startedAtMs: number) => ({
+	runtime: {
+		capture: noScreen,
+		agents: async () => ({
+			kind: 'agents' as const,
+			facts: new Map<string, AgentFacts>([
+				[
+					key,
+					{
+						reported: null,
+						cwd: null,
+						currentCommand: 'claude',
+						exited: false,
+						startedAtMs,
+						pid: null,
+					},
+				],
+			]),
+		}),
+	},
+});
+
+test('a Claude space that its usage limit stopped is listed at the limit, with the reset where one is known', async () => {
+	const home = await tempHome();
+	const now = new Date(2026, 11, 28, 12, 0).getTime();
+	await openSpaces(home, ['STA-1']);
+	const stopped = async (errorMessage: string, startedAt = now - 60_000) => {
+		await writeStatus(home, statusKey('STA-1'), {
+			status: 'error',
+			error: 'rate_limit',
+			errorMessage,
+			lastUpdate: now,
+		});
+		const [space] = await gather(home, {now, ...running('STA-1', startedAt)});
+		return [space!.status, space!.usageLimit];
+	};
+
+	expect(
+		await stopped("You've hit your session limit · resets 3:45pm"),
+	).toEqual(['usage_limit', {resetsAt: new Date(2026, 11, 28, 15, 45)}]);
+	expect(await stopped("You've hit your weekly limit")).toEqual([
+		'usage_limit',
+		{resetsAt: null},
+	]);
+	expect(await stopped('API Error: Rate limit reached')).toEqual([
+		'error',
+		undefined,
+	]);
+	// Of the agent that ran in the space before this one.
+	expect(await stopped("You've hit your weekly limit", now + 60_000)).toEqual([
+		'error',
+		undefined,
+	]);
+});
+
+test("a Codex space's usage limit is read from its screen", async () => {
+	const home = await tempHome();
+	const now = new Date(2026, 11, 28, 12, 0).getTime();
+	await openSpaces(home, ['STA-1']);
+	await stores(home).spaceState.write('STA-1', {
+		agentProfile: {name: 'codex', isClaude: false},
+	});
+	const {runtime} = running('STA-1', now);
+	const [space] = await gather(home, {
+		now,
+		runtime: {
+			...runtime,
+			capture: async () => ({
+				kind: 'screen',
+				text: "■ You've hit your usage limit. Try again at 4:28 PM.\n\n› ",
+				styled: false,
+			}),
+		},
+	});
+	expect([space!.status, space!.usageLimit]).toEqual([
+		'usage_limit',
+		{resetsAt: new Date(2026, 11, 28, 16, 28)},
+	]);
+
+	// A permission prompt that is up is what needs an answer.
+	const {facts} = await runtime.agents();
+	const [blocked] = await gather(home, {
+		now,
+		runtime: {
+			...runtime,
+			agents: async () => ({
+				kind: 'agents',
+				facts: new Map([
+					[
+						'STA-1',
+						{
+							...facts.get('STA-1')!,
+							reported: {
+								info: {status: 'blocked', app: 'codex', source: 'osc'},
+								authoritative: true,
+								exited: false,
+								generation: 'g',
+								updatedAt: now,
+								atShell: false,
+							},
+						},
+					],
+				]),
+			}),
+			capture: async () => ({
+				kind: 'screen',
+				text: "■ You've hit your usage limit. Try again at 4:28 PM.\n\n› ",
+				styled: false,
+			}),
+		},
+	});
+	expect(blocked!.status).toBe('waiting_for_approval');
 });

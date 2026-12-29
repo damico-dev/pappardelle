@@ -47,11 +47,8 @@ import {
 	defaultRestartCommandDeps,
 	hardRestart,
 } from '../source/restart-command.ts';
-import {
-	StatusHarness,
-	projectRoot,
-	untilSeen,
-} from './program-status-harness.ts';
+import {StatusHarness, untilSeen} from './program-status-harness.ts';
+import {projectRoot} from './source-binary.ts';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {processesNaming} from '../test/helpers/processes.ts';
 import {

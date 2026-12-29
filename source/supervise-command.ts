@@ -30,7 +30,6 @@ import {
 	parseAgySubagentManageApproval,
 	permissionIdentity,
 	type AgentScreen,
-	type AgyQuotaParseResult,
 	type PermissionPrompt,
 	type PromptOption,
 	type QuestionDialog,
@@ -87,6 +86,7 @@ import {
 	type SupervisorWakeDeps,
 	type WatchAck,
 } from './supervisor-wake.ts';
+import {withLimit, type LimitAsk, type LimitLookups} from './usage-limit.ts';
 import {readCompanionPane} from './companion.ts';
 import {encodeAutomationEvent} from './automation-events.ts';
 import {
@@ -189,12 +189,7 @@ export {
 	type SpaceChange,
 } from './supervise-format.ts';
 
-export type AgyQuotaResult =
-	| AgyQuotaParseResult
-	| {kind: 'error'}
-	| {kind: 'not_agy'};
-
-export type SuperviseDeps = {
+export type SuperviseDeps = Omit<LimitLookups, 'now'> & {
 	repo: () => string;
 	/** Rereads the config whenever it changes until the returned stop is called, for a command that runs until stopped. */
 	followConfig: () => () => void;
@@ -204,11 +199,6 @@ export type SuperviseDeps = {
 	readHook: AgentStateDeps['readHook'];
 	/** Where a space's agent answers for the prompt it is blocked on. */
 	prompts: (key: string) => Promise<AgentPrompts>;
-	/** On-demand `agy -p /quota` lookup, called only for `state` on a limit notice without reset time, `--after-limit`, or `fire` of an `after_limit` job. */
-	readAgyQuota?: (
-		key: string,
-		report: AgentStateReport,
-	) => Promise<AgyQuotaResult>;
 	runtime: TerminalRuntime;
 	backend: TerminalBackendName;
 	/** Null where the rail cannot be reached from outside the TUI. */
@@ -318,20 +308,6 @@ const NO_HANDOFF = 3;
 // A timer set for a moment already gone wouldn't fire.
 const SOONEST_WAKE_MS = 60_000;
 
-function withoutUsageLimit(report: AgentStateReport): AgentStateReport {
-	const state =
-		report.state !== 'usage_limit'
-			? report.state
-			: report.agyDialog
-				? 'dialog'
-				: report.status?.status === 'working'
-					? 'working'
-					: report.composer
-						? 'draft'
-						: 'idle';
-	return {...report, usageLimit: null, state};
-}
-
 function deferredSchedulesFor(
 	key: string,
 	jobs: readonly Job[],
@@ -374,7 +350,7 @@ function reportNotAsked(read: NotAsked, deps: SuperviseDeps): number {
 async function readState(
 	key: string,
 	deps: SuperviseDeps,
-	{quota = 'on_notice'}: {quota?: 'on_notice' | 'always' | 'never'} = {},
+	ask: LimitAsk = 'settled',
 ): Promise<AgentStateRead> {
 	const stateDeps: AgentStateDeps = {
 		repo: deps.repo(),
@@ -385,44 +361,18 @@ async function readState(
 		prompts: await deps.prompts(key),
 	};
 	const read = await readAgentState(key, stateDeps);
-	if (read.kind === 'unavailable') return read;
-	const {report} = read;
-	if (
-		quota === 'never' ||
-		!deps.readAgyQuota ||
-		isEndedAgentState(report.state)
-	) {
-		return read;
-	}
-
-	const stalePanel = report.agyDialog === 'quota_panel';
-	const shouldLookup =
-		quota === 'always'
-			? !limitLiftsAt(report) || stalePanel
-			: Boolean(
-					report.usageLimit && (!report.usageLimit.resetAt || stalePanel),
-				);
-	if (!shouldLookup) return read;
-
-	const result = await deps.readAgyQuota(key, report);
-	if (result.kind === 'limited') {
-		return {kind: 'report', report: {...report, usageLimit: result.limit}};
-	}
-
-	if (result.kind === 'available' && report.usageLimit) {
-		return {kind: 'report', report: withoutUsageLimit(report)};
-	}
-
-	return read;
+	return read.kind === 'unavailable'
+		? read
+		: {kind: 'report', report: await withLimit(read.report, ask, deps)};
 }
 
 /** The agent's report, or why the runtime could not be asked. */
 async function readReport(
 	key: string,
 	deps: SuperviseDeps,
-	options: {quota?: 'on_notice' | 'always' | 'never'} = {},
+	ask: LimitAsk = 'settled',
 ): Promise<AgentStateReport | NotAsked> {
-	const read = await readState(key, deps, options);
+	const read = await readState(key, deps, ask);
 	return read.kind === 'report' ? read.report : notAsked(key, read);
 }
 
@@ -669,7 +619,7 @@ async function waitFor(
 	deps: SuperviseDeps,
 ): Promise<(AgentStateReport & {timedOut: boolean}) | NotAsked> {
 	const deadline = deps.now().getTime() + command.timeoutSeconds * 1000;
-	const first = await readReport(key, deps, {quota: 'never'});
+	const first = await readReport(key, deps, 'at-hand');
 	if (isNotAsked(first)) return first;
 	const matches = (report: AgentStateReport) =>
 		command.until === 'changed'
@@ -690,7 +640,7 @@ async function waitFor(
 		await deps.waitForStatusChange(
 			Math.min(SCREEN_POLL_MS, deadline - deps.now().getTime()),
 		);
-		const next = await readReport(key, deps, {quota: 'never'});
+		const next = await readReport(key, deps, 'at-hand');
 		if (isNotAsked(next)) return next;
 		report = next;
 		if (matches(report) || isEndedAgentState(report.state))
@@ -867,10 +817,11 @@ async function liveSpaces(
 async function readAgents(
 	keys: readonly string[],
 	deps: SuperviseDeps,
+	ask: LimitAsk = 'at-hand',
 ): Promise<AgentStateReport[] | NotAsked> {
 	const jobs = deps.store().list();
 	const reads = await Promise.all(
-		keys.map(async key => readReport(key, deps, {quota: 'never'})),
+		keys.map(async key => readReport(key, deps, ask)),
 	);
 	const reports: AgentStateReport[] = [];
 	for (const report of reads) {
@@ -1260,7 +1211,7 @@ async function settlesOn(
 ): Promise<AgentStateReport | null | NotAsked> {
 	for (let waited = 0; waited < ANSWER_SETTLE_MS; waited += ANSWER_POLL_MS) {
 		await deps.sleep(ANSWER_POLL_MS);
-		const report = await readReport(key, deps, {quota: 'never'});
+		const report = await readReport(key, deps, 'at-hand');
 		if (isNotAsked(report) || shows(report)) return report;
 	}
 
@@ -1537,7 +1488,7 @@ async function newJob(
 		}
 
 		case 'after_limit': {
-			const report = await readReport(key, deps, {quota: 'always'});
+			const report = await readReport(key, deps, 'settled-without-notice');
 			if (isNotAsked(report)) return report;
 			const lifts = limitLiftsAt(report);
 			if (!lifts) {
@@ -1659,7 +1610,7 @@ async function releaseRelay(
 	relay: QuestionRelay,
 	deps: SuperviseDeps,
 ): Promise<void> {
-	const after = await readReport(relay.key, deps, {quota: 'never'});
+	const after = await readReport(relay.key, deps, 'at-hand');
 	const status = isNotAsked(after) ? 'unknown' : relayStatus(relay, after);
 	await deps
 		.relays()
@@ -1690,7 +1641,7 @@ async function relayQuestions(
 	const createdAt = deps.now().toISOString();
 	const relays: QuestionRelay[] = [];
 	for (const key of keys) {
-		const report = await readReport(key, deps, {quota: 'never'});
+		const report = await readReport(key, deps, 'at-hand');
 		if (isNotAsked(report)) return reportNotAsked(report, deps);
 		const prompt = relayedPrompt(report);
 		if (!prompt) {
@@ -1759,7 +1710,7 @@ function relayWatchDeps(
 	deps: SuperviseDeps,
 ): RelayWatchDeps {
 	const read = async (key: string) => {
-		const report = await readReport(key, deps, {quota: 'never'});
+		const report = await readReport(key, deps, 'at-hand');
 		return isNotAsked(report) ? null : report;
 	};
 
@@ -1801,7 +1752,7 @@ function automationDeps(deps: SuperviseDeps): AutomationsChildDeps {
 			baseEnv: deps.scriptBaseEnv(),
 		},
 		delivery: {
-			readState: async key => readState(key, deps, {quota: 'never'}),
+			readState: async key => readState(key, deps, 'at-hand'),
 			channel: deps.messageChannel,
 			send: deps.send,
 			log(entry) {
@@ -1847,7 +1798,7 @@ function wakeDeps(
 		},
 	);
 	const read = async (key: string) => {
-		const report = await readReport(key, deps, {quota: 'never'});
+		const report = await readReport(key, deps, 'at-hand');
 		return isNotAsked(report) ? null : report;
 	};
 
@@ -1863,6 +1814,8 @@ function wakeDeps(
 			const reports = await readAgents(
 				live.filter(key => covered(key)),
 				deps,
+				// Its note is often all the supervisor reads of a limit.
+				'at-hand-and-refresh',
 			);
 			return isNotAsked(reports)
 				? reports
@@ -2484,7 +2437,7 @@ async function execute(
 					'queue needs text, as an argument or on stdin',
 				);
 			// Queued text waits for a send that an unreachable runtime never makes.
-			const read = await readState(key, deps, {quota: 'never'});
+			const read = await readState(key, deps, 'at-hand');
 			if (read.kind === 'unavailable')
 				return reportNotAsked(notAsked(key, read), deps);
 			await deps.store().queue(key, text);
@@ -2685,9 +2638,11 @@ async function execute(
 				switching: async key =>
 					(await deps.runtime.switching?.({repo: deps.repo(), key})) ?? false,
 				async readState(key) {
-					const read = await readState(key, deps, {
-						quota: job.kind === 'after_limit' ? 'always' : 'on_notice',
-					});
+					const read = await readState(
+						key,
+						deps,
+						job.kind === 'after_limit' ? 'settled-without-notice' : 'settled',
+					);
 					lastState = read.kind === 'report' ? read.report.state : null;
 					return read;
 				},
@@ -2888,7 +2843,7 @@ async function notifySpace(
 	sender: string,
 	deps: SuperviseDeps,
 ): Promise<SpaceMessageOutcome | NotAsked> {
-	const read = await readState(key, deps, {quota: 'never'});
+	const read = await readState(key, deps, 'at-hand');
 	if (read.kind === 'unavailable') return notAsked(key, read);
 	if (await deps.runtime.switching?.({repo: deps.repo(), key}))
 		return {kind: 'refused', reason: 'switching', fallback: null};

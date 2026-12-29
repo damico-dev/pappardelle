@@ -14,9 +14,11 @@ import {
 	type SwitchOutcome,
 	type TakeUpSeen,
 } from './agent-switch.ts';
+import {draftIn} from './agent-screen.ts';
 import {isEndedAgentState, type AgentStateRead} from './agent-state.ts';
 import type {EnsureOutcome, KillOutcome} from './backend-port.ts';
 import type {StoppedAt} from './handoff.ts';
+import {asks} from './pending-prompt.ts';
 import {FROM_PAPPARDELLE} from './question-relays.ts';
 
 /** What only the running old agent could tell. */
@@ -46,7 +48,9 @@ export type SwitchRunDeps = {
 	spaceOpen(): boolean;
 	readState(): Promise<AgentStateRead>;
 	/** Where the old agent stopped, from its state and its own record. */
-	describeOld(read: AgentStateRead): Promise<OldAgent>;
+	describeOld(read: AgentStateRead): OldAgent;
+	/** `read` with its usage limit settled, which can take a minute. */
+	withLimit(read: AgentStateRead): Promise<AgentStateRead>;
 	/** Writes the handoff for an attempt; throws when it can't be written. */
 	writeHandoff(
 		stints: readonly Stint[],
@@ -65,6 +69,8 @@ export type SwitchRunDeps = {
 	markWorktree(): Promise<string>;
 	/** Whether the new agent did more than read since `mark`. */
 	didWork(mark: string): Promise<boolean>;
+	/** Whether an `after_limit` job waits for the old agent's limit to reset. */
+	goesOnAfterLimit(): boolean;
 	remind(): Promise<void>;
 	/** Drops what was kept for the old agent only. */
 	takenUp(): Promise<void>;
@@ -88,6 +94,23 @@ async function ownTurnEnd(deps: SwitchRunDeps): Promise<AgentStateRead> {
 		await deps.waitForChange(TICK_MS);
 	}
 }
+
+const stateIn = (read: AgentStateRead) =>
+	read.kind === 'report' ? read.report.state : null;
+
+/** What an agent waits for a person's answer to, or null. */
+function askedIn(read: AgentStateRead): string | null {
+	if (read.kind !== 'report') return null;
+	const {state, prompt} = read.report;
+	if (state !== 'permission' && state !== 'question') return null;
+	return state + (prompt ? asks(prompt) : '');
+}
+
+/** Whether the agent stands at a prompt that `before` didn't show. */
+const asksAnew = (before: AgentStateRead, now: AgentStateRead): boolean => {
+	const asked = askedIn(now);
+	return asked !== null && asked !== askedIn(before);
+};
 
 type Attempted =
 	| {kind: 'taken-up'}
@@ -253,6 +276,7 @@ function returnPrompt(
 				}
 
 				case 'idle':
+				case 'failed':
 				case 'usage-limit':
 				case 'not-running': {
 					return [];
@@ -295,6 +319,11 @@ async function goBack(
 			kind: 'stopped',
 			reason: `${reason}, and ${agentProfile} could not be started again`,
 		};
+	// The wait a CLI keeps for its limit ended with its old session.
+	const atLimit =
+		old.stopped.kind === 'usage-limit' && !deps.goesOnAfterLimit()
+			? {resetsAt: old.stopped.resetsAt?.toISOString() ?? null}
+			: null;
 	const deadline = deps.now().getTime() + TAKE_UP_TIMES.launchMs;
 	let upSince: number | null = null;
 	for (;;) {
@@ -315,7 +344,13 @@ async function goBack(
 		if (read.kind === 'report' && !isEndedAgentState(read.report.state)) {
 			upSince ??= now;
 			// A resume that fails leaves its shell a moment later.
-			if (now - upSince >= TICK_MS) return {kind: 'went-back', reason};
+			if (now - upSince >= TICK_MS)
+				return {
+					kind: 'went-back',
+					reason,
+					...(atLimit && {atLimit}),
+					...(old.draft !== null && {unsent: old.draft}),
+				};
 		} else upSince = null;
 
 		if (now >= deadline)
@@ -352,16 +387,20 @@ async function carryOut(
 	});
 	const own = row.requestedBy === row.key;
 	const mayInterrupt = row.interrupt || own;
-	const refusal = (read: AgentStateRead) =>
-		read.kind === 'report'
-			? read.report.state === 'working' && !mayInterrupt
-				? 'it is in the middle of a turn'
-				: null
-			: `its terminal can't be reached (${read.reason})`;
-	let read = own ? await ownTurnEnd(deps) : await deps.readState();
-	let refused = refusal(read);
+	const first = own ? await ownTurnEnd(deps) : await deps.readState();
+	const refusal = (read: AgentStateRead) => {
+		if (read.kind !== 'report')
+			return `its terminal can't be reached (${read.reason})`;
+		if (mayInterrupt) return null;
+		if (read.report.state === 'working') return 'it is in the middle of a turn';
+		return asksAnew(first, read)
+			? 'it has gone on since, and stopped at a prompt'
+			: null;
+	};
+
+	let refused = refusal(first);
 	if (refused !== null) return unchanged(refused);
-	let old = await deps.describeOld(read);
+	let old = deps.describeOld(first);
 	const history = deps.switches.list(row.key).filter(past => past.id !== id);
 	const plan = () => {
 		const stints = stintsOf(history, row!);
@@ -380,10 +419,18 @@ async function carryOut(
 	}
 
 	// Building it takes a while, in which someone may have given it work.
-	read = await deps.readState();
-	refused = refusal(read);
+	const built = await deps.readState();
+	refused = refusal(built);
 	if (refused !== null) return unchanged(refused);
-	old = await deps.describeOld(read);
+	const settled = await deps.withLimit(built);
+	// So does asking when its limit resets.
+	const last = await deps.readState();
+	refused = refusal(last);
+	if (refused !== null) return unchanged(refused);
+	old = {
+		...deps.describeOld(stateIn(last) === stateIn(built) ? settled : last),
+		draft: last.kind === 'report' ? draftIn(last.report) : null,
+	};
 	const ended = await deps.endAgent();
 	old = {...old, queued: [...old.queued, ...(ended.queued ?? [])]};
 	if (ended.kind !== 'killed') {

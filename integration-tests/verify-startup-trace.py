@@ -46,7 +46,7 @@ def main():
         env[harness['FIXTURE_MARKER']] = tmp
         # Beside the database under HOME, the socket's path is too long for
         # macOS, whose temp directory is deep.
-        env['PAPPARDELLE_STATUS_SOCKET'] = str(root / 'status-1.sock')
+        env['PAPPARDELLE_STATUS_SOCKET'] = str(root / 'status-2.sock')
         for tool in ('bd', 'gh', 'glab', 'acli', 'claude', 'codex'):
             target = bin_dir / tool
             target.write_text(f'#!{sys.executable}\nprint("[]")\n')

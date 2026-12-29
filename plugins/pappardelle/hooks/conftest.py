@@ -119,7 +119,7 @@ def short_tmp_path() -> Iterator[Path]:
 @pytest.fixture
 def status_socket(short_tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[StatusSocket]:
     """The socket a hook under test sends its status to."""
-    listening = StatusSocket(short_tmp_path / "status-1.sock")
+    listening = StatusSocket(short_tmp_path / "status-2.sock")
     monkeypatch.setenv("PAPPARDELLE_STATUS_SOCKET", str(listening.path))
     yield listening
     listening.close()

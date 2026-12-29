@@ -111,6 +111,7 @@ export type WakeChange = Pick<
 	AgentStateReport,
 	'key' | 'state' | 'deferredSchedules'
 > & {
+	usageLimit?: AgentStateReport['usageLimit'];
 	/** The parent the supervisor passes this on to, when the space is not its own. */
 	parent?: string;
 };
@@ -133,8 +134,8 @@ export function wakeNote(
 	];
 	const list = ordered
 		.map(
-			({key, state, parent}) =>
-				`${key} ${said(state)}${parent === undefined ? '' : ` (child of ${parent})`}`,
+			({key, state, usageLimit, parent}) =>
+				`${key} ${said(state)}${state === 'usage_limit' && usageLimit?.resetText ? ` (resets ${usageLimit.resetText})` : ''}${parent === undefined ? '' : ` (child of ${parent})`}`,
 		)
 		.join(', ');
 	const detailed = ordered

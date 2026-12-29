@@ -45,10 +45,9 @@ import {tmuxStdout} from '../source/tmux-result.ts';
 import {tmuxRuntime} from '../source/tmux-runtime.ts';
 import type {ProgramStatusInfo} from '../source/program-status.ts';
 import type {SpaceData} from '../source/types.ts';
+import {projectRoot} from './source-binary.ts';
 
 requireTmuxGuard();
-
-export const projectRoot = path.join(import.meta.dir, '../');
 
 export async function untilSeen<T>(
 	read: () => T | Promise<T>,

@@ -411,7 +411,7 @@ export function defaultStateDbPath(): string {
 
 // The number is the protocol's. A daemon that an update left running keeps
 // its old file name, so a newer client never speaks to it.
-const STATUS_SOCKET_NAME = 'status-1.sock';
+const STATUS_SOCKET_NAME = 'status-2.sock';
 
 /** The status daemon's socket in a state directory, beside its database. */
 export function statusSocketPath(stateDir: string): string {

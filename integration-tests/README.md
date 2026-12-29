@@ -33,6 +33,26 @@ bun run test:integration agent-switch --backend=rex
 
 Switches a space between stub `claude`, `codex` and `agy` agents through the real commands and hooks: a switch that is taken up, a switch back that resumes the first agent, a profile of the same CLI that goes on with a copy of the conversation, a new agent that can't start, one that never takes the handoff up, one that did work without recording it, one that asks for permission first, which wakes the sous-chef, a switch whose process died, and a closed space opened on another agent. With `--backend=rex` it starts a Rex server of its own. CI runs it on tmux.
 
+`agent-switch-limit` starts from a usage limit: a Claude, a Codex and an agy space each stopped at its limit, with a queued message, a wake-up and unsent text, and a new agent that is at its limit too. `agent-switch-paths` has a space that switches itself in the middle of its turn, and `idow` opening a closed space on another agent. Both take `--backend=rex`.
+
+### Evaluation on the real CLIs
+
+```bash
+bun integration-tests/agent-switch-eval.ts prove
+bun integration-tests/agent-switch-eval.ts record --stub
+bun integration-tests/agent-switch-eval.ts run --stub [--wrong]
+bun integration-tests/agent-switch-eval.ts record --live
+bun integration-tests/agent-switch-eval.ts run --live [--tier=full] [name...]
+```
+
+Whether a new agent goes on with the work from its handoff alone. It records an agent at five stop points (a plan waiting for a go, a half-made edit, an open question, a review comment, a station with two children), switches from the recording in every direction between Claude, Codex and agy, and grades the result in code. It runs agent profiles of the config, with `brigade.enabled` off, so launches on brigade's roster aren't covered.
+
+**`--live` uses your logins and your quota.** Each run is in one box, its tmux server, panes, Pappardelle and graders included, made with `bubblewrap` and `pasta` (the `passt` package). The box starts empty: of your HOME it has the logins of the CLIs that are real in that run, the programs they need and this checkout. It reaches the internet and none of your sockets, processes, local ports or local network. `prove` runs a probe from each place an agent can get a command run and prints what it sees and can write.
+
+What the box doesn't stop: an agent can read the logins of its run and send them out, and a new file it makes at the top of `~/.claude` or `~/.codex` is written there. The evaluation looks for such files after each batch and stops if it finds one.
+
+It also stops when an account it uses has less than a fifth of a quota left, or one `brigade` can't read, and before a login is due to refresh. A case that fails one of its two repeats runs both again, and the results say how many attempts it took. `--stub` plays every agent from a script and costs nothing; with `--wrong` the script does bad work, which the graders have to catch. Linux only, never in CI.
+
 ## Roster launches
 
 ```bash

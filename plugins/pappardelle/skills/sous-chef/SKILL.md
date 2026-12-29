@@ -43,6 +43,7 @@ Follow it for the rest of the session. Where it differs from this skill, it wins
 Call `spaces_list`. Each space entry has:
 
 - `status`, `currentTool`, `minutesAgo` — the agent session's state and how long since it changed
+- `usageLimit.resetsAt` — with status `usage_limit`, when the account's limit resets; null when that isn't known
 - `title` — the issue title from the repo's tracker; null when the tracker didn't answer
 - `recap.customTitle` — Claude Code's 3-6 word session label; `recap.lastPrompt` and `recap.lastAssistantExcerpt` — the latest exchange
 - `pipeline` — `passing` / `failing` / `progressing_clean` / `progressing_dirty` / `null`

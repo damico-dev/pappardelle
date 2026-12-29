@@ -36,6 +36,8 @@ export type AgentPart = {
 export type StoppedAt =
 	| {kind: 'idle'}
 	| {kind: 'usage-limit'; resetsAt: Date | null}
+	/** An API error ended its turn. */
+	| {kind: 'failed'; error: string}
 	| {
 			kind: 'question';
 			questions: Array<{question: string; options: string[]}>;
@@ -234,6 +236,10 @@ function stoppedBlock({stopped, draft}: HandoffFacts): Block {
 
 			case 'usage-limit': {
 				return `It had reached its account's usage limit${stopped.resetsAt ? `, which resets ${stopped.resetsAt.toISOString()}` : ''}, so its last turn may have been cut short.`;
+			}
+
+			case 'failed': {
+				return `Its last turn ended in an API error, so it may have been cut short: ${stopped.error}`;
 			}
 
 			case 'question': {

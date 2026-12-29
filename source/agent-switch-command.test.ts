@@ -75,6 +75,7 @@ async function space({
 			kind: 'report',
 			report: reportOf(key, '', agentState),
 		}),
+		withLimit: async report => report,
 		spawnRunner(id) {
 			started.push(id);
 			return null;
@@ -109,6 +110,51 @@ test('text left unsent in the input box is handed over whatever the agent is doi
 		expect(read(state, 'and the roof')).toBe('and the roof');
 	expect(read('usage_limit', '')).toBeNull();
 	expect(read('question', null)).toBeNull();
+});
+
+test('an agent whose last turn failed hands the error over, unless its limit was behind it', () => {
+	const stopped = (patch: Partial<ReturnType<typeof reportOf>>) =>
+		oldAgent({
+			kind: 'report',
+			report: {
+				...reportOf('STA-1', '', 'idle'),
+				failure: {error: 'server_error', message: 'API Error: 529', at: 1},
+				...patch,
+			},
+		}).stopped;
+	expect(stopped({})).toEqual({kind: 'failed', error: 'API Error: 529'});
+	expect(
+		stopped({
+			state: 'usage_limit',
+			usageLimit: {resetText: '', resetAt: null, passed: false},
+		}),
+	).toEqual({kind: 'usage-limit', resetsAt: null});
+});
+
+test('a permission prompt read only from the screen is handed over with its command', () => {
+	const {stopped} = oldAgent({
+		kind: 'report',
+		report: {
+			...reportOf('STA-1', '', 'permission'),
+			prompt: {
+				kind: 'approval',
+				source: {kind: 'screen', because: 'no daemon'},
+				tool: 'Bash',
+				subagent: null,
+				description: '',
+				action: {
+					kind: 'command',
+					command: 'rm -rf dist',
+					cwd: null,
+					joined: null,
+				},
+			},
+		},
+	});
+	expect(stopped).toMatchObject({
+		kind: 'permission',
+		request: expect.stringContaining('rm -rf dist'),
+	});
 });
 
 test('a refused switch says why and starts nothing', async () => {

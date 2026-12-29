@@ -26,6 +26,8 @@ const CHECKS = [
 	'partner-reconcile',
 	'partner-restore',
 	'agent-switch',
+	'agent-switch-limit',
+	'agent-switch-paths',
 	'roster-launch',
 ];
 

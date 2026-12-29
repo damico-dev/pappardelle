@@ -5,7 +5,9 @@ import path from 'node:path';
 import {test, expect} from 'bun:test';
 import {keyName} from './agent-keys.ts';
 import {parseSuperviseArgs, SuperviseUsageError} from './supervise-args.ts';
-import type {AgyQuotaResult} from './supervise-command.ts';
+import type {AgyQuotaResult} from './usage-limit.ts';
+import type {Room} from './brigade/room.ts';
+import type {RoomRefresh} from './brigade/stopped-room.ts';
 import {
 	formatState,
 	runSuperviseCommand,
@@ -89,6 +91,7 @@ async function harness(
 		ignoresKeys = false,
 		caller = MAIN,
 		readAgyQuota,
+		accountRoom,
 		readSnapshot,
 		paneListings,
 		hookStatus = {status: 'unknown'},
@@ -126,6 +129,7 @@ async function harness(
 		ignoresKeys?: boolean;
 		caller?: Caller;
 		readAgyQuota?: SuperviseDeps['readAgyQuota'];
+		accountRoom?: SuperviseDeps['accountRoom'];
 		readSnapshot?: ProgramStatusDao['read'];
 		paneListings?: string[];
 		hookStatus?: ClaudeStatusInfo;
@@ -194,6 +198,7 @@ async function harness(
 				transcript: async () => null,
 			}),
 		...(readAgyQuota ? {readAgyQuota} : {}),
+		...(accountRoom ? {accountRoom} : {}),
 		...(messageChannel ? {messageChannel} : {}),
 		...(messageSender ? {messageSender} : {}),
 		...(resolveKey ? {resolveKey} : {}),
@@ -1629,6 +1634,38 @@ test('a typed answer stops, saying why, under a backend that can only submit tex
 	expect(h.typed).toStrictEqual([]);
 });
 
+test('a Claude that its limit stopped is scheduled for the reset brigade gives, and waiting on it has brigade read nothing again', async () => {
+	const until = new Date('2026-11-09T18:30:00Z');
+	const asked: Array<[string, number, RoomRefresh]> = [];
+	const stoppedAt = new Date(2026, 10, 9, 11, 0).getTime();
+	let room: Room = {kind: 'limited', until: until.getTime()};
+	const h = await harness([fixture('claude-idle')], {
+		hookStatus: {
+			status: 'error',
+			error: 'rate_limit',
+			errorMessage: "You've hit your session limit",
+			lastUpdate: stoppedAt,
+		},
+		async accountRoom(key, since, refresh) {
+			asked.push([key, since, refresh]);
+			return room;
+		},
+	});
+
+	expect(
+		await h.run('wait', 'STA-1', '--until', 'blocked', '--timeout', '1'),
+	).toBe(0);
+	expect(asked).toEqual([['STA-1', stoppedAt, 'none']]);
+	expect(await h.run('schedule', 'STA-1', '--after-limit')).toBe(0);
+	expect(asked.at(-1)).toEqual(['STA-1', stoppedAt, 'wait']);
+	expect(h.out.at(-1)!).toMatch(/at 2026-11-09T18:31:00\.000Z/);
+
+	// The account has room, so the turn was throttled for a moment.
+	room = {kind: 'free'};
+	expect(await h.run('schedule', 'STA-1', '--after-limit')).toBe(2);
+	expect(h.err.at(-1)!).toMatch(/no usage limit reset to wait for/);
+});
+
 test('schedule --after-limit, state clearing, wait/watch isolation, and schedule fire re-check for agy quota', async () => {
 	let quotaCalls = 0;
 	let quotaResult: AgyQuotaResult = {
@@ -1754,6 +1791,7 @@ test('schedule --after-limit, state clearing, wait/watch isolation, and schedule
 	expect(JSON.parse(hLimit.out[4]!)).toMatchObject({
 		state: 'idle',
 		usageLimit: null,
+		failure: null,
 	});
 });
 
@@ -1782,6 +1820,7 @@ test('agy trust dialog refuses answer without --force and formats as dialog', as
 		question: null,
 		prompt: null,
 		usageLimit: null,
+		failure: null,
 		codexDialog: null,
 		agyDialog: null,
 		composer: null,
@@ -2758,6 +2797,7 @@ test("state shows where the prompt was read from, and the agent's record of it",
 			},
 		},
 		usageLimit: null,
+		failure: null,
 		codexDialog: null,
 		agyDialog: null,
 		composer: null,

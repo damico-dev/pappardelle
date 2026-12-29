@@ -42,7 +42,7 @@ mkdir -p "$REPO" "$HOME"
 # Set apart from HOME, so a timer that wasn't handed HOME still can't reach
 # the real database or status daemon.
 export PAPPARDELLE_STATE_DB="$ROOT/state.db"
-export PAPPARDELLE_STATUS_SOCKET="$ROOT/status-1.sock"
+export PAPPARDELLE_STATUS_SOCKET="$ROOT/status-2.sock"
 
 # Never the live inner server's name, even under the guard.
 export PAPPARDELLE_TMUX_SOCKET="pappardelle_inner_test_$$"

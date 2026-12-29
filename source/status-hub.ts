@@ -1,7 +1,7 @@
 // The status daemon's memory and its rule for each message. It does no I/O:
 // the daemon hands it what arrived and sends what it returns.
 
-import type {ClaudeSessionState} from './claude-status.ts';
+import {keepsError, type ClaudeSessionState} from './claude-status.ts';
 import {SnapshotIndex} from './snapshot-index.ts';
 import type {ClientMessage, DaemonMessage} from './status-protocol.ts';
 
@@ -48,6 +48,8 @@ export class StatusHub<Subscriber> {
 	): Array<Delivery<Subscriber>> {
 		switch (message.type) {
 			case 'hook': {
+				const held = this.hooks.get(message.state.workspaceName);
+				if (keepsError(held, message.state)) return [];
 				this.hooks.set(message.state.workspaceName, message.state);
 				return this.toAll(message);
 			}

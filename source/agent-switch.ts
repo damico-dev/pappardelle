@@ -19,7 +19,14 @@ export type SwitchOutcome =
 	/** The old agent was not ended, or was never running. */
 	| {kind: 'nothing-changed'; reason: string}
 	/** The new agent did not take the handoff up, and the old one runs again. */
-	| {kind: 'went-back'; reason: string}
+	| {
+			kind: 'went-back';
+			reason: string;
+			/** It had stopped at its usage limit, and nothing sends it on when that resets. */
+			atLimit?: {resetsAt: string | null};
+			/** What was in its input box, which its new session starts without. */
+			unsent?: string;
+	  }
 	/** It did not take the handoff up, but it had done work, so it still runs. */
 	| {kind: 'left-running'; reason: string}
 	/** Neither agent runs. */
@@ -309,7 +316,19 @@ export function describeOutcome(
 		}
 
 		case 'went-back': {
-			return `${key} is back on ${was}: ${now} did not take over, since ${outcome.reason}`;
+			return [
+				`${key} is back on ${was}: ${now} did not take over, since ${outcome.reason}`,
+				...(outcome.atLimit
+					? [
+							`${was} had stopped at its usage limit, which resets ${outcome.atLimit.resetsAt ?? 'at an unknown time'}. It reads as idle now and no after_limit job is set, so it goes on only when it is told to, or with a job set for a time`,
+						]
+					: []),
+				...(outcome.unsent === undefined
+					? []
+					: [
+							`Its input box held text that was not sent, which is gone from it: ${outcome.unsent}`,
+						]),
+			].join('. ');
 		}
 
 		case 'left-running': {
