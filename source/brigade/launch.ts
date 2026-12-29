@@ -206,8 +206,9 @@ function withTakenEffort(
 	const {effort, agent} = launch;
 	if (effort === null) return {launch, refused: launch.from?.refusedEffort};
 	const routes = routesFor(launch);
-	const isOn = ({account}: {account: string}) => account === known;
-	return routes.length === 0 || (agent.routes.some(isOn) && !routes.some(isOn))
+	const isOnKnown = (on: ReadonlyArray<{account: string}>) =>
+		on.some(({account}) => account === known);
+	return routes.length === 0 || (isOnKnown(agent.routes) && !isOnKnown(routes))
 		? {launch: {...launch, effort: null}, refused: effort}
 		: {launch, refused: undefined};
 }
@@ -256,7 +257,11 @@ export async function startOnRoster(
 	// name before brigade was on, which ran on the harness's own login.
 	const earlier = from
 		? {name: from.profile.name, account: from.account}
-		: {name, account: launch.agent.routes.find(isOwnLogin)?.account ?? null};
+		: {
+				name,
+				account:
+					launch.agent.routes.find(route => isOwnLogin(route))?.account ?? null,
+			};
 	const chosen = await accountOf(launch, {
 		known,
 		carried:
