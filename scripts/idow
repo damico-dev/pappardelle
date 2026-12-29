@@ -1165,8 +1165,11 @@ move_to_forced_agent() {
 AGENT_ALREADY_RUNNING=false
 if [[ -z "$RELAUNCH_SESSION_ID" ]] && agent_running; then
     AGENT_ALREADY_RUNNING=true
+    # It may end meanwhile for an agent switch, which starts the next one.
+    # Off tmux the runtime holds the start back itself.
+    if [[ "$BACKEND" == tmux ]]; then AGENT_SESSION_ARGS+=(--companion-only); fi
     if [[ -n "$FORCED_AGENT_PROFILE" ]]; then
-        print_warning "Agent session already running, so the agent profile override was not applied"
+        print_warning "Agent session already running, so the agent profile override was not applied. Move it with: pappardelle switch-agent $ISSUE_KEY --agent-profile $FORCED_AGENT_PROFILE"
         # Read by idowSkippedAgentOverride() in source/session-routing.ts.
         echo "PAPPARDELLE_AGENT_PROFILE_OVERRIDE=skipped"
         # The prompt above was written for the agent profile that was not
@@ -1178,7 +1181,8 @@ if [[ -z "$RELAUNCH_SESSION_ID" ]] && agent_running; then
         fi
     fi
 elif [[ -n "$FORCED_AGENT_PROFILE" && "$FRESH_WORKSPACE" != true ]] && move_to_forced_agent; then
-    # The agent runs now, so start-agent-session.sh adds only the companion.
+    # The switch started the agent, and alone may start it again.
+    AGENT_SESSION_ARGS+=(--companion-only)
     print_success "Moved from the agent it ran before to $AGENT_PROFILE, which starts from a handoff"
 else
     if [[ -n "$RESUME_NOTICE" ]]; then print_success "$RESUME_NOTICE"; fi

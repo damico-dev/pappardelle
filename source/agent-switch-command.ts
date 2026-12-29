@@ -35,10 +35,12 @@ import {
 	lostFiles,
 	pruneHandoffs,
 	readConversation,
+	readIssue,
 	saveHandoff,
 	transcriptOf,
 	worktreeMark,
 	type CliHome,
+	type IssueFound,
 	type SpaceFacts,
 } from './handoff-facts.ts';
 import {
@@ -58,6 +60,7 @@ import type {IssueTrackerProvider} from './providers/types.ts';
 import {processStarted} from './process-tree.ts';
 import type {Job} from './schedule.ts';
 import {profileSideCommand, sideCommandSpawn} from './side-command.ts';
+import {FROM_PAPPARDELLE} from './question-relays.ts';
 import {baseBranchOf} from './space-parents.ts';
 import {readStations} from './space-parents-sqlite.ts';
 import {spaceRole} from './space-role.ts';
@@ -254,6 +257,12 @@ export async function requestSwitch(
 	const backend = await deps.backend();
 	if (!backend.runtime.endAgent)
 		return refused(`the ${backend.name} backend can't switch agents`);
+	const underWay = await daos.agentSwitches.underWay(key);
+	if (underWay)
+		return {
+			kind: 'refused',
+			reason: `${key} is already being switched (${underWay.id})`,
+		};
 	const own = caller.kind === 'space' && caller.key === key;
 	const read = await deps.readState(key);
 	if (read.kind === 'unavailable')
@@ -293,25 +302,26 @@ export async function requestSwitch(
 	return refused(reason);
 }
 
+/** `cut-off`: its runner died before it was over. */
+type Followed = {kind: 'followed' | 'cut-off'; row: AgentSwitch};
+
 /** Follows a switch until it is over, or until the new agent runs. */
 export async function followSwitch(
 	id: string,
 	until: 'over' | 'awaiting',
 	{daos}: Pick<SwitchCommandDeps, 'daos'>,
-): Promise<AgentSwitch> {
+): Promise<Followed> {
 	for (;;) {
 		const row = daos.agentSwitches.get(id);
 		if (!row) throw new Error(`No agent switch ${id}`);
-		if (row.outcome || row.phase === until) return row;
+		if (row.outcome || row.phase === until) return {kind: 'followed', row};
 		const underWay = await daos.agentSwitches.underWay(row.key);
-		if (underWay?.id !== id)
-			return {
-				...row,
-				outcome: daos.agentSwitches.get(id)?.outcome ?? {
-					kind: 'stopped',
-					reason: 'the process that carried it out ended',
-				},
-			};
+		if (underWay?.id !== id) {
+			// It may have ended since the row was read.
+			const last = daos.agentSwitches.get(id) ?? row;
+			return {kind: last.outcome ? 'followed' : 'cut-off', row: last};
+		}
+
 		await stateChange(daos.dbPath, 5000);
 	}
 }
@@ -393,11 +403,10 @@ export function handoffPrompt(key: string, conversation: StartAttempt): string {
 		resume: `Pappardelle moved ${key} back to you. Another agent went on with the work since your last message.`,
 		new: `Pappardelle moved ${key} to you from another agent. You take over its work in the same worktree.`,
 	}[conversation.kind];
-	return `${why} First read the handoff, every page of it: call the Pappardelle MCP tool space_handoff_read, or run "pappardelle handoff read" if you have no such tool. Then record that you took it up with space_handoff_accept, or "pappardelle handoff accept". Change nothing before that. Then go on with the work from where it stopped.`;
+	return `${FROM_PAPPARDELLE} ${why} First read the handoff, every page of it: call the Pappardelle MCP tool space_handoff_read, or run "pappardelle handoff read" if you have no such tool. Then record that you took it up with space_handoff_accept, or "pappardelle handoff accept". Change nothing before that. Then go on with the work from where it stopped.`;
 }
 
-const REMINDER =
-	'You have not taken up the handoff of this space yet. Read every page with space_handoff_read (or "pappardelle handoff read"), then call space_handoff_accept (or "pappardelle handoff accept") with the task, your next step and the decisions that hold. If something keeps you from it, say what.';
+const REMINDER = `${FROM_PAPPARDELLE} You have not taken up the handoff of this space yet. Read every page with space_handoff_read (or "pappardelle handoff read"), then call space_handoff_accept (or "pappardelle handoff accept") with the task, your next step and the decisions that hold. If something keeps you from it, say what.`;
 
 /** The steps of one switch as this machine takes them. */
 async function runDeps(
@@ -482,6 +491,9 @@ async function runDeps(
 	};
 
 	const markWorktree = async () => worktreeMark(worktree);
+	// Read once, before the old agent ends: a tracker may take a minute, and
+	// the space has no agent while the handoff is written again.
+	let issue: Promise<IssueFound> | undefined;
 
 	const spaceFacts = async (
 		old: OldAgent,
@@ -490,6 +502,8 @@ async function runDeps(
 		const stations = stationsOf(deps);
 		const now = daos.spaceState.read(key);
 		const link = stations.parents.get(key);
+		const supervisor = supervisorOf(stations, key);
+		const sousChef = config.sous_chef?.enabled === true;
 		const jobs = daos.schedules.list().filter(job => job.key === key);
 		const queued = daos.schedules.queued(key);
 		return {
@@ -503,11 +517,12 @@ async function runDeps(
 			covers: ({copy: 'pending', resume: 'since', new: 'full'} as const)[
 				attempt.kind
 			],
-			role: spaceRole(key, config.sous_chef?.enabled === true, {
+			role: spaceRole(key, sousChef, {
 				stationChef: now?.stationChef === true,
 				parent: parentOf(stations, key),
 			}),
-			supervisor: supervisorOf(stations, key),
+			supervisor:
+				supervisor === MAIN_WORKTREE_KEY && !sousChef ? null : supervisor,
 			children: await Promise.all(
 				childrenOf(stations, key).map(async child => {
 					const read = await deps.readState(child);
@@ -592,8 +607,11 @@ async function runDeps(
 					stints,
 					since: attempt.kind === 'resume' ? attempt.since : null,
 					homeOf,
-					tracker: deps.tracker.name,
-					mainRoot: deps.mainRoot,
+					issue: await (issue ??= readIssue(
+						key,
+						deps.tracker.name,
+						deps.mainRoot,
+					)),
 				}),
 			);
 			await pruneHandoffs(

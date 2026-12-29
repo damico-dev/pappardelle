@@ -417,6 +417,31 @@ export function parseIssue(
 			};
 }
 
+export type IssueFound =
+	| {kind: 'issue'; issue: NonNullable<ReturnType<typeof parseIssue>>}
+	| {kind: 'unreadable'; error: unknown};
+
+/** `mainRoot`: where the tracker's CLI runs, as beads finds its database from there. */
+export async function readIssue(
+	key: string,
+	tracker: TrackerProviderName,
+	mainRoot: string,
+): Promise<IssueFound> {
+	const read = issueRead[tracker](key);
+	try {
+		const result = await runProcess(read.command, read.args, {
+			cwd: mainRoot,
+			timeoutMs: read.timeoutMs,
+		});
+		if (!succeeded(result)) throw new Error(processFailure(result));
+		const issue = parseIssue(tracker, JSON.parse(result.stdout));
+		if (!issue) throw new Error(`${read.command} did not print one`);
+		return {kind: 'issue', issue};
+	} catch (error) {
+		return {kind: 'unreadable', error};
+	}
+}
+
 export type GitWork = HandoffFacts['git'] & {
 	branch: string | null;
 	patch: string;
@@ -429,7 +454,7 @@ async function gitOut(
 	args: string[],
 	env?: NodeJS.ProcessEnv,
 ): Promise<string> {
-	return readProcess('git', args, {
+	return readProcess('git', ['-c', 'core.quotePath=false', ...args], {
 		cwd,
 		timeoutMs: 60_000,
 		maxOutputBytes: PATCH_MAX_BYTES,
@@ -603,9 +628,7 @@ export type HandoffSources = {
 	since: string | null;
 	/** Where the profile of a stint keeps its conversations. */
 	homeOf: (agentProfile: string, cli: HandoffCli) => CliHome;
-	tracker: TrackerProviderName | null;
-	/** Where the tracker's CLI runs: beads finds its database from there. */
-	mainRoot: string;
+	issue: IssueFound;
 };
 
 export type GatheredHandoff = {
@@ -660,26 +683,10 @@ export async function gatherHandoff(
 		}
 	}
 
-	const [git, issue, skill] = await Promise.all([
+	const {issue} = sources;
+	if (issue.kind === 'unreadable') gap('the issue', issue.error);
+	const [git, skill] = await Promise.all([
 		gitWork(worktree, space.base, parts, gap),
-		(async () => {
-			if (sources.tracker === null) return null;
-			const read = issueRead[sources.tracker](key);
-			try {
-				const result = await runProcess(read.command, read.args, {
-					cwd: sources.mainRoot,
-					timeoutMs: read.timeoutMs,
-				});
-				if (!succeeded(result)) throw new Error(processFailure(result));
-				const parsed = parseIssue(sources.tracker, JSON.parse(result.stdout));
-				if (parsed) return {...parsed, url: space.issueUrl};
-				gaps.push(`the issue: ${read.command} did not print one`);
-			} catch (error) {
-				gap('the issue', error);
-			}
-
-			return null;
-		})(),
 		launchSkill(
 			parts,
 			{
@@ -702,7 +709,8 @@ export async function gatherHandoff(
 		from,
 		to,
 		covers: space.covers,
-		issue,
+		issue:
+			issue.kind === 'issue' ? {...issue.issue, url: space.issueUrl} : null,
 		role: space.role,
 		supervisor: space.supervisor,
 		children: space.children,

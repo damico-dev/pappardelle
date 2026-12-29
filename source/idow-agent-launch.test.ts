@@ -169,9 +169,13 @@ test('idow hands a reopened space over to the agent profile it is given', async 
 		'--',
 		'test-abc',
 	]);
+	const launchArgs = () =>
+		fs.readFileSync(fixture.launchArgs, 'utf8').split('\n');
+	expect(launchArgs()).toContain('--companion-only');
 	expect(await reopen('3')).toMatch(
 		'Starting codex without a handoff: stub switch',
 	);
+	expect(launchArgs()).not.toContain('--companion-only');
 	expect(String(await rejectionOf(reopen('1')))).toMatch(
 		'Could not move test-abc to codex: stub switch',
 	);

@@ -47,7 +47,7 @@ Mounts the real `App` with fixture issues and checks the rail's two boxes: the w
 bun run test:integration rail-tap
 ```
 
-Mounts the real `App` with the Rex layout over an in-memory Rex server, clicks rail rows and checks which pane has the focus: the rail with only a desktop app attached, the tapped space's agent with a phone attached, and the rail when a newer tap, a dialog, a search or a space that can't be shown came between. Runs in CI.
+Mounts the real `App` with the Rex layout over an in-memory Rex server, clicks rail rows and checks which pane has the focus: the rail with only a desktop app attached, the tapped space's agent with a phone attached, and the rail when a newer tap, a dialog, a search or a space that can't be shown came between. A space tapped during an agent switch gets no agent from the rail. Runs in CI.
 
 ## Unreadable state database
 

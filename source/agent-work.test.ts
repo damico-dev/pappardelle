@@ -21,6 +21,9 @@ test('a command counts as reading only when every part of it reads', () => {
 		'cat a & rm b',
 		'env CI=1 make deploy',
 		'pappardelle message main --from STA-1',
+		'sort -o names.txt names.txt',
+		'fd -e log -x rm',
+		'git diff --output=wip.patch',
 	])
 		expect([command, onlyReads(command)]).toEqual([command, false]);
 });

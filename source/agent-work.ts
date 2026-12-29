@@ -71,6 +71,13 @@ const SUBCOMMAND_READERS: Record<string, ReadonlySet<string>> = {
 		'read',
 	]),
 };
+/** Options with which a reader writes a file or runs a command. */
+const WRITING_OPTIONS: Record<string, RegExp> = {
+	fd: /^(-x|-X|--exec)/,
+	git: /^--output/,
+	sort: /^(-o|--output)/,
+	tree: /^-o/,
+};
 // Redirections that write no file: `2>&1`, `>/dev/null`.
 const HARMLESS = /[\d&]?>>?\s*(?:&\d|\/dev\/null)/g;
 
@@ -90,6 +97,7 @@ export function onlyReads(command: string): boolean {
 		.filter(Boolean)
 		.every(part => {
 			const [program = '', ...args] = part.split(/\s+/);
+			if (args.some(arg => WRITING_OPTIONS[program]?.test(arg))) return false;
 			if (READERS.has(program)) return true;
 			const subcommand = args.find(arg => !arg.startsWith('-')) ?? '';
 			return SUBCOMMAND_READERS[program]?.has(subcommand) ?? false;

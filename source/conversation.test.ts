@@ -33,6 +33,15 @@ test("a space message is its sender's, without the tag or the reply hint", () =>
 	).toEqual([
 		{kind: 'told', from: 'STA-1', text: 'keep the old flag\nfor now'},
 	]);
+	expect(
+		toldEvents(
+			'/pappardelle:station-chef [from pappardelle] Pappardelle moved STA-1 to you.',
+		),
+	).toMatchObject([
+		{kind: 'told', from: null},
+		{kind: 'skill', name: 'pappardelle:station-chef', args: ''},
+		{kind: 'told', from: 'pappardelle'},
+	]);
 	expect(toldEvents('[from pappardelle] a child is idle')).toEqual([
 		{kind: 'told', from: 'pappardelle', text: 'a child is idle'},
 	]);

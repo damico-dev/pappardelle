@@ -274,6 +274,15 @@ export function judgeTakeUp(seen: TakeUpSeen): TakeUpVerdict {
 	}
 }
 
+/** What is known of a switch whose runner died, for whoever waited for it. */
+export function describeCutOff({
+	key,
+	from,
+	to,
+}: Pick<AgentSwitch, 'key' | 'from' | 'to'>): string {
+	return `The switch of ${key} from ${from.agentProfile} to ${to.agentProfile} was cut off: the process that carried it out died. Look at ${key}: if ${to.agentProfile} runs there, it can still take the handoff up. Otherwise switch it again`;
+}
+
 /** A switch and how it went, in one line for the chef and the supervisor. */
 export function describeOutcome(
 	{key, from, to}: Pick<AgentSwitch, 'key' | 'from' | 'to'>,
@@ -283,7 +292,7 @@ export function describeOutcome(
 	const now = to.agentProfile;
 	switch (outcome.kind) {
 		case 'taken-up': {
-			return `${key} now runs on ${now} in place of ${was}, which took the handoff up`;
+			return `${now} took the handoff up: ${key} runs on it now, in place of ${was}`;
 		}
 
 		case 'nothing-changed': {

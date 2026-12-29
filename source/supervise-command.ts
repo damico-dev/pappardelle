@@ -162,7 +162,11 @@ import {
 	requestSwitch,
 	type SwitchCommandDeps,
 } from './agent-switch-command.ts';
-import {describeOutcome, type AgentSwitch} from './agent-switch.ts';
+import {
+	describeCutOff,
+	describeOutcome,
+	type AgentSwitch,
+} from './agent-switch.ts';
 import {
 	mayRelay,
 	mayResolveHold,
@@ -2598,11 +2602,16 @@ async function execute(
 				`Switch ${requested.id} of ${key} to ${agentProfile} started. It is over once the new agent has read its handoff, which takes a few minutes${mode === 'wait' ? '' : ". The space's supervisor is told how it went, and spaces_list shows it until then"}`,
 			);
 			if (mode === 'no-wait') return 0;
-			const row = await followSwitch(
+			const {kind, row} = await followSwitch(
 				requested.id,
 				reopen ? 'awaiting' : 'over',
 				deps.switching(),
 			);
+			if (kind === 'cut-off') {
+				deps.err(describeCutOff(row));
+				return 1;
+			}
+
 			const {outcome} = row;
 			// The new agent runs, which is all idow waits for.
 			if (!outcome) return 0;

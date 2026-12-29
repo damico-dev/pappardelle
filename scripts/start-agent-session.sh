@@ -2,7 +2,7 @@
 
 # start-agent-session.sh - Ensure agent and companion tmux sessions exist for an issue
 #
-# Usage: start-agent-session.sh --issue-key <KEY> --repo-name <NAME> --worktree <PATH> [--backend <NAME>] [--agent-session <NAME> --companion-session <NAME> --legacy-agent-session <NAME>] [--init-cmd <CMD>] [--no-prompt] [--companion-command <CMD>] [--no-agent] [--relaunch-agent <ID>] [--skip-permissions] [--agent-command <CMD>] [--agent-args <ARGS>] [--agent-resume-args <ARGS>] [--agent-prompt-args <TEMPLATE>] [--agent-is-claude <true|false>] [--agent-launch-flags <FLAGS>] [--agent-env <NAME=VALUE>]...
+# Usage: start-agent-session.sh --issue-key <KEY> --repo-name <NAME> --worktree <PATH> [--backend <NAME>] [--agent-session <NAME> --companion-session <NAME> --legacy-agent-session <NAME>] [--init-cmd <CMD>] [--no-prompt] [--companion-command <CMD>] [--no-agent] [--companion-only] [--relaunch-agent <ID>] [--skip-permissions] [--agent-command <CMD>] [--agent-args <ARGS>] [--agent-resume-args <ARGS>] [--agent-prompt-args <TEMPLATE>] [--agent-is-claude <true|false>] [--agent-launch-flags <FLAGS>] [--agent-env <NAME=VALUE>]...
 #
 # Creates detached tmux sessions with the names `pappardelle space get` reports
 # for the space:
@@ -23,6 +23,8 @@
 # --agent-env: NAME=VALUE set in the agent session's environment, from the agent
 #              profile's env. Repeat for each variable.
 # --no-agent: create sessions but don't launch the agent/companion command (for testing)
+# --companion-only: start no agent, as when an agent switch started it. One
+#              that has ended since then stays ended.
 # --relaunch-agent <session id>: the agent session (tmux's #{session_id}) idow
 #              found with its agent back at its shell. It is ended and made
 #              again, unless it is no longer that session.
@@ -71,6 +73,7 @@ source "$SCRIPT_DIR/launch-command.sh"
 BACKEND="tmux"
 LEGACY_AGENT_SESSION=""
 NO_AGENT=false
+COMPANION_ONLY=false
 RELAUNCH_AGENT_SESSION_ID=""
 AGENT_PROFILE_ENV=()
 RUNTIME_ENV_ARGS=()
@@ -87,6 +90,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-agent)
             NO_AGENT=true
+            shift
+            ;;
+        --companion-only)
+            COMPANION_ONLY=true
             shift
             ;;
         --relaunch-agent)
@@ -200,7 +207,7 @@ fi
 # Codex is attached to its app-server daemon, so its prompts are read and
 # answered there (source/codex-daemon.ts). Without the daemon it launches
 # in-process as before.
-if [[ "$NO_AGENT" != true ]] && is_codex_command "$AGENT_COMMAND"; then
+if [[ "$NO_AGENT" != true && "$COMPANION_ONLY" != true ]] && is_codex_command "$AGENT_COMMAND"; then
     # shellcheck source=scripts/state-cli.sh
     source "$SCRIPT_DIR/state-cli.sh"
     CODEX_REMOTE_ARGS="$(_pappardelle_internal --internal-codex-daemon codex-daemon-cli.ts \
@@ -225,6 +232,9 @@ if [[ "$BACKEND" != tmux ]]; then
     source "$SCRIPT_DIR/state-cli.sh"
     RUNTIME_ARGS=(start-space --repo "$REPO_NAME" --key="$ISSUE_KEY" --worktree "$WORKTREE_PATH"
         --companion-command "$COMPANION_COMMAND" "${RUNTIME_ENV_ARGS[@]}")
+    if [[ "$COMPANION_ONLY" == true ]]; then
+        RUNTIME_ARGS+=(--companion-only)
+    fi
     if [[ "$NO_AGENT" == true ]]; then
         RUNTIME_ARGS+=(--no-agent)
     else
@@ -410,21 +420,26 @@ if [[ -n "$RELAUNCH_AGENT_SESSION_ID" && "$NO_AGENT" != true ]]; then
         "#{==:#{session_id},${RELAUNCH_AGENT_SESSION_ID}}" "$end_agent" '' 2>/dev/null || true
 fi
 
+AGENT_STARTED=true
 if ! tmux "${TMUX_SOCKET_ARGS[@]}" has-session -t "=$AGENT_SESSION:" 2>/dev/null; then
-    if [[ "$NO_AGENT" == true ]]; then
+    if [[ "$COMPANION_ONLY" == true ]]; then
+        AGENT_STARTED=false
+    elif [[ "$NO_AGENT" == true ]]; then
         new_inner_session "$AGENT_SESSION" "${AGENT_SESSION_ENV[@]}"
     else
         new_launch_session "$AGENT_SESSION" "$FINAL_CMD" agent "${AGENT_SESSION_ENV[@]}"
     fi
 fi
 
-if [[ ${#STATUS_MONITOR[@]} -gt 0 ]]; then
+if [[ "$AGENT_STARTED" == true && ${#STATUS_MONITOR[@]} -gt 0 ]]; then
     # A new agent pane's monitor also keeps its resume records.
     resume_args=()
     [[ -n "$RESUME_MONITOR_TOKEN" ]] && resume_args=("$RESUME_MONITOR_TOKEN")
     "${STATUS_MONITOR[@]}" attach "$REPO_NAME" "$ISSUE_KEY" "$AGENT_SESSION" "$PAPPARDELLE_TMUX_SOCKET" "${resume_args[@]}" || true
 fi
-STATUS_GATE="$(tmux "${TMUX_SOCKET_ARGS[@]}" show-option -qv -t "=$AGENT_SESSION:" "$STARTUP_GATE_OPTION")"
+if [[ "$AGENT_STARTED" == true ]]; then
+    STATUS_GATE="$(tmux "${TMUX_SOCKET_ARGS[@]}" show-option -qv -t "=$AGENT_SESSION:" "$STARTUP_GATE_OPTION")"
+fi
 if [[ -n "$STATUS_GATE" ]]; then
     printf -v gate_release 'wait-for -S %q ; set-option -u -t %q %q' "$STATUS_GATE" "=$AGENT_SESSION:" "$STARTUP_GATE_OPTION"
     tmux "${TMUX_SOCKET_ARGS[@]}" if-shell -F -t "=$AGENT_SESSION:" \

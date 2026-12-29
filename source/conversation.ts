@@ -4,6 +4,7 @@
 import {createReadStream} from 'node:fs';
 import {createInterface} from 'node:readline';
 import {isRecord} from './is-record.ts';
+import {FROM_PAPPARDELLE} from './question-relays.ts';
 
 export type AskedQuestion = {
 	question: string;
@@ -103,6 +104,12 @@ const SKILL_CALL = /^[/$]([a-z\d][\w:-]*)(?:\s+([\s\S]*))?$/i;
 export function toldEvents(text: string): ConversationEvent[] {
 	const trimmed = text.trim();
 	if (trimmed === '') return [];
+	// A switch's own words follow the skill a station chef is started on.
+	const note = trimmed.indexOf(`${FROM_PAPPARDELLE} `);
+	if (note > 0)
+		return [trimmed.slice(0, note), trimmed.slice(note)].flatMap(part =>
+			toldEvents(part),
+		);
 	const message = SPACE_MESSAGE.exec(trimmed);
 	if (message)
 		return [{kind: 'told', from: message[1]!, text: message[2]!.trim()}];

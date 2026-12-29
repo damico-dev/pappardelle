@@ -147,7 +147,7 @@ const verbs: Record<string, Verb> = {
 	 * Start a space's agent and companion unless they run, and an agent back
 	 * at its shell again: what start-agent-session.sh does with tmux. The
 	 * command after `--` is the agent's launch, already built by the script;
-	 * `--no-agent` leaves shells.
+	 * `--no-agent` leaves shells, and `--companion-only` leaves the agent be.
 	 * `--env K=V` is the agent profile's env, given once per variable.
 	 */
 	async 'start-space'(args, {backend, runtime, mainRoot, stateDb}) {

@@ -74,8 +74,8 @@ export type HandoffFacts = {
 		status: string | null;
 	} | null;
 	role: SpaceRole;
-	/** Who answers and relays the space's prompts. */
-	supervisor: string;
+	/** Who answers and relays the space's prompts, or null when only the chef does. */
+	supervisor: string | null;
 	children: Array<{key: string; title: string | null; state: string}>;
 	parts: AgentPart[];
 	stopped: StoppedAt;
@@ -172,9 +172,9 @@ function events(facts: HandoffFacts): TimedEvent[] {
 	return facts.parts.flatMap(part => part.conversation.events);
 }
 
-function toldText(event: TimedEvent): string | null {
+function toldText(event: TimedEvent, max = Infinity): string | null {
 	if (event.kind === 'told')
-		return `**${speaker(event.from)}**, ${clock(event.at)}:\n${quoted(cut(event.text, TOLD_MESSAGE_CHARS))}`;
+		return `**${speaker(event.from)}**, ${clock(event.at)}:\n${quoted(cut(event.text, max))}`;
 	if (event.kind !== 'asked') return null;
 	return [
 		`**The old agent asked**, ${clock(event.at)}:`,
@@ -188,7 +188,7 @@ function toldText(event: TimedEvent): string | null {
 /** Everything said to the agent, the newest kept whole when it doesn't all fit. */
 function toldBlock(facts: HandoffFacts): Block {
 	const said = events(facts)
-		.map(event => toldText(event))
+		.map(event => toldText(event, TOLD_MESSAGE_CHARS))
 		.filter(text => text !== null);
 	const kept: string[] = [];
 	let room = TOLD_CHARS;
@@ -326,7 +326,10 @@ function taskBlock(facts: HandoffFacts): Block {
 			'The task',
 			'No issue could be read. The task is still the one you had.',
 		);
-	const opening = events(facts).find(event => event.kind === 'told');
+	const opening = events(facts).find(
+		// Pappardelle's own notes, such as an earlier switch's, are no task.
+		event => event.kind === 'told' && event.from !== 'pappardelle',
+	);
 	return block(
 		'The task',
 		opening?.kind === 'told'
@@ -418,7 +421,9 @@ function roleBlock(facts: HandoffFacts): Block {
 	}[role];
 	return block(
 		'Your place',
-		`${you} Your supervisor is @${supervisor}. Message it when you are blocked or done, with space_message.`,
+		supervisor === null
+			? `${you} You report to the chef, here in this session.`
+			: `${you} Your supervisor is @${supervisor}. Message it when you are blocked or done, with space_message.`,
 		children.length > 0
 			? `Your child spaces, already open. Don't open them again:\n${list(children.map(child => `@${child.key}${child.title ? `, ${child.title}` : ''}: ${child.state}`))}`
 			: null,

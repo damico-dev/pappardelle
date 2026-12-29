@@ -16,7 +16,12 @@ import {
 	uncommittedPatch,
 	worktreeChanges,
 } from './handoff-facts.ts';
-import {pagesOf, renderHandoff, type HandoffSkill} from './handoff.ts';
+import {
+	pagesOf,
+	renderConversation,
+	renderHandoff,
+	type HandoffSkill,
+} from './handoff.ts';
 
 test('when not all that was said fits, the task and the newest messages stay', () => {
 	const middle = Array.from({length: 40}, (_, n) =>
@@ -32,8 +37,19 @@ test('when not all that was said fits, the task and the newest messages stay', (
 	expect(text).toMatch(/\d+ messages left out here/);
 });
 
+test('a long message is cut in the handoff and whole in the conversation', () => {
+	const pasted = `${'spec '.repeat(6000)}THE END`;
+	const facts = handoffFacts([told(pasted)]);
+	expect(renderHandoff(facts)).not.toContain('THE END');
+	expect(renderConversation(facts.parts)).toContain(pasted);
+});
+
 test('without an issue the task is what the space was opened with, and the handoff says so', () => {
-	const events = [told('PAINT IT RED'), told('and quickly')];
+	const events = [
+		told('You take over its work', 'pappardelle'),
+		told('PAINT IT RED'),
+		told('and quickly'),
+	];
 	const text = renderHandoff(handoffFacts(events, {issue: null}));
 	expect(text).toMatch(
 		/## The task\n\nNo issue could be read[^\n]*\n> PAINT IT RED\n\n## /,

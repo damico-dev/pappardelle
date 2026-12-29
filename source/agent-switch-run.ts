@@ -17,6 +17,7 @@ import {
 import {isEndedAgentState, type AgentStateRead} from './agent-state.ts';
 import type {EnsureOutcome, KillOutcome} from './backend-port.ts';
 import type {StoppedAt} from './handoff.ts';
+import {FROM_PAPPARDELLE} from './question-relays.ts';
 
 /** What only the running old agent could tell. */
 export type OldAgent = {
@@ -231,7 +232,7 @@ function returnPrompt(
 	old: OldAgent,
 	reason: string,
 ): SwitchStart['prompt'] {
-	const why = `Pappardelle ended your session to move this space to ${to.agentProfile}, and brought it back: ${reason}. The work is yours again.`;
+	const why = `${FROM_PAPPARDELLE} Pappardelle ended your session to move this space to ${to.agentProfile}, and brought it back: ${reason}. The work is yours again.`;
 	const left = [
 		...(() => {
 			switch (old.stopped.kind) {
