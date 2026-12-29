@@ -77,6 +77,7 @@ import {
 	type Caller,
 	type Stations,
 } from './station.ts';
+import {draftIn} from './agent-screen.ts';
 import {describeJob, formatPrompt} from './supervise-format.ts';
 import {pathSegment} from './program-status-monitor.ts';
 import {DEFAULT_REPO_STATE_ROOT} from './tui-marker.ts';
@@ -397,6 +398,15 @@ function stoppedAt(read: AgentStateRead): StoppedAt {
 	}
 }
 
+/** What the old agent's terminal tells of it. */
+export function oldAgent(read: AgentStateRead): OldAgent {
+	return {
+		stopped: stoppedAt(read),
+		draft: read.kind === 'report' ? draftIn(read.report) : null,
+		queued: [],
+	};
+}
+
 /** The prompt that sends the new agent to its handoff. */
 export function handoffPrompt(key: string, conversation: StartAttempt): string {
 	const why = {
@@ -594,14 +604,7 @@ async function runDeps(
 			}
 		},
 		readState: async () => deps.readState(key),
-		describeOld: async read => ({
-			stopped: stoppedAt(read),
-			draft:
-				read.kind === 'report' && read.report.state === 'draft'
-					? read.report.composer
-					: null,
-			queued: [],
-		}),
+		describeOld: async read => oldAgent(read),
 		async writeHandoff(stints, old, attempt) {
 			await saveHandoff(
 				handoffDir(deps, key, row.id),

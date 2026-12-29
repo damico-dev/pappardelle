@@ -85,7 +85,7 @@ test('the text names each window, then the room of each agent and profile', asyn
 	);
 	expect(lines).toContain('  claude     opus      on claude  free');
 	expect(out).toMatch(
-		/^ {2}codex-sol {2}sol:high {2}on codex {3}limited until \w+ \w+ \d+(?: at)? \d\d:\d\d$/m,
+		/^ {2}codex-sol {2}sol:high {2}on codex {3}limited until \w+ \w+ \d+ \d\d:\d\d$/m,
 	);
 });
 

@@ -14,6 +14,7 @@ import {unreachable} from '../test/helpers/unreachable.ts';
 import {
 	acceptHandoff,
 	carryOutSwitch,
+	oldAgent,
 	readHandoff,
 	requestSwitch,
 	type SwitchCommandDeps,
@@ -93,6 +94,18 @@ async function space({
 		);
 	return {state, daos, deps, ask, started};
 }
+
+test('text left unsent in the input box is handed over whatever the agent is doing', () => {
+	const read = (state: AgentState, composer: string | null) =>
+		oldAgent({
+			kind: 'report',
+			report: {...reportOf('STA-1', '', state), composer},
+		}).draft;
+	for (const state of ['draft', 'usage_limit', 'working'] as const)
+		expect(read(state, 'and the roof')).toBe('and the roof');
+	expect(read('usage_limit', '')).toBeNull();
+	expect(read('question', null)).toBeNull();
+});
 
 test('a refused switch says why and starts nothing', async () => {
 	const {ask, started, daos} = await space({state: 'working'});
