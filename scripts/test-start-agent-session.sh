@@ -1317,7 +1317,8 @@ print(db.execute("SELECT count(*) FROM resume_records WHERE key = ? AND pane = ?
     resume_start second two
     wait_for "the agent pane restores its record, not the new command" started_with agent first
     wait_for "the companion main pane restores its record" started_with main one
-    wait_for "the restored programs report again" has_record agent
+    wait_for "the restored agent reports again" has_record agent
+    wait_for "the restored companion program reports again" has_record main
 
     tmux -L "$PAPPARDELLE_TMUX_SOCKET" kill-server 2>/dev/null || true
     sleep 1
