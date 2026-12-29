@@ -958,7 +958,7 @@ Relaunching a workspace's agent (the TUI recreating a dead session, `idow` reope
 
 ### Brigade
 
-[brigade](https://github.com/sddamico/brigade) reads how much of each account's usage windows is used. With it on, `pappardelle capacity` and the `agent_capacity` MCP tool say how much room each agent profile has:
+[brigade](https://github.com/sddamico/brigade) reads how much of each account's usage windows is used. With it on, `pappardelle capacity` and the `agent_capacity` MCP tool say how much room each agent profile has. Agents get the tool only with [`workspace_aware_agents`](#workspace-aware-agents) on too:
 
 ```yaml
 brigade:
@@ -975,11 +975,11 @@ agent_profiles:
     brigade_agent: claude-local # Its name says nothing brigade knows
 ```
 
-A profile's room is `free`, `low` (a window that covers its model is at 80% or more), `limited` until the window resets, or `unknown` with the reason. It counts every session on the account, brigade's or not, and is what brigade last read: `pappardelle capacity --refresh` has it ask each harness again.
+A profile's room is `free`, `low` (a window that covers its model is at 80% or more), `limited` until the window resets, where brigade knows when, or `unknown` with the reason. It counts every session on the account, brigade's or not, and is what brigade last read: `pappardelle capacity --refresh` has it ask each harness again.
 
-- A profile is matched by its `command` (`claude`, `codex`, `agy`) and `model` to the brigade account that runs them. `claude-opus-5-6` and `opus` are the same model, and an agy id's effort suffix doesn't count
-- `brigade_agent` wins over that match. Set it, to a name `brigade agents` lists, on a wrapper such as `claude-local`, and on a profile whose `env`, `command` or `args` give it a login or server of its own (`ANTHROPIC_BASE_URL`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, codex's `model_provider`). Pappardelle can't tell which account that is, so without it the room is unknown
-- `enabled: true` without brigade installed is a config error. Pappardelle looks on its PATH, in mise's shims, `~/.cargo/bin`, `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. If you keep it anywhere else, a program that starts `pappardelle` with a shorter PATH than your shell's gets the error although brigade is installed: link it into one of these
+- A profile is matched by its `command` (`claude`, `codex`, `agy`) to the account brigade has for that program's own login, and by its `model` to the windows that cover it. `claude-opus-5-6` and `opus` are the same model, and an agy id's effort suffix doesn't count. One that names no model is `unknown` when some of the account's models have less room than others
+- `brigade_agent` wins over that match. Set it, to a name `brigade agents` lists, on a wrapper such as `claude-local`, and on a profile whose `env`, `command` or `args` give it a login or server of its own (`ANTHROPIC_BASE_URL`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, codex's `model_provider`) or that runs on another account in your roster. Pappardelle can't tell which account that is, so without it the room is unknown
+- `enabled: true` without brigade installed is a config error. Pappardelle looks on its PATH, in mise's shims, `~/.cargo/bin`, `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. If you keep it anywhere else, a program that starts `pappardelle` with a shorter PATH than your shell's gets the error although brigade is installed: link it into one of these. A program whose PATH has no `pappardelle` on it can't tell, so there it is no error and the room is unknown
 - With the switch off, Pappardelle never looks for brigade or starts it
 
 ## Claude Configuration

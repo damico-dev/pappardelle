@@ -23,10 +23,11 @@ function machine() {
 test('brigade is found where mise puts it, though the PATH lacks it', async () => {
 	const {home, install, env} = machine();
 	const shim = install('brigade', path.join(home, '.local/share/mise/shims'));
-	expect(await lookUpBrigade(env)).toStrictEqual({
-		kind: 'installed',
-		path: shim,
-	});
+	const found = {kind: 'installed', path: shim} as const;
+	expect(await lookUpBrigade(env)).toStrictEqual(found);
+	expect(
+		await lookUpBrigade({...env, MISE_DATA_DIR: '', XDG_DATA_HOME: ''}),
+	).toStrictEqual(found);
 });
 
 test("brigade is missing only by the user's own PATH, one that has pappardelle", async () => {
@@ -94,9 +95,13 @@ test('installing brigade clears its config error, and removing it keeps the last
 	};
 	repository.watch();
 	teardown(() => repository.close());
-	let installed = '';
+	// A download is no program until it is made executable, which leaves its
+	// size and modification time as they were.
+	const installed = install('brigade');
+	fs.chmodSync(installed, 0o644);
+	poll();
 	await changed(() => {
-		installed = install('brigade');
+		fs.chmodSync(installed, 0o755);
 	});
 	expect(errors()).toBe('valid');
 

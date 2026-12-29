@@ -3,14 +3,20 @@ import {bunForChildren, isStandalone} from './runtime.ts';
 import {MAIN_WORKTREE_KEY} from './space-utils.ts';
 
 /**
- * The environment for a program run outside every space, in the temp
- * directory: with none of the variables that name a space, a pane or a
- * terminal, no agent hook it sets off can report as one.
+ * The environment for a program run outside every space: without the variables
+ * that name a space or a pane, no agent hook it sets off can report as one.
  */
 export function envOutsideSpaces(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return envWithout(env, ['PAPPARDELLE_', 'TMUX']);
+}
+
+export function envWithout(
+	env: NodeJS.ProcessEnv,
+	prefixes: readonly string[],
+): NodeJS.ProcessEnv {
 	return Object.fromEntries(
 		Object.entries(env).filter(
-			([name]) => !/^(?:PAPPARDELLE_|TMUX|REX_)/.test(name),
+			([name]) => !prefixes.some(prefix => name.startsWith(prefix)),
 		),
 	);
 }

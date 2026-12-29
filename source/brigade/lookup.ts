@@ -23,10 +23,15 @@ const pathDirs = (env: LookupEnv): string[] =>
  * own directories.
  */
 export function brigadeCandidates(env: LookupEnv): string[] {
-	const home = env['HOME'] ?? homedir();
+	// Empty counts as unset, as the XDG spec has it.
+	const given = (name: string) => (env[name] === '' ? undefined : env[name]);
+	const home = given('HOME') ?? homedir();
 	const miseData =
-		env['MISE_DATA_DIR'] ??
-		path.join(env['XDG_DATA_HOME'] ?? path.join(home, '.local/share'), 'mise');
+		given('MISE_DATA_DIR') ??
+		path.join(
+			given('XDG_DATA_HOME') ?? path.join(home, '.local/share'),
+			'mise',
+		);
 	return [
 		...new Set([
 			...pathDirs(env),

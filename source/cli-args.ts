@@ -1,3 +1,4 @@
+import {LOW_SHARE, REFRESH_TIMEOUT_MS} from './brigade/limits.ts';
 import {isSuperviseVerb} from './supervise-args.ts';
 
 export const CLI_HELP = `
@@ -275,17 +276,18 @@ export const CAPACITY_HELP = `
 	  $ pappardelle capacity [--json] [--refresh]
 
 	What each brigade account has left of its usage windows, then the room that
-	gives each agent profile: free, low (a window at 80% or more), limited until
-	a reset, or unknown and why. Needs brigade.enabled: true in the config;
-	without it every profile is unknown and brigade isn't started.
+	gives each agent profile: free, low (a window at ${LOW_SHARE * 100}% or more), limited until
+	a reset where one is known, or unknown and why. Needs brigade.enabled: true
+	in the config; without it every profile is unknown and brigade isn't started.
 
 	Options
 	  --refresh  Have brigade ask each harness for its quotas first, instead of
-	             printing what it last read. Takes seconds, up to 90 when one
+	             printing what it last read. Takes seconds, up to ${REFRESH_TIMEOUT_MS / 1000} when one
 	             hangs
 	  --json     {brigade: read|off|not-installed|unreadable, profiles: [{profile,
 	             agentClass, account, model, room, quotas, quotasReadAt,
-	             quotasAgeMinutes}], accounts, refreshFailures}
+	             quotasAgeMinutes}], accounts, refreshFailures}, with the reason
+	             when it is unreadable
 
 	Exit codes
 	  0  Printed

@@ -1,5 +1,3 @@
-import {tmpdir} from 'node:os';
-import fs from 'node:fs';
 import {expect, test} from 'bun:test';
 import {
 	capacityReport,
@@ -119,12 +117,21 @@ test('runs away from the space it was asked in', async () => {
 	const calls = fake.calls();
 	expect(calls).toHaveLength(2);
 	for (const {cwd, env} of calls) {
-		expect(cwd).toBe(fs.realpathSync(tmpdir()));
+		expect(cwd).toBe('/');
 		expect(
 			Object.keys(env).filter(name => /^(?:PAPPARDELLE|TMUX|REX)/.test(name)),
 		).toStrictEqual([]);
 		expect(env['LANG']).toBe('C');
 	}
+});
+
+test('a refresh that fails asks brigade nothing more', async () => {
+	const fake = fakeBrigade({capacity: 'No accounts'});
+	const outcome = await opened(fake).capacity({refresh: true});
+	expect(outcome.kind).toBe('unreadable');
+	expect(fake.calls().map(({args}) => args)).toStrictEqual([
+		'capacity --refresh --json',
+	]);
 });
 
 test('with the switch off nothing is started', async () => {

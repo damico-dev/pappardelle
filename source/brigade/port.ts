@@ -18,7 +18,6 @@ export type Brigade = {
 	capacity(options?: {
 		refresh?: boolean;
 	}): Promise<BrigadeOutcome<CapacityReading>>;
-	/** The runs going or waiting. */
 	activeRuns(): Promise<BrigadeOutcome<BrigadeRun[]>>;
 };
 

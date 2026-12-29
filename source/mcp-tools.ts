@@ -6,8 +6,10 @@
 // other ends every session, so both should take a deliberate command.
 
 import {z} from 'zod';
+import {AGENT_CLASSES} from './agent-class.ts';
 import {KEY_NAMES_HINT, parseAgentKeys} from './agent-keys.ts';
 import {PANE_NAME_PATTERN, PANE_NAME_RULE} from './companion-splits.ts';
+import {LOW_SHARE} from './brigade/limits.ts';
 import {MAX_WAIT_SECONDS} from './supervise-args.ts';
 import {WATCH_TARGETS, type WatchTarget} from './space-watch.ts';
 
@@ -821,8 +823,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	}),
 	defineTool({
 		name: 'agent_capacity',
-		description:
-			'The room each agent profile has on its account: free, low (a usage window at 80% or more), limited until a reset, or unknown and why, with every quota window that covers its model, its class (deep, standard, light: profiles of one class can stand in for each other), and what each account has left. It is what brigade last read, quotasAgeMinutes ago; the shell command pappardelle capacity --refresh reads it again. Check it before opening spaces on an account',
+		description: `The room each agent profile has on its account: free, low (a usage window at ${LOW_SHARE * 100}% or more), limited until a reset where one is known, or unknown and why, with every quota window that covers its model, its class (${AGENT_CLASSES.join(', ')}: profiles of one class can stand in for each other), and what each account has left. It is what brigade last read, quotasAgeMinutes ago; the shell command pappardelle capacity --refresh reads it again. Check it before opening spaces on an account`,
 		readOnly: true,
 		needs: 'brigade',
 		inputSchema: {},

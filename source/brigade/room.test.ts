@@ -215,6 +215,26 @@ test('a model brigade has no agent for keeps the windows of its whole account', 
 	).toStrictEqual({kind: 'unknown', why: 'no-window'});
 });
 
+test("a model no brigade agent runs is matched by agy's own name for it", () => {
+	const named = (models: string[]) =>
+		reading({
+			agy: {quotas: [{...quota('Other models', 0.9, WEEK_RESET), models}]},
+		});
+	const roomFor = (model: string, models: string[]) =>
+		roomOf({command: 'agy', model}, named(models)).room;
+	expect(roomFor('claude-opus-5-5-high', ['claude-opus-5.5'])).toStrictEqual({
+		kind: 'low',
+	});
+	expect(roomFor('gemini-4-hydrogen-low', ['gemini-hydrogen'])).toStrictEqual({
+		kind: 'low',
+	});
+	for (const model of ['claude-opus-5-6-high', 'claude-opus-5-5-mini'])
+		expect(roomFor(model, ['claude-opus-5.5'])).toStrictEqual({
+			kind: 'unknown',
+			why: 'no-window',
+		});
+});
+
 test('a wrapper is matched by its name, not by being Claude Code', () => {
 	expect(roomOf({command: 'claude-local', is_claude: true}).room).toStrictEqual(
 		{kind: 'unknown', why: 'no-match'},
@@ -257,18 +277,49 @@ test("a second login of the user's leaves a plain command on brigade's own accou
 	);
 });
 
-test('a command that could be on either of two accounts is ambiguous', () => {
-	const read = reading();
-	const agents = read.agents.map(agent => ({
-		...agent,
-		routes: agent.routes.flatMap(route => [
-			{...route, builtIn: false},
-			{...route, account: 'agy', builtIn: false},
-		]),
-	}));
-	expect(
-		roomOf({command: 'codex', model: 'gpt-6.2-sol'}, {...read, agents}).room,
-	).toStrictEqual({kind: 'unknown', why: 'ambiguous'});
+test('a command is never matched to an account that is another login', () => {
+	const {accounts, refreshFailures} = reading();
+	const onlyRoute = (account: string) => ({
+		accounts: accounts.map(each =>
+			each.name === 'claude' ? {...each, name: account} : each,
+		),
+		agents: [
+			{
+				name: 'opus',
+				bestFor: null,
+				free: true,
+				routes: [{account, harness: 'claude', model: 'opus', builtIn: false}],
+			},
+		],
+		refreshFailures,
+	});
+	const plain = {command: 'claude', model: 'opus'};
+	expect(roomOf(plain, onlyRoute('claude-work')).room).toStrictEqual({
+		kind: 'unknown',
+		why: 'no-match',
+	});
+	// The user's own entry for brigade's claude account.
+	expect(roomOf(plain, onlyRoute('claude')).account).toBe('claude');
+});
+
+test('a profile that names no model is free or limited only when every model is', () => {
+	const fableUsedUp = {
+		...quota('Current week (Fable)', 1, WEEK_RESET),
+		models: ['fable'],
+	};
+	const week = quota('Current week (all models)', 0.5, WEEK_RESET);
+	const unnamed = (quotas: unknown[]) =>
+		roomOf({command: 'claude'}, reading({claude: {quotas}})).room;
+	expect(unnamed([week])).toStrictEqual(FREE);
+	expect(unnamed([week, fableUsedUp])).toStrictEqual({
+		kind: 'unknown',
+		why: 'no-model',
+	});
+	expect(unnamed([{...week, used: 1}, fableUsedUp])).toStrictEqual({
+		kind: 'limited',
+		until: WEEK_RESET * 1000,
+	});
+	expect(roomOf({command: 'agy'}).room).toStrictEqual(FREE);
 });
 
 test('a brigade_agent brigade does not have is named as the reason', () => {

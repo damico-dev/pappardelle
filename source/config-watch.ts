@@ -171,7 +171,9 @@ async function signatureOf(files: string[]): Promise<string> {
 	const stats = await Promise.all(
 		files.map(async file => {
 			const info = await stat(file).catch(() => undefined);
-			return info ? `${file}:${info.mtimeMs}:${info.size}` : `${file}:-`;
+			return info
+				? `${file}:${info.mtimeMs}:${info.size}:${info.mode}`
+				: `${file}:-`;
 		}),
 	);
 	return stats.join('\n');

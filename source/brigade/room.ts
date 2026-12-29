@@ -13,6 +13,7 @@ import {
 	commandName,
 	unwrapCommand,
 } from '../config-launch-flags.ts';
+import {LOW_SHARE} from './limits.ts';
 import type {
 	BrigadeAccount,
 	BrigadeOutcome,
@@ -26,12 +27,14 @@ export type UnknownRoom =
 	| 'off'
 	| 'not-installed'
 	| 'unreadable'
-	/** No brigade account runs the profile's command. */
+	/** brigade has no account for the login its command starts with. */
 	| 'no-match'
 	/** brigade has no agent of its `brigade_agent` name. */
 	| 'no-agent'
-	/** Several accounts could be the one it runs on. */
+	/** Its `brigade_agent` runs on several accounts. */
 	| 'ambiguous'
+	/** It names no model, and some of the account's models have less room than others. */
+	| 'no-model'
 	/** Its env, command or args move it to a login or server brigade can't tell. */
 	| 'other-account'
 	/** brigade never read the account's quotas. */
@@ -57,9 +60,6 @@ export type ProfileRoom = {
 	quotas: Quota[];
 	quotasReadAt: number | null;
 };
-
-/** The share of a window from which its account is low. */
-export const LOW_SHARE = 0.8;
 
 export function profileRooms(
 	config: PappardelleConfig,
@@ -90,8 +90,22 @@ export function profileRooms(
 			};
 
 		const {account, model} = match;
+		if (model === null) {
+			const {room, quotas} = roomOfAnyModel(account);
+			return {
+				...profile,
+				account: account.name,
+				model,
+				room,
+				quotas,
+				quotasReadAt: account.quotasReadAt,
+			};
+		}
+
 		const covers = (covered: string) =>
-			model !== null && modelFamily(match.harness, covered) === model;
+			match.harness === 'agy'
+				? isAgyModel(covered, model)
+				: modelFamily(match.harness, covered) === model;
 		const quotas = account.quotas.filter(
 			({models}) => models?.some(covered => covers(covered)) ?? true,
 		);
@@ -155,17 +169,14 @@ function matchProfile(
 		.filter(route => route.harness === harness);
 	if (routes.length === 0) return {kind: 'unmatched', why: 'no-match'};
 	if (movesAccount(profile)) return {kind: 'unmatched', why: 'other-account'};
-	const model = launchModel(profile);
-	const route =
-		onOneAccount(routes) ??
-		onOneAccount(
-			routes.filter(
-				route =>
-					modelFamily(route.harness, route.model) ===
-					modelFamily(route.harness, model),
-			),
-		);
-	return route ? matched(route, model) : {kind: 'unmatched', why: 'ambiguous'};
+	// The harness's own login is brigade's account of the harness's name, its
+	// own or the user's in its place. Any other account is another login.
+	const route = routes.find(
+		({account, builtIn}) => builtIn || account === harness,
+	);
+	return route
+		? matched(route, launchModel(profile))
+		: {kind: 'unmatched', why: 'no-match'};
 }
 
 const MODEL_FLAG = /(?:^|\s)(?:--model|-m)(?:\s+|=)['"]?([^\s'"]+)/;
@@ -186,14 +197,6 @@ function launchModel({
 
 const isOneAccount = (routes: readonly BrigadeRoute[]): boolean =>
 	new Set(routes.map(({account}) => account)).size === 1;
-
-/** A route when all are on one account, or all on brigade's own accounts are: the login a harness starts with unless told otherwise. */
-function onOneAccount(
-	routes: readonly BrigadeRoute[],
-): BrigadeRoute | undefined {
-	const builtIn = routes.filter(route => route.builtIn);
-	return [routes, builtIn].find(some => isOneAccount(some))?.[0];
-}
 
 /** Variables that give a harness another login, API key or server. */
 const ACCOUNT_VARIABLES = [
@@ -243,6 +246,44 @@ function modelFamily(harness: string, model: string): string {
 			return model;
 		}
 	}
+}
+
+/**
+ * Whether agy's name for a model is the id `model`, by brigade's own rule: an
+ * agy model no brigade agent runs keeps agy's name, `claude-opus-5.5` for
+ * `claude-opus-5-5` and `gemini-neon` for `gemini-4-neon`.
+ */
+function isAgyModel(named: string, model: string): boolean {
+	const words = modelFamily('agy', named).split(/[-._ ]/);
+	const leftOver = model.split(/[-._ ]/).filter(word => {
+		if (word !== words[0]) return true;
+		words.shift();
+		return false;
+	});
+	return words.length === 0 && leftOver.every(word => /^\d+$/.test(word));
+}
+
+/** For a profile that names no model: brigade can't tell which the harness starts on. */
+function roomOfAnyModel(account: BrigadeAccount): {
+	room: Room;
+	quotas: Quota[];
+} {
+	const quotas = account.quotas.filter(({models}) => models === null);
+	const worst = roomOf(account, account.quotas, account.limits);
+	const shared = roomOf(
+		account,
+		quotas,
+		account.limits.filter(({model}) => model === null),
+	);
+	return {
+		room:
+			worst.kind === 'free'
+				? worst
+				: worst.kind === shared.kind
+					? shared
+					: {kind: 'unknown', why: 'no-model'},
+		quotas,
+	};
 }
 
 function roomOf(
