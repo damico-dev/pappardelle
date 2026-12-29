@@ -1,3 +1,4 @@
+import type {BrigadeLookup} from '../../source/brigade/lookup.ts';
 import {
 	HOME_CONFIG_LABEL,
 	PROJECT_CONFIG_LABEL,
@@ -23,6 +24,7 @@ export function fixedConfig(
 	const snapshot: ConfigSnapshot = {
 		scope: {kind: 'repo', projectDir: '/project'},
 		layers: [],
+		brigade: {kind: 'unknown'},
 		load: config ? {kind: 'valid', config} : {kind: 'missing'},
 		config,
 	};
@@ -36,7 +38,13 @@ export function fixedConfig(
 }
 
 /** The text of each config file a test has; an absent key is a missing file. */
-export type ConfigFiles = {home?: string; project?: string; local?: string};
+export type ConfigFiles = {
+	home?: string;
+	project?: string;
+	local?: string;
+	/** What looking for brigade finds; unknown when absent. */
+	brigade?: BrigadeLookup;
+};
 
 /** A config source whose files a test sets, telling the repository as the file watch would. */
 export function memoryConfigSource(initial: ConfigFiles = {}): ConfigSource & {
@@ -51,6 +59,7 @@ export function memoryConfigSource(initial: ConfigFiles = {}): ConfigSource & {
 			source.reads++;
 			return {
 				scope: {kind: 'repo', projectDir: '/project'},
+				brigade: files.brigade ?? {kind: 'unknown'},
 				layers: [
 					layerFile(
 						HOME_CONFIG_LABEL,

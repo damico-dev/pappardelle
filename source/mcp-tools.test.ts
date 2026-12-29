@@ -7,7 +7,12 @@ import path from 'node:path';
 import {test, expect} from 'bun:test';
 import {z} from 'zod';
 import {testState} from '../test/helpers/state.ts';
+import {fakeBrigade} from '../test/helpers/fake-brigade.ts';
+import {memoryConfigSource} from '../test/helpers/memory-config-source.ts';
 import {runAgentProfileCommand} from './agent-profile-command.ts';
+import {openBrigade} from './brigade/cli.ts';
+import {runCapacityCommand} from './capacity-command.ts';
+import {readConfigOnce} from './config-repository.ts';
 import {parseCli, parseSendArgs, subcommandGate} from './cli-args.ts';
 import {parseCompanionArgs} from './companion-args.ts';
 import type {PappardelleConfig} from './config.ts';
@@ -263,6 +268,30 @@ test('space_station_chef marks the named space, or the calling one when none is 
 	expect(cli('space_station_chef', {}).positional).toStrictEqual([
 		'station-chef',
 	]);
+});
+
+test('agent_capacity reports the room of each profile as JSON', async () => {
+	const [verb, ...argv] = call('agent_capacity', {}).args;
+	expect(verb).toBe('capacity');
+	const out: string[] = [];
+	const code = await runCapacityCommand(argv, {
+		snapshot: async () =>
+			readConfigOnce(
+				memoryConfigSource({
+					project:
+						'version: 1\nprofiles: {}\nbrigade: {enabled: true}\nagent_profiles: {sol: {command: codex, model: gpt-6.2-sol}}\n',
+					brigade: {kind: 'installed', path: fakeBrigade().path},
+				}),
+			),
+		brigade: snapshot => openBrigade(snapshot, process.env),
+		now: () => 0,
+		out: text => out.push(text),
+		err() {},
+	});
+	expect(code).toBe(0);
+	expect(JSON.parse(out[0]!)).toMatchObject({
+		profiles: [{profile: 'claude'}, {profile: 'sol', room: {kind: 'free'}}],
+	});
 });
 
 test('agent_profiles_list maps onto agent-profile list as JSON', async () => {

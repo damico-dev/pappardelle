@@ -21,6 +21,7 @@ import {findDeprecatedClaudeFields} from './config-deprecation.ts';
 import {STATUS_NOTIFICATIONS_MODES} from './status-notifications.ts';
 import {
 	AGENT_PROFILE_LAUNCH_FIELDS,
+	AGY_EFFORT_SUFFIX_PATTERN,
 	builtinAgentDefaults,
 	isClaudeAgentProfile,
 	LAUNCH_FIELDS,
@@ -396,6 +397,24 @@ export function configErrors(
 		errors.push(...validateStationChef(cfg['station_chef'], references));
 	}
 
+	const {brigade} = cfg;
+	if (brigade !== undefined) {
+		if (!isRecord(brigade))
+			errors.push(configError(['brigade'], 'must be a map (enabled)'));
+		else if (
+			brigade['enabled'] !== undefined &&
+			typeof brigade['enabled'] !== 'boolean'
+		)
+			errors.push(configError(['brigade', 'enabled'], 'must be a boolean'));
+		else if (brigade['enabled'] === true && checks.brigadeMissing)
+			errors.push(
+				configError(
+					['brigade', 'enabled'],
+					"is true, but brigade isn't installed. Install it (https://github.com/sddamico/brigade) or set this to false",
+				),
+			);
+	}
+
 	if (
 		cfg['workspace_aware_agents'] !== undefined &&
 		typeof cfg['workspace_aware_agents'] !== 'boolean'
@@ -669,10 +688,6 @@ const AGENT_PROFILE_STRING_FIELDS = [
 ] as const;
 
 const AGY_MODES = new Set(['accept-edits', 'auto', 'plan']);
-
-// agy 1.5.16 warns and silently switches to Gemini 4 Neon (High) when an
-// effort-suffixed model id is combined with an explicit --effort flag.
-const AGY_EFFORT_SUFFIX_PATTERN = /-(?:low|medium|high|xhigh|max)$/;
 
 const ENV_NAME_PATTERN = /^[A-Za-z_]\w*$/;
 

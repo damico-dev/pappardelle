@@ -222,6 +222,8 @@ export function createMcpServer(
 		sender?: string;
 		repoName?: string;
 		runCli: RunCli;
+		/** `brigade.enabled` in the config. */
+		brigade?: boolean;
 		/**
 		 * Each `space_watch` result this session got, as the CLI printed it, and
 		 * one for each space it closed.
@@ -255,7 +257,8 @@ export function createMcpServer(
 	// An invalid config still gets the one tool that says what is wrong with it.
 	const offered = MCP_TOOLS.filter(tool =>
 		awareness.kind === 'on'
-			? tool.audience === undefined || options.role === tool.audience
+			? (tool.audience === undefined || options.role === tool.audience) &&
+				(tool.needs === undefined || options.brigade === true)
 			: awareness.kind === 'invalid-config' && tool.name === 'config_check',
 	);
 	for (const tool of offered) {
@@ -659,6 +662,7 @@ export async function runMcpServer(
 			name: partner.name,
 			...(partner.description ? {description: partner.description} : {}),
 		},
+		brigade: config?.brigade?.enabled === true,
 		runCli: spawnCli(key, sessionRepo(process.env, repoName)),
 		onWatchResult: wake?.seen,
 	});

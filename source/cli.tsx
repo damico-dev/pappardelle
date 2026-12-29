@@ -334,6 +334,15 @@ async function main(): Promise<number> {
 		);
 	}
 
+	if (process.argv[2] === 'capacity') {
+		const {runCapacityCommand, defaultCapacityCommandDeps} =
+			await import('./capacity-command.ts');
+		return runCapacityCommand(
+			process.argv.slice(3),
+			defaultCapacityCommandDeps(repoConfig),
+		);
+	}
+
 	// Dispatched before parseCli for the same reasons as `space`, and with no
 	// backend: none of them reaches a space.
 	if (process.argv[2] === 'config') {

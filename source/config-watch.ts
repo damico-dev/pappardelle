@@ -38,6 +38,11 @@ export type WatchDeps = {
 	watchDirectory(directory: string, onEvent: () => void): FSWatcher;
 };
 
+export type WatchOptions = Partial<WatchDeps> & {
+	/** More files whose change counts, left to the poll: their directories (all of PATH's) are too busy to watch. */
+	polledOnly?: () => string[];
+};
+
 const systemDeps: WatchDeps = {
 	timers: systemTimers,
 	watchDirectory: (directory, onEvent) => fsWatch(directory, onEvent),
@@ -51,8 +56,10 @@ const systemDeps: WatchDeps = {
 export function watchConfigFiles(
 	candidates: () => string[],
 	onChange: () => void,
-	deps: WatchDeps = systemDeps,
+	options: WatchOptions = {},
 ): () => void {
+	const {polledOnly = () => [], ...given} = options;
+	const deps = {...systemDeps, ...given};
 	const {timers} = deps;
 	const watched = new Map<string, {watcher: FSWatcher; identity: string}>();
 	let seen: string | undefined;
@@ -71,7 +78,7 @@ export function watchConfigFiles(
 		const pass = async (): Promise<void> => {
 			checkAgain = false;
 			const files = candidates();
-			const signature = await signatureOf(files);
+			const signature = await signatureOf([...files, ...polledOnly()]);
 			if (stopped) return;
 			await watchDirectories(files);
 			if (signature !== seen) {
@@ -164,7 +171,9 @@ async function signatureOf(files: string[]): Promise<string> {
 	const stats = await Promise.all(
 		files.map(async file => {
 			const info = await stat(file).catch(() => undefined);
-			return info ? `${file}:${info.mtimeMs}:${info.size}` : `${file}:-`;
+			return info
+				? `${file}:${info.mtimeMs}:${info.size}:${info.mode}`
+				: `${file}:-`;
 		}),
 	);
 	return stats.join('\n');

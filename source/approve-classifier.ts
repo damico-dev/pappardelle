@@ -9,6 +9,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import type {ApprovalVerdict} from './approve-policy.ts';
 import type {ApprovalClassifierConfig} from './config.ts';
+import {envOutsideSpaces} from './spawn-env.ts';
 import {
 	commandFailedMessage,
 	runProcess,
@@ -296,12 +297,7 @@ export const spawnClassifier: SpawnClassifier = async (
 ) =>
 	runProcess(command, args, {
 		cwd: tmpdir(),
-		env: Object.fromEntries(
-			Object.entries(process.env).filter(
-				([name]) =>
-					!name.startsWith('PAPPARDELLE_') && !name.startsWith('TMUX'),
-			),
-		),
+		env: envOutsideSpaces(process.env),
 		input,
 		timeoutMs,
 	});

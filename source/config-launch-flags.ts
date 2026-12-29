@@ -297,6 +297,13 @@ export function unwrapCommand(
 	return null;
 }
 
+/**
+ * The effort an agy model id may end in (`gemini-4-neon-high`). agy 1.5.16
+ * warns and silently switches to Gemini 4 Neon (High) when such an id is
+ * combined with an explicit --effort flag.
+ */
+export const AGY_EFFORT_SUFFIX_PATTERN = /-(?:low|medium|high|xhigh|max)$/;
+
 export function isAgyCommand(command: string): boolean {
 	return commandName(command) === 'agy';
 }

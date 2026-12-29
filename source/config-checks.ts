@@ -7,6 +7,8 @@ export type ConfigChecks = {
 	requiredKeys: boolean;
 	/** What one setting needs of another is there, like the agent profile it names. */
 	references: boolean;
+	/** brigade was looked for and isn't installed. */
+	brigadeMissing?: boolean;
 };
 
 export const WHOLE_CONFIG: ConfigChecks = {

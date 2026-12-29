@@ -8,6 +8,8 @@
 import {z} from 'zod';
 import {KEY_NAMES_HINT, parseAgentKeys} from './agent-keys.ts';
 import {PANE_NAME_PATTERN, PANE_NAME_RULE} from './companion-splits.ts';
+import {AGENT_CLASSES} from './brigade/agent-class.ts';
+import {LOW_SHARE} from './brigade/limits.ts';
 import {MAX_WAIT_SECONDS} from './supervise-args.ts';
 import {WATCH_TARGETS, type WatchTarget} from './space-watch.ts';
 
@@ -23,6 +25,8 @@ export type McpTool = {
 	toCli: (input: Record<string, unknown>, context?: ToolContext) => CliCall;
 	/** Offered only to the sous-chef: the main checkout's agent in sous-chef mode. */
 	audience?: 'sous-chef';
+	/** Offered only with `brigade.enabled`. */
+	needs?: 'brigade';
 };
 
 function defineTool<Shape extends z.ZodRawShape>(tool: {
@@ -31,6 +35,7 @@ function defineTool<Shape extends z.ZodRawShape>(tool: {
 	readOnly?: boolean;
 	destructive?: boolean;
 	audience?: 'sous-chef';
+	needs?: 'brigade';
 	inputSchema: Shape;
 	toCli: (input: z.infer<z.ZodObject<Shape>>, context?: ToolContext) => CliCall;
 }): McpTool {
@@ -88,8 +93,8 @@ const agentKeys = keyNames.describe(`${KEY_NAMES_HINT}, pressed in order`);
  * agent changes its companion constantly to show its work, the supervision
  * tools because watching other spaces means calling them in a loop,
  * space_message because agents coordinate through it and every message
- * arrives tagged with its sender, agent_profiles_list because it only
- * reads the config, and space_open and space_close because a space that runs
+ * arrives tagged with its sender, agent_profiles_list and agent_capacity
+ * because they only read the config and brigade's last reading, and space_open and space_close because a space that runs
  * a station opens and closes its child spaces as the work goes, with nobody
  * at its prompt, and space_station_chef because it changes only how the space's
  * own agent launches. space_reparent and space_promote also write the tracker
@@ -135,6 +140,7 @@ export const AUTO_APPROVED_TOOLS = [
 	'space_reparent',
 	'space_promote',
 	'agent_profiles_list',
+	'agent_capacity',
 	'config_check',
 	'space_close',
 	'tui_panes',
@@ -814,6 +820,14 @@ export const MCP_TOOLS: readonly McpTool[] = [
 		readOnly: true,
 		inputSchema: {},
 		toCli: () => ({args: ['agent-profile', 'list', '--json']}),
+	}),
+	defineTool({
+		name: 'agent_capacity',
+		description: `How much room the agents of brigade's roster have on each account they run on, from what is left of its usage windows: free, low (a window at ${LOW_SHARE * 100}% or more), limited until a reset where one is known, or unknown and why. agents lists the roster, each with its class where the roster gives one (${AGENT_CLASSES.join(', ')}: agents of one class can stand in for each other); profiles lists the config's agent profiles with the agent and effort each stands for; accounts has every window. It is what brigade last read, quotasAgeMinutes ago; the shell command pappardelle capacity --refresh reads it again. Check it before opening spaces on an account`,
+		readOnly: true,
+		needs: 'brigade',
+		inputSchema: {},
+		toCli: () => ({args: ['capacity', '--json']}),
 	}),
 	defineTool({
 		name: 'config_check',
