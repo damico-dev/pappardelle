@@ -47,12 +47,9 @@ import {
 	WEEK_RESET,
 } from '../test/helpers/brigade-reports.ts';
 import {fakeBrigadeIn} from '../test/helpers/fake-brigade.ts';
-import {
-	StatusHarness,
-	projectRoot,
-	untilSeen,
-} from './program-status-harness.ts';
+import {StatusHarness, untilSeen} from './program-status-harness.ts';
 import {startRexServer} from './rex-server.ts';
+import {projectRoot} from './source-binary.ts';
 import type {StubRun} from './switch-agent-stub.ts';
 
 assert.match(

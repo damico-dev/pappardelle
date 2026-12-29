@@ -18,11 +18,8 @@ import {
 	newSpaceIdentity,
 	sessionNamesFor,
 } from '../source/space-identity.ts';
-import {
-	StatusHarness,
-	projectRoot,
-	untilSeen,
-} from './program-status-harness.ts';
+import {StatusHarness, untilSeen} from './program-status-harness.ts';
+import {projectRoot} from './source-binary.ts';
 import {agentStartPolicy} from '../test/helpers/tmux-attach.ts';
 
 const harness = new StatusHarness();

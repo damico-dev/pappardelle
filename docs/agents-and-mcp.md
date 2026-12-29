@@ -115,11 +115,20 @@ A station chef is a space whose agent coordinates an epic end to end with the [`
 
 The new agent reads the handoff a page at a time (`space_handoff_read` or `pappardelle handoff read`) and then records the task, its next step and the decisions that still hold (`space_handoff_accept`). The switch holds only once it has. If files the old agent had changed have no change left, or other ones, it is told which. An agent that ends, or goes idle twice without recording it, is taken out and the old agent comes back in its own conversation, unless the new one had already changed something: then it stays, and you are told. A question or permission prompt of the new agent waits for its answer, however long that takes: the space's supervisor is woken for it and answers it as usual.
 
-- A space in the middle of a turn is refused without `--interrupt`
+- A space in the middle of a turn is refused without `--interrupt`. One stopped by its [usage limit](#usage-limits) is not in a turn, and the handoff says when the limit resets
 - While a switch is under way, nothing else starts the space's agent or sends it a message, and scheduled messages wait for the new agent. `send --keys` still works, since the new agent may stop at a dialog. `spaces_list` shows it as `switching`, with `cutOff` when the process that carried it out has died: the new agent can still take the handoff up, or you switch again
-- The new agent takes over the space's scheduled messages. An `after_limit` wake-up, which waited for the old account, is dropped once the work is taken up
+- The new agent takes over the space's scheduled messages. An `after_limit` wake-up, which waited for the old account, is dropped once the work is taken up. When the old agent comes back instead, the wake-up stays, and if it had stopped at its limit with none set, the outcome says so: a CLI that waits for its limit by itself no longer does in the session Pappardelle brings back
 - `space_switch_agent` returns once the switch has started, and the space's supervisor gets a `[from pappardelle]` note with the outcome, tried again for 30 minutes while a draft or prompt is in its way. The command waits for it, unless given `--no-wait`
 - Opening a space on another agent profile than it last ran (`pappardelle --agent-profile NAME STE-20`, or `a` in the new-session profile picker) goes through the same handoff. A space whose agent runs keeps it: use `switch-agent` for that one
+
+## Usage limits
+
+A space whose agent was stopped by its account's usage limit reads as `usage_limit` in `spaces_list`, `space_state`, `space_wait` and `space_watch`, with the time the limit resets where that is known, and the sous-chef is woken for it.
+
+- **Stopped by the limit**: Codex and agy show it on screen. Claude reports it through its `StopFailure` hook
+- **When it resets**: for Claude, the room [brigade](../pappardelle-config.md#brigade) reads on the account of the space's agent profile, asked to read its quotas again when it last did before the space stopped. brigade also tells a limit from a short throttle there. Without brigade, for a profile it doesn't know, or while it hasn't read the quotas since, the text Claude showed decides both. `space_wait`, `space_watch` and `spaces_list` don't wait for brigade to read them. Codex shows the time, and agy is asked with `agy -p /quota`
+
+`pappardelle schedule KEY --after-limit` sends `continue` once it resets, and is refused while the time isn't known.
 
 ## Approval guardrails and supervision
 

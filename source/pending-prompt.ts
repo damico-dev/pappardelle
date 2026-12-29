@@ -450,7 +450,7 @@ export function answersByApi(prompt: PendingPrompt): boolean {
 }
 
 /** What tells one pending call from another, whatever its id. */
-function asks(prompt: PendingPrompt): string {
+export function asks(prompt: PendingPrompt): string {
 	switch (prompt.kind) {
 		case 'approval': {
 			return JSON.stringify([prompt.kind, prompt.tool, prompt.action]);

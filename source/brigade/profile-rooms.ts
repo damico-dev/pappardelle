@@ -5,7 +5,9 @@ import {
 	getConfigAgentProfile,
 	type PappardelleConfig,
 } from '../config.ts';
+import type {ResolvedAgentProfile} from '../resolved-agent-profile.ts';
 import type {
+	BrigadeAgent,
 	BrigadeOutcome,
 	BrigadeRoute,
 	CapacityReading,
@@ -33,20 +35,41 @@ export const profileRooms = (
 ): ProfileRoom[] =>
 	agentProfileNames(config).map(name => ({
 		profile: name,
-		agent: null,
-		effort: null,
-		account: null,
-		quotas: [],
-		quotasReadAt: null,
-		...(outcome.kind === 'read'
-			? roomOfMatch(
-					matchProfile(
-						getConfigAgentProfile(config, name),
-						outcome.reading.agents,
-					),
-				)
-			: {room: {kind: 'unknown', why: outcome.kind}}),
+		...profileRoom(getConfigAgentProfile(config, name), outcome),
 	}));
+
+export const profileRoom = (
+	profile: ResolvedAgentProfile,
+	outcome: BrigadeOutcome<CapacityReading>,
+): Omit<ProfileRoom, 'profile'> => ({
+	agent: null,
+	effort: null,
+	account: null,
+	quotas: [],
+	quotasReadAt: null,
+	...(outcome.kind === 'read'
+		? roomOfMatch(matchOf(profile, outcome.reading.agents))
+		: {room: {kind: 'unknown', why: outcome.kind}}),
+});
+
+function matchOf(
+	profile: ResolvedAgentProfile,
+	agents: readonly BrigadeAgent[],
+): ProfileMatch<BrigadeRoute> {
+	const {roster} = profile;
+	if (!roster) return matchProfile(profile, agents);
+	const agent = agents.find(({name}) => name === roster.agent.name);
+	return agent
+		? {
+				kind: 'agent',
+				agent,
+				effort: roster.effort,
+				routes: agent.routes.filter(
+					({account}) => roster.account === null || account === roster.account,
+				),
+			}
+		: {kind: 'none', why: 'no-agent'};
+}
 
 function roomOfMatch(
 	match: ProfileMatch<BrigadeRoute>,

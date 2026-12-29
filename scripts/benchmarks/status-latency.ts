@@ -31,7 +31,7 @@ if (!os.homedir().startsWith(os.tmpdir()))
 	throw new Error('Run with a throwaway HOME: the daemon and client log there');
 
 const dir = await mkdtemp(path.join(os.tmpdir(), 'papp-sl-'));
-const socketPath = path.join(dir, 'status-1.sock');
+const socketPath = path.join(dir, 'status-2.sock');
 const daemon = requireStarted(
 	startProcess(
 		process.execPath,

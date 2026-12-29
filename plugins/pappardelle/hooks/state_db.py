@@ -36,7 +36,7 @@ def state_db_path(environ: Mapping[str, str] = os.environ) -> str:
 
 
 # The number is the protocol's (STATUS_SOCKET_NAME in source/state-db.ts).
-STATUS_SOCKET_NAME = "status-1.sock"
+STATUS_SOCKET_NAME = "status-2.sock"
 
 
 def status_socket_path(environ: Mapping[str, str] = os.environ) -> str:

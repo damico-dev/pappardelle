@@ -3,11 +3,8 @@ import {execFileSync} from 'node:child_process';
 import {existsSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {shellQuoteStatus} from '../source/program-status-monitor.ts';
-import {
-	StatusHarness,
-	projectRoot,
-	untilSeen,
-} from './program-status-harness.ts';
+import {StatusHarness, untilSeen} from './program-status-harness.ts';
+import {projectRoot} from './source-binary.ts';
 
 assert.ok(
 	process.argv.includes('--live'),

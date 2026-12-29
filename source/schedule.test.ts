@@ -56,6 +56,7 @@ function report(
 		usageLimit: resetAt
 			? {resetText: '', resetAt, passed: resetAt <= NOW}
 			: null,
+		failure: null,
 		codexDialog: null,
 		agyDialog: null,
 		composer: null,

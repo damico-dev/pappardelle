@@ -55,7 +55,7 @@ for packaging choices and performance measurements.
 | `~/.pappardelle/resume/{repo}/{space}/` | One-shot [program resume](docs/protocols.md#program-resume) token files, each deleted by the process that reads it      |
 | `~/.pappardelle/repos/{repo}/handoffs/` | [Handoffs](docs/agents-and-mcp.md#switching-a-space-to-another-agent) written for the agents spaces were switched to    |
 | `~/.pappardelle/state.db`               | [State database](pappardelle-config.md#state-database): open spaces, their identities and state, schedules and the rest |
-| `~/.pappardelle/status-1.sock`          | [Status daemon](pappardelle-config.md#status-daemon) socket                                                             |
+| `~/.pappardelle/status-2.sock`          | [Status daemon](pappardelle-config.md#status-daemon) socket                                                             |
 | `~/.pappardelle/logs/`                  | Daily TUI log files (7-day retention)                                                                                   |
 | `~/.worktrees/`                         | Git worktrees for all workspaces                                                                                        |
 

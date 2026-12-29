@@ -24,7 +24,7 @@ import {
 	storedLaunchOf,
 } from './agent-launch.ts';
 import {submitPrompt} from './agent-send.ts';
-import type {AgentStateRead} from './agent-state.ts';
+import type {AgentStateRead, AgentStateReport} from './agent-state.ts';
 import type {SpaceRef, TerminalBackend} from './backend-port.ts';
 import {
 	readNeededRoster,
@@ -85,7 +85,7 @@ import {
 	type Stations,
 } from './station.ts';
 import {draftIn} from './agent-screen.ts';
-import {describeJob, formatPrompt} from './supervise-format.ts';
+import {describeJob, formatWholePrompt} from './supervise-format.ts';
 import {pathSegment} from './program-status-monitor.ts';
 import {DEFAULT_REPO_STATE_ROOT} from './tui-marker.ts';
 import {getWorktreePath} from './tmux.ts';
@@ -118,6 +118,8 @@ export type SwitchCommandDeps = {
 	backend(): Promise<TerminalBackend>;
 	isPartnerAgent(key: string): Promise<boolean>;
 	readState(key: string): Promise<AgentStateRead>;
+	/** The report with its usage limit looked up where the agent left it open. */
+	withLimit(report: AgentStateReport): Promise<AgentStateReport>;
 	/** Starts the process that carries the switch out, or says why it can't. */
 	spawnRunner(id: string): string | null;
 	removeTimer(job: Job): Promise<void>;
@@ -408,7 +410,7 @@ function handoffDir(deps: SwitchCommandDeps, key: string, id = ''): string {
 
 function stoppedAt(read: AgentStateRead): StoppedAt {
 	if (read.kind !== 'report') return {kind: 'not-running'};
-	const {state, prompt, usageLimit} = read.report;
+	const {state, prompt, usageLimit, failure} = read.report;
 	switch (state) {
 		case 'question': {
 			return prompt?.kind === 'question'
@@ -426,7 +428,7 @@ function stoppedAt(read: AgentStateRead): StoppedAt {
 			return {
 				kind: 'permission',
 				request: prompt
-					? formatPrompt(prompt).join('\n')
+					? formatWholePrompt(prompt).join('\n')
 					: 'a call that could not be read',
 			};
 		}
@@ -448,7 +450,12 @@ function stoppedAt(read: AgentStateRead): StoppedAt {
 		case 'dialog':
 		case 'draft':
 		case 'idle': {
-			return {kind: 'idle'};
+			// Codex offers a cheaper model in a dialog over its limit notice.
+			if (usageLimit)
+				return {kind: 'usage-limit', resetsAt: usageLimit.resetAt};
+			return failure
+				? {kind: 'failed', error: failure.message ?? failure.error}
+				: {kind: 'idle'};
 		}
 	}
 }
@@ -653,6 +660,10 @@ async function runDeps(
 
 	const fromHome = homeOf(row.from.agentProfile, row.from.cli);
 	const toHome = homeOf(row.to.agentProfile, row.to.cli);
+	const limitJobs = () =>
+		daos.schedules
+			.list()
+			.filter(job => job.key === key && job.kind === 'after_limit');
 	return {
 		switches: daos.agentSwitches,
 		sharesHome:
@@ -680,7 +691,12 @@ async function runDeps(
 			}
 		},
 		readState: async () => deps.readState(key),
-		describeOld: async read => oldAgent(read),
+		describeOld: oldAgent,
+		withLimit: async read =>
+			read.kind === 'report'
+				? {kind: 'report', report: await deps.withLimit(read.report)}
+				: read,
+		goesOnAfterLimit: () => limitJobs().length > 0,
 		async writeHandoff(stints, old, attempt) {
 			await saveHandoff(
 				handoffDir(deps, key, row.id),
@@ -771,11 +787,10 @@ async function runDeps(
 		// Their limit was the old agent's. Kept until now, since a switch that
 		// goes back still needs them.
 		async takenUp() {
-			for (const job of daos.schedules.list())
-				if (job.key === key && job.kind === 'after_limit') {
-					await daos.schedules.delete(job.id);
-					await deps.removeTimer(job);
-				}
+			for (const job of limitJobs()) {
+				await daos.schedules.delete(job.id);
+				await deps.removeTimer(job);
+			}
 		},
 	};
 }

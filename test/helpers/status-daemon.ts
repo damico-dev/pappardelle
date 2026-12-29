@@ -56,7 +56,7 @@ export function manualTimers(): {
  * limited to about 104 bytes, so the directory name is kept short.
  */
 export function testSocketPath(): string {
-	return path.join(tempDir('papp-sd-'), 'status-1.sock');
+	return path.join(tempDir('papp-sd-'), 'status-2.sock');
 }
 
 /** A daemon in this process, closed when the test ends. */

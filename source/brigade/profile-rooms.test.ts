@@ -1,4 +1,5 @@
 import {expect, test} from 'bun:test';
+import {rosterAgents} from '../../test/helpers/roster.ts';
 import {
 	agentsReport as agentsJson,
 	READ_AT,
@@ -8,8 +9,9 @@ import {
 } from '../../test/helpers/brigade-reports.ts';
 import type {AgentProfileConfig, PappardelleConfig} from '../config.ts';
 import type {BrigadeOutcome, CapacityReading} from './port.ts';
-import {profileRooms, type ProfileRoom} from './profile-rooms.ts';
+import {profileRoom, profileRooms, type ProfileRoom} from './profile-rooms.ts';
 import type {UnknownRoom} from './room.ts';
+import {rosterProfile} from './roster-profile.ts';
 import {agentsReport} from './schema.ts';
 
 const configOf = (
@@ -255,4 +257,40 @@ test('with no reading every profile is unknown, and says why', () => {
 		expect(matched({command: 'claude', model: 'opus'}, outcome)).toStrictEqual(
 			unknown(outcome.kind),
 		);
+});
+
+test('an agent brigade started has the room of the account it runs on, not of the own login', () => {
+	const given: Parameters<typeof agentsJson> = [
+		{
+			opus: {
+				state: 'limited',
+				limit: {
+					since: READ_AT,
+					message: 'quota reached',
+					until: SESSION_RESET,
+				},
+			},
+		},
+		{opus: [secondClaudeAccount]},
+	];
+	const agent = rosterAgents(...given).find(({name}) => name === 'opus')!;
+	const room = (account: string) =>
+		profileRoom(
+			rosterProfile('opus', {
+				brigade: 'brigade',
+				agent,
+				effort: null,
+				account,
+				settings: {env: {}, args: {}, extraArgs: []},
+			}),
+			read(...given),
+		);
+	expect(room('claude')).toMatchObject({
+		account: 'claude',
+		room: {kind: 'limited'},
+	});
+	expect(room('claude-2')).toMatchObject({
+		account: 'claude-2',
+		room: {kind: 'low'},
+	});
 });
