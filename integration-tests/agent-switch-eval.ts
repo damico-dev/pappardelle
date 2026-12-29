@@ -24,7 +24,6 @@ import {
 	mkdirSync,
 	openSync,
 	readFileSync,
-	readdirSync,
 	realpathSync,
 	rmSync,
 	writeFileSync,
@@ -35,7 +34,12 @@ import path from 'node:path';
 import {parseArgs} from 'node:util';
 import type {HandoffCli} from '../source/handoff.ts';
 import {projectRoot} from './source-binary.ts';
-import {loginDirectory, loginEntries} from './switch-eval/box.ts';
+import {
+	OWN_PROCESSES,
+	loginDirectory,
+	loginEntries,
+} from './switch-eval/box.ts';
+import {REFRESHED, loginDue} from './switch-eval/login-due.ts';
 import type {JobSpec, RunResult} from './switch-eval/run-one.ts';
 import {STOP_POINTS, type StopPointName} from './switch-eval/stop-points.ts';
 import {inBox, inSlot, type EvalAgent} from './switch-eval/world.ts';
@@ -44,6 +48,12 @@ const {uid} = userInfo();
 const ROOT = `/var/tmp/pappardelle-eval-${uid}`;
 const REPEATS = 2;
 const FULL = 0.8;
+const MINUTE_MS = 60_000;
+/** No run takes longer: it is ended then. */
+const BATCH_MS = 15 * MINUTE_MS;
+/** How long before its time a CLI may already refresh its login. */
+const EARLY_MS = 15 * MINUTE_MS;
+const WAIT_FOR_LOGIN_MS = 60 * MINUTE_MS;
 
 const {values: flags, positionals} = parseArgs({
 	args: process.argv.slice(2),
@@ -63,7 +73,7 @@ const CLIS = ['claude', 'codex', 'agy'] as const;
 const TIERS: Record<string, Record<HandoffCli, [string, string]>> = {
 	small: {
 		claude: ['sonnet', 'haiku'],
-		codex: ['terra', 'sol'],
+		codex: ['terra', 'luna'],
 		agy: ['helium', 'neon'],
 	},
 	full: {
@@ -155,6 +165,34 @@ function hasRoom(): boolean {
 	return over.length === 0;
 }
 
+/**
+ * Whether no login is due while a batch runs. One that is gets an hour for the
+ * user's own sessions to refresh it.
+ */
+async function loginsLast(): Promise<boolean> {
+	if (flags.stub) return true;
+	const giveUp = Date.now() + WAIT_FOR_LOGIN_MS;
+	for (;;) {
+		const dues = REFRESHED.map(cli => ({cli, due: loginDue(cli, homedir())}));
+		const soon = dues.filter(
+			({due}) =>
+				due === null || due.getTime() < Date.now() + BATCH_MS + EARLY_MS,
+		);
+		console.log(
+			`logins due: ${dues.map(({cli, due}) => `${cli} ${due?.toISOString() ?? 'unknown'}`).join(', ')}`,
+		);
+		if (soon.length === 0) return true;
+		if (soon.some(({due}) => due === null) || Date.now() > giveUp) {
+			console.log(
+				`STOP ${soon.map(({cli}) => cli).join(' and ')} could refresh the login during a batch`,
+			);
+			return false;
+		}
+
+		await Bun.sleep(5 * MINUTE_MS);
+	}
+}
+
 type Named = {name: string; job: JobSpec};
 
 const kindOf = flags.stub ? (flags.lazy ? 'lazy' : 'stub') : flags.tier;
@@ -240,21 +278,6 @@ const isDone = (name: string) =>
 		? existsSync(path.join(recordings, `${name}.json`))
 		: passed(readResult(name));
 
-/** Ends what a run left behind: only its processes have its HOME. */
-async function endLeftovers(home: string): Promise<void> {
-	for (const pid of readdirSync('/proc').filter(name => /^\d+$/.test(name))) {
-		try {
-			const variables = readFileSync(`/proc/${pid}/environ`, 'utf8');
-			if (variables.split('\0').includes(`HOME=${home}`))
-				process.kill(Number(pid));
-		} catch {
-			// Another user's, or gone by now.
-		}
-	}
-
-	await Bun.sleep(500);
-}
-
 async function runIn(slot: string, {name, job}: Named): Promise<void> {
 	assert.match(slot, /^\/var\/tmp\/pappardelle-eval-\d+\/s\d$/);
 	rmSync(slot, {recursive: true, force: true});
@@ -265,9 +288,12 @@ async function runIn(slot: string, {name, job}: Named): Promise<void> {
 	const file = path.join(slot, 'job.json');
 	writeFileSync(file, JSON.stringify({...job, slot}));
 	const log = openSync(logFile(name), 'w');
+	const [command, ...own] = OWN_PROCESSES;
 	const child = spawn(
-		path.join(projectRoot, 'test/helpers/tmux-guard-run.sh'),
+		command!,
 		[
+			...own,
+			path.join(projectRoot, 'test/helpers/tmux-guard-run.sh'),
 			process.execPath,
 			path.join(import.meta.dir, 'switch-eval/run-one.ts'),
 			file,
@@ -275,6 +301,8 @@ async function runIn(slot: string, {name, job}: Named): Promise<void> {
 		{
 			cwd: projectRoot,
 			stdio: ['ignore', log, log],
+			timeout: BATCH_MS,
+			killSignal: 'SIGKILL',
 			env: {
 				HOME: home,
 				TMPDIR: temporary,
@@ -287,7 +315,6 @@ async function runIn(slot: string, {name, job}: Named): Promise<void> {
 		},
 	);
 	const [status] = (await once(child, 'close')) as [number | null];
-	await endLeftovers(home);
 	if (verb === 'record') {
 		console.log(`${status === 0 ? 'RECORDED' : 'FAILED'} ${name}`);
 		return;
@@ -316,7 +343,7 @@ async function runAll(): Promise<void> {
 	);
 	console.log(`${left.length} to run`);
 	while (left.length > 0) {
-		if (!hasRoom()) {
+		if (!hasRoom() || !(await loginsLast())) {
 			process.exitCode = 1;
 			break;
 		}
@@ -335,7 +362,7 @@ async function runAll(): Promise<void> {
 /**
  * Shows what a box keeps from the CLI in it, with a shell in the CLI's place:
  * what it sees of HOME, what it can write, and whether it reaches the
- * Pappardelle, tmux and Rex of whoever runs this.
+ * Pappardelle, tmux, Rex and processes of whoever runs this.
  */
 function prove(): void {
 	const userHome = homedir();
@@ -357,6 +384,7 @@ function prove(): void {
 for hooks in ${userHome}/.pappardelle/local ${projectRoot}; do
 	echo '${told}' | PAPPARDELLE_REPO=probe PAPPARDELLE_SPACE=probe-1 python3 "$hooks/plugins/pappardelle/hooks/update-status.py" 2>&1 | tail -1
 done
+echo "processes: $(ps -eo comm= | tr '\\n' ';')"
 echo "HOME has: $(ls -A ${userHome} | tr '\\n' ' ')"
 echo "Pappardelle's state: $(ls -A ${userHome}/.pappardelle 2>&1 | head -1)"
 echo "tmux and Rex sockets: $(ls -A /tmp /run/user 2>&1 | tr '\\n' ' ')"
@@ -368,11 +396,14 @@ find "$HOME" -type f -size +0 -not -path '*/.config/*' 2>/dev/null | sed 's/^/ha
 `;
 	for (const cli of CLIS) {
 		const before = loginEntries(cli, userHome);
-		const [command, ...args] = inBox(cli, [path.dirname(binaryOf(cli))], {
-			slot,
-			userHome,
-			tmuxDir: null,
-		});
+		const [command, ...args] = [
+			...OWN_PROCESSES,
+			...inBox(cli, [path.dirname(binaryOf(cli))], {
+				slot,
+				userHome,
+				tmuxDir: null,
+			}),
+		];
 		const ran = spawnSync(command!, [...args, 'sh', '-c', probe], {
 			encoding: 'utf8',
 			env: {HOME: inSlot(slot).home, PATH: '/usr/bin:/bin'},

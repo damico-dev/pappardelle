@@ -35,6 +35,20 @@ Switches a space between stub `claude`, `codex` and `agy` agents through the rea
 
 `agent-switch-limit` starts from a usage limit: a Claude, a Codex and an agy space each stopped at its limit, with a queued message, a wake-up and unsent text, and a new agent that is at its limit too. `agent-switch-paths` has a space that switches itself in the middle of its turn, and `idow` opening a closed space on another agent. Both take `--backend=rex`.
 
+### Evaluation on the real CLIs
+
+```bash
+bun integration-tests/agent-switch-eval.ts prove
+bun integration-tests/agent-switch-eval.ts record --stub
+bun integration-tests/agent-switch-eval.ts run --stub
+bun integration-tests/agent-switch-eval.ts record --live
+bun integration-tests/agent-switch-eval.ts run --live [--tier=full] [name...]
+```
+
+Whether a new agent goes on with the work from its handoff alone. It records an agent at five stop points (a plan waiting for a go, a half-made edit, an open question, a review comment, a station with two children), switches from the recording in every direction between Claude, Codex and agy, and grades the result in code.
+
+**`--live` uses your logins and your quota.** Each CLI runs in a bubblewrap box that shows it its login and nothing else of your HOME; `prove` prints what a box can see and write. It stops when a quota window of an agent it uses passes 80%, and needs `brigade` for that. `--stub` plays every agent from a script and costs nothing. Linux only, never in CI.
+
 ## Rail boxes
 
 ```bash

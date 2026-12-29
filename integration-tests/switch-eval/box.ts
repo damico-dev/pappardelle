@@ -49,7 +49,28 @@ function masked(
 	});
 }
 
-const CLAUDE_LOGIN = new Set(['.credentials.json', '.oauth_refresh.lock']);
+/**
+ * What a whole run starts under, its boxes in it: they see no process but the
+ * run's own, and all of them end with it. One namespace for the run, since the
+ * hooks and Pappardelle's locks compare pids.
+ */
+export const OWN_PROCESSES = [
+	'bwrap',
+	'--unshare-pid',
+	'--die-with-parent',
+	'--dev-bind',
+	'/',
+	'/',
+	'--proc',
+	'/proc',
+];
+
+const CLAUDE_LOGIN = new Set([
+	'.credentials.json',
+	'.oauth_refresh.lock',
+	'.oauth_refresh.lock.owner',
+	'.storage-write.lock',
+]);
 const CODEX_LOGIN = new Set(['auth.json', 'auth.json.lock', 'auth.lock']);
 const AGY_LOGIN = '.gemini/antigravity-cli/antigravity-oauth-token';
 
