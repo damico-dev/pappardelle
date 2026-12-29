@@ -6,7 +6,7 @@
 
 import path from 'node:path';
 import type {AgentPrompts} from './agent-prompts.ts';
-import {limitBehind, turnFailure, type TurnFailure} from './claude-limit.ts';
+import {failureSince, limitBehind, type TurnFailure} from './claude-limit.ts';
 import type {ClaudeStatusInfo} from './claude-status.ts';
 import {
 	draftIn,
@@ -331,7 +331,7 @@ export async function readAgentState(
 		hookFresh ? hook : null,
 		facts?.reported ?? null,
 	);
-	const failure = hookFresh && hook ? turnFailure(hook) : null;
+	const failure = failureSince(hook, facts?.startedAtMs);
 	const usageLimit =
 		screen?.usageLimit ??
 		(failure ? limitBehind(failure, null, deps.now()) : null);

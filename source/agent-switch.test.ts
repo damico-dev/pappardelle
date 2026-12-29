@@ -281,6 +281,21 @@ test('a space closed before its new agent took the handoff up opens on the old o
 	expect(world.restored).toBe(1);
 });
 
+test('an agent that starts a turn while its limit is looked up is not ended', async () => {
+	const world: World = new World(
+		{sol: accepts},
+		{
+			async describeOld() {
+				world.oldState = 'working';
+				return world.old;
+			},
+		},
+	);
+	expect(await world.run(row())).toMatchObject({kind: 'nothing-changed'});
+	expect(world.agent?.start.agentProfile).toBe('old');
+	expect(world.starts).toEqual([]);
+});
+
 test('an agent that never takes the handoff up is reminded once, ended, and the old one resumed', async () => {
 	const world = new World({sol: idle, opus: idle});
 	expect(await world.run(row())).toMatchObject({kind: 'went-back'});

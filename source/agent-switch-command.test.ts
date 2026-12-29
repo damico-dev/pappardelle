@@ -108,6 +108,25 @@ test('text left unsent in the input box is handed over whatever the agent is doi
 	expect(read('question', null)).toBeNull();
 });
 
+test('an agent whose last turn failed hands the error over, unless its limit was behind it', () => {
+	const stopped = (patch: Partial<ReturnType<typeof reportOf>>) =>
+		oldAgent({
+			kind: 'report',
+			report: {
+				...reportOf('STA-1', '', 'idle'),
+				failure: {error: 'server_error', message: 'API Error: 529', at: 1},
+				...patch,
+			},
+		}).stopped;
+	expect(stopped({})).toEqual({kind: 'failed', error: 'API Error: 529'});
+	expect(
+		stopped({
+			state: 'usage_limit',
+			usageLimit: {resetText: '', resetAt: null, passed: false},
+		}),
+	).toEqual({kind: 'usage-limit', resetsAt: null});
+});
+
 test('a refused switch says why and starts nothing', async () => {
 	const {ask, started, daos} = await space({state: 'working'});
 	for (const [request, reason] of [

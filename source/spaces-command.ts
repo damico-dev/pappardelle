@@ -15,7 +15,7 @@ import type {UsageLimit} from './agent-screen.ts';
 import {formatReset} from './brigade/format.ts';
 import type {Brigade} from './brigade/port.ts';
 import {roomSince} from './brigade/stopped-room.ts';
-import {limitBehind, mayBeLimit, turnFailure} from './claude-limit.ts';
+import {failureSince, limitBehind, mayBeLimit} from './claude-limit.ts';
 import {readRecentTurns} from './read-command.ts';
 import path from 'node:path';
 import {pathExists} from './path-exists.ts';
@@ -73,7 +73,7 @@ export type SpaceEntry = {
 	status: string;
 	currentTool?: string | null;
 	/** With status `usage_limit`: when it resets, or null when that isn't known. */
-	usageLimit?: {resetsAt: string | null};
+	usageLimit?: {resetsAt: Date | null};
 	lastUpdate?: number | null;
 	minutesAgo?: number;
 	sessionId?: string | null;
@@ -292,16 +292,13 @@ async function usageLimitOf(
 		return read.kind === 'screen' ? read.screen.usageLimit : null;
 	}
 
-	const failure = turnFailure(statusInfo(stored.state));
-	// An older one is of the agent that ran here before this one.
-	if (!failure || !mayBeLimit(failure) || failure.at < (facts.startedAtMs ?? 0))
-		return null;
+	const failure = failureSince(statusInfo(stored.state), facts.startedAtMs);
+	if (!failure || !mayBeLimit(failure)) return null;
 	const room = config
 		? await roomSince(
 				failure.at,
 				getSpaceAgentProfile(config, key, spaceState.read(key)),
 				brigade,
-				{refresh: false},
 			)
 		: null;
 	return limitBehind(failure, room, now);
@@ -498,16 +495,14 @@ export async function gatherSpaces(deps: SpacesDeps): Promise<SpacesReport> {
 					: ({kind: 'none'} as const);
 			const facts = agents.get(name) ?? null;
 			Object.assign(entry, spaceStatusFields(stored, facts));
-			const limit = await usageLimitOf(
-				name,
-				stored,
-				facts,
-				deps,
-				new Date(now),
-			);
+			// A prompt that is up is answered first, limit or not.
+			const limit =
+				entry.status === 'waiting_for_approval'
+					? null
+					: await usageLimitOf(name, stored, facts, deps, new Date(now));
 			if (limit) {
 				entry.status = 'usage_limit';
-				entry.usageLimit = {resetsAt: limit.resetAt?.toISOString() ?? null};
+				entry.usageLimit = {resetsAt: limit.resetAt};
 			}
 
 			if (entry.lastUpdate)
@@ -739,7 +734,7 @@ export function formatSpaces(report: SpacesReport): string {
 			(typeof recap['customTitle'] === 'string' ? recap['customTitle'] : '');
 		const flags = [
 			space.usageLimit
-				? `[resets ${space.usageLimit.resetsAt ? formatReset(Date.parse(space.usageLimit.resetsAt)) : 'at an unknown time'}]`
+				? `[resets ${space.usageLimit.resetsAt ? formatReset(space.usageLimit.resetsAt.getTime()) : 'at an unknown time'}]`
 				: '',
 			space.switching ? `[${switchingText(space.switching)}]` : '',
 			space.git && space.git.ahead > 0 ? `+${space.git.ahead} commits` : '',

@@ -1464,7 +1464,7 @@ Builds before this one kept this state in JSON files under `~/.pappardelle/repos
 
 The hooks and the agent panes' status monitors send Claude hook status and program status to the status daemon. It is one process per user, for every repo. It keeps the statuses in memory and pushes each change to the rail.
 
-- It listens on `~/.pappardelle/status-1.sock`, beside the database
+- It listens on `~/.pappardelle/status-2.sock`, beside the database
 - It writes no state to disk. Its warnings and errors go to the log files
 - The TUI and the status monitors start it when none is running. Hooks and CLI commands never start it
 - It exits 10 seconds after its last connection closes. Each status monitor keeps a connection open, so it runs for as long as a TUI or a monitored agent pane exists

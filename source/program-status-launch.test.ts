@@ -32,7 +32,7 @@ function fixture(python: boolean, staleNode = false) {
 	const socket = 'status-launch';
 	// The agent's hook finds the stores under its home directory.
 	const stateDir = path.join(home, '.pappardelle');
-	const statusSocket = path.join(stateDir, 'status-1.sock');
+	const statusSocket = path.join(stateDir, 'status-2.sock');
 	for (const dir of [bin, repo, home, stateDir, path.join(root, 'tmux')])
 		mkdirSync(dir, {mode: 0o700});
 	// The monitors send to the status daemon. Its hub is served from here, so

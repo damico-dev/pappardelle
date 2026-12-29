@@ -792,7 +792,7 @@ class TestStatusDaemon:
     def test_the_socket_is_beside_a_database_that_was_moved(
         self, short_tmp_path: Path, migrated_db: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        beside_the_database = StatusSocket(short_tmp_path / "status-1.sock")
+        beside_the_database = StatusSocket(short_tmp_path / "status-2.sock")
         moved = short_tmp_path / "state.db"
         shutil.copy(migrated_db, moved)
         record_space(moved, "stardust-labs", "STA-9200", self.CWD)

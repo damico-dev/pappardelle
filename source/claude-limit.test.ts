@@ -63,6 +63,17 @@ test.each([
 	).toBe(new Date(reset).toISOString());
 });
 
+test('a limit that has reset is none, by the text or by brigade', () => {
+	const failure = failed("You've hit your session limit · resets 9:05pm");
+	const before = new Date(2026, 11, 28, 21, 4);
+	const after = new Date(2026, 11, 28, 21, 5);
+	expect(limitBehind(failure, null, before)).not.toBe(null);
+	expect(limitBehind(failure, null, after)).toBe(null);
+	const room = {kind: 'limited', until: after.getTime()} as const;
+	expect(limitBehind(failure, room, before)).not.toBe(null);
+	expect(limitBehind(failure, room, after)).toBe(null);
+});
+
 test("brigade's room on the account decides over Claude's text", () => {
 	const until = new Date(2026, 11, 28, 18, 0);
 	expect(

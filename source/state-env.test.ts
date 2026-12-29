@@ -9,7 +9,7 @@ test('the status socket is beside the database, unless its own variable names an
 	expect(readStateSettings(moved)).toMatchObject({
 		dbPath: '/moved/state.db',
 		movedDbPath: '/moved/state.db',
-		statusSocket: '/moved/status-1.sock',
+		statusSocket: '/moved/status-2.sock',
 	});
 	expect(
 		readStateSettings({

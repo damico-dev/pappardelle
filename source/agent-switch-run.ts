@@ -14,6 +14,7 @@ import {
 	type SwitchOutcome,
 	type TakeUpSeen,
 } from './agent-switch.ts';
+import {draftIn} from './agent-screen.ts';
 import {isEndedAgentState, type AgentStateRead} from './agent-state.ts';
 import type {EnsureOutcome, KillOutcome} from './backend-port.ts';
 import type {StoppedAt} from './handoff.ts';
@@ -396,6 +397,11 @@ async function carryOut(
 	refused = refusal(read);
 	if (refused !== null) return unchanged(refused);
 	old = await deps.describeOld(read);
+	// So does asking when its limit resets.
+	read = await deps.readState();
+	refused = refusal(read);
+	if (refused !== null) return unchanged(refused);
+	if (read.kind === 'report') old = {...old, draft: draftIn(read.report)};
 	const ended = await deps.endAgent();
 	old = {...old, queued: [...old.queued, ...(ended.queued ?? [])]};
 	if (ended.kind !== 'killed') {

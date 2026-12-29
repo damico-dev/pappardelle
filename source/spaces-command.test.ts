@@ -1248,10 +1248,7 @@ test('a Claude space that its usage limit stopped is listed at the limit, with t
 
 	expect(
 		await stopped("You've hit your session limit · resets 3:45pm"),
-	).toEqual([
-		'usage_limit',
-		{resetsAt: new Date(2026, 11, 28, 15, 45).toISOString()},
-	]);
+	).toEqual(['usage_limit', {resetsAt: new Date(2026, 11, 28, 15, 45)}]);
 	expect(await stopped("You've hit your weekly limit")).toEqual([
 		'usage_limit',
 		{resetsAt: null},
@@ -1288,6 +1285,40 @@ test("a Codex space's usage limit is read from its screen", async () => {
 	});
 	expect([space!.status, space!.usageLimit]).toEqual([
 		'usage_limit',
-		{resetsAt: new Date(2026, 11, 28, 16, 28).toISOString()},
+		{resetsAt: new Date(2026, 11, 28, 16, 28)},
 	]);
+
+	// A permission prompt that is up is what needs an answer.
+	const {facts} = await runtime.agents();
+	const [blocked] = await gather(home, {
+		now,
+		runtime: {
+			...runtime,
+			agents: async () => ({
+				kind: 'agents',
+				facts: new Map([
+					[
+						'STA-1',
+						{
+							...facts.get('STA-1')!,
+							reported: {
+								info: {status: 'blocked', app: 'codex', source: 'osc'},
+								authoritative: true,
+								exited: false,
+								generation: 'g',
+								updatedAt: now,
+								atShell: false,
+							},
+						},
+					],
+				]),
+			}),
+			capture: async () => ({
+				kind: 'screen',
+				text: "■ You've hit your usage limit. Try again at 4:28 PM.\n\n› ",
+				styled: false,
+			}),
+		},
+	});
+	expect(blocked!.status).toBe('waiting_for_approval');
 });

@@ -53,7 +53,7 @@ async function repoWithEnvrc(exported: Record<string, string> = {}) {
 	const {daos, stateDir} = await testState({spaces: ['STE-1']});
 	const envrc = {
 		PAPPARDELLE_STATE_DB: path.join(stateDir, 'state.db'),
-		PAPPARDELLE_STATUS_SOCKET: path.join(stateDir, 'status-1.sock'),
+		PAPPARDELLE_STATUS_SOCKET: path.join(stateDir, 'status-2.sock'),
 		PAPPARDELLE_TMUX_SOCKET: 'envrc_inner',
 		...exported,
 	};

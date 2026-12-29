@@ -16,11 +16,23 @@ export type TurnFailure = {
 	at: number;
 };
 
-export function turnFailure(hook: ClaudeStatusInfo): TurnFailure | null {
+function turnFailure(hook: ClaudeStatusInfo): TurnFailure | null {
 	const {status, error, errorMessage, lastUpdate} = hook;
 	return status === 'error' && error !== undefined && lastUpdate !== undefined
 		? {error, message: errorMessage ?? null, at: lastUpdate}
 		: null;
+}
+
+/**
+ * The failure a hook status tells of, unless it is of the agent that ran in
+ * the pane before the one that started at `startedAtMs`.
+ */
+export function failureSince(
+	hook: ClaudeStatusInfo | null,
+	startedAtMs: number | null | undefined,
+): TurnFailure | null {
+	const failure = hook && turnFailure(hook);
+	return failure && failure.at >= (startedAtMs ?? 0) ? failure : null;
 }
 
 /** A usage limit and a short throttle both come as this error. */
@@ -34,8 +46,8 @@ const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 const RESETS =
 	/\bresets (?:(sun|mon|tue|wed|thu|fri|sat) )?(\d{1,2})(?::(\d{2}))? ?([ap])m(?: \(([\w+\-/]+)\))?\s*(?:$|[·.\n])/i;
 
-const MINUTE = 60_000;
-const DAY = 24 * 60;
+const MINUTE_MS = 60_000;
+const DAY_MINUTES = 24 * 60;
 
 /** The weekday and the minute of the day a clock in `timeZone` shows. */
 function clockIn(timeZone: string | undefined, at: number) {
@@ -62,16 +74,20 @@ function resetIn(message: string, stoppedAt: number): Date | null {
 	const wanted =
 		((Number(hour) % 12) + (half!.toLowerCase() === 'p' ? 12 : 0)) * 60 +
 		Number(minute ?? 0);
-	const next = (Math.floor(stoppedAt / MINUTE) + 1) * MINUTE;
+	const next = (Math.floor(stoppedAt / MINUTE_MS) + 1) * MINUTE_MS;
 	try {
 		const from = clockIn(timeZone, next);
 		const days = day ? (DAYS.indexOf(day.toLowerCase()) - from.day + 7) % 7 : 0;
-		const cycle = (day ? 7 : 1) * DAY;
-		const ahead = (days * DAY + wanted - from.minute + cycle) % cycle;
-		const reset = next + ahead * MINUTE;
-		// The clocks may change on the way there.
-		const off = wanted - clockIn(timeZone, reset).minute;
-		return new Date(reset + (((off + DAY * 1.5) % DAY) - DAY / 2) * MINUTE);
+		const cycle = (day ? 7 : 1) * DAY_MINUTES;
+		const ahead = (days * DAY_MINUTES + wanted - from.minute + cycle) % cycle;
+		const reset = next + ahead * MINUTE_MS;
+		// The clocks may change on the way there, by minutes either way.
+		const late = clockIn(timeZone, reset).minute - wanted;
+		const shift =
+			Math.abs(late) > DAY_MINUTES / 2
+				? late - Math.sign(late) * DAY_MINUTES
+				: late;
+		return new Date(reset - shift * MINUTE_MS);
 	} catch {
 		// Not a time zone this system knows.
 		return null;
@@ -79,9 +95,10 @@ function resetIn(message: string, stoppedAt: number): Date | null {
 }
 
 /**
- * The usage limit behind `failure`, or null when it was none. The room brigade
- * reads on the account decides; Claude's own text does where brigade can't
- * tell, which is also what null for `room` says.
+ * The usage limit behind `failure`, or null when it was none or has reset: the
+ * agent takes work again then, though its record stays until it does. The room
+ * brigade reads on the account decides; Claude's own text does where brigade
+ * can't tell, which is also what null for `room` says.
  */
 export function limitBehind(
 	failure: TurnFailure,
@@ -90,11 +107,14 @@ export function limitBehind(
 ): UsageLimit | null {
 	if (!mayBeLimit(failure)) return null;
 	const message = failure.message ?? '';
-	const limit = (resetAt: Date | null): UsageLimit => ({
-		resetText: resetAt ? formatReset(resetAt.getTime()) : '',
-		resetAt,
-		passed: resetAt !== null && now >= resetAt,
-	});
+	const limit = (resetAt: Date | null): UsageLimit | null =>
+		resetAt !== null && now >= resetAt
+			? null
+			: {
+					resetText: resetAt ? formatReset(resetAt.getTime()) : '',
+					resetAt,
+					passed: false,
+				};
 	switch (room?.kind) {
 		case 'limited': {
 			return limit(

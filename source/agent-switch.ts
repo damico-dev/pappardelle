@@ -311,7 +311,19 @@ export function describeOutcome(
 		}
 
 		case 'went-back': {
-			return `${key} is back on ${was}: ${now} did not take over, since ${outcome.reason}${outcome.atLimit ? `. ${was} had stopped at its usage limit and no after_limit job is set, so it does not go on by itself when the limit resets` : ''}${outcome.unsent === undefined ? '' : `. Its input box held text that was not sent, which is gone from it: ${outcome.unsent}`}`;
+			return [
+				`${key} is back on ${was}: ${now} did not take over, since ${outcome.reason}`,
+				...(outcome.atLimit
+					? [
+							`${was} had stopped at its usage limit and no after_limit job is set, so it does not go on by itself when the limit resets`,
+						]
+					: []),
+				...(outcome.unsent === undefined
+					? []
+					: [
+							`Its input box held text that was not sent, which is gone from it: ${outcome.unsent}`,
+						]),
+			].join('. ');
 		}
 
 		case 'left-running': {

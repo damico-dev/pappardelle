@@ -90,8 +90,7 @@ import {
 	type LimitLookups,
 } from './usage-limit.ts';
 import {openBrigade} from './brigade/cli.ts';
-import type {Room} from './brigade/room.ts';
-import {roomSince} from './brigade/stopped-room.ts';
+import {stoppedRooms} from './brigade/stopped-room.ts';
 import {callerFromEnv, recordSupervision} from './supervise-log.ts';
 import {
 	DEFAULT_REPO_STATE_ROOT,
@@ -568,7 +567,7 @@ export async function defaultSuperviseDeps(
 		});
 	};
 
-	const rooms = new Map<string, Promise<Room>>();
+	const roomAtStop = stoppedRooms(now);
 	const limits: LimitLookups = {
 		async readAgyQuota(key, report) {
 			const target = await agyQuotaTargetForSpace(
@@ -586,19 +585,15 @@ export async function defaultSuperviseDeps(
 					})
 				: {kind: 'not_agy'};
 		},
-		// Read once for each stop, since a process that watches asks every time
-		// it reads the space.
-		async accountRoom(key, since) {
+		async accountRoom(key, since, refresh) {
 			const snapshot = repository.current();
 			const {config} = snapshot;
 			if (!config) return {kind: 'unknown', why: 'off'};
-			const profile = profileOf(config, key);
-			const stop = JSON.stringify([key, since, profile.name]);
-			const room =
-				rooms.get(stop) ??
-				roomSince(since, profile, openBrigade(snapshot, process.env));
-			rooms.set(stop, room);
-			return room;
+			return roomAtStop(
+				{key, since, profile: profileOf(config, key)},
+				openBrigade(snapshot, process.env),
+				refresh,
+			);
 		},
 		now,
 	};
@@ -744,7 +739,7 @@ export async function defaultSuperviseDeps(
 					readHook: async hookKey => claudeStatus.read(hookKey),
 					prompts: await promptsOf(key),
 				}),
-			withLimit: async report => withLimit(report, {}, limits),
+			withLimit: async report => withLimit(report, 'settled', limits),
 			spawnRunner(id) {
 				const started = startDetached(
 					process.execPath,

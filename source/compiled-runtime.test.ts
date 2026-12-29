@@ -68,7 +68,7 @@ test('relocated executable renders and exits without Bun, Node, or node_modules'
 	teardown(() => {
 		spawnSync(tmux, ['-S', socket, 'kill-server'], {env, stdio: 'ignore'});
 		// The TUI started a status daemon that outlives it.
-		killProcessesNaming(path.join(home, '.pappardelle', 'status-1.sock'));
+		killProcessesNaming(path.join(home, '.pappardelle', 'status-2.sock'));
 		fs.rmSync(root, {
 			recursive: true,
 			force: true,
@@ -100,7 +100,7 @@ test('relocated executable renders and exits without Bun, Node, or node_modules'
 			malformedPane,
 			root,
 			'',
-			path.join(root, 'status-1.sock'),
+			path.join(root, 'status-2.sock'),
 		],
 		{env, cwd: repo, encoding: 'utf8'},
 	);

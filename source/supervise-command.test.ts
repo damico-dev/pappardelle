@@ -7,6 +7,7 @@ import {keyName} from './agent-keys.ts';
 import {parseSuperviseArgs, SuperviseUsageError} from './supervise-args.ts';
 import type {AgyQuotaResult} from './usage-limit.ts';
 import type {Room} from './brigade/room.ts';
+import type {RoomRefresh} from './brigade/stopped-room.ts';
 import {
 	formatState,
 	runSuperviseCommand,
@@ -1633,9 +1634,9 @@ test('a typed answer stops, saying why, under a backend that can only submit tex
 	expect(h.typed).toStrictEqual([]);
 });
 
-test("a Claude that its limit stopped is scheduled for the reset brigade gives, and waiting on it doesn't ask brigade", async () => {
+test('a Claude that its limit stopped is scheduled for the reset brigade gives, and waiting on it has brigade read nothing again', async () => {
 	const until = new Date('2026-11-09T18:30:00Z');
-	const asked: Array<[string, number]> = [];
+	const asked: Array<[string, number, RoomRefresh]> = [];
 	const stoppedAt = new Date(2026, 10, 9, 11, 0).getTime();
 	let room: Room = {kind: 'limited', until: until.getTime()};
 	const h = await harness([fixture('claude-idle')], {
@@ -1645,8 +1646,8 @@ test("a Claude that its limit stopped is scheduled for the reset brigade gives, 
 			errorMessage: "You've hit your session limit",
 			lastUpdate: stoppedAt,
 		},
-		async accountRoom(key, since) {
-			asked.push([key, since]);
+		async accountRoom(key, since, refresh) {
+			asked.push([key, since, refresh]);
 			return room;
 		},
 	});
@@ -1654,9 +1655,9 @@ test("a Claude that its limit stopped is scheduled for the reset brigade gives, 
 	expect(
 		await h.run('wait', 'STA-1', '--until', 'blocked', '--timeout', '1'),
 	).toBe(0);
-	expect(asked).toEqual([]);
+	expect(asked).toEqual([['STA-1', stoppedAt, 'none']]);
 	expect(await h.run('schedule', 'STA-1', '--after-limit')).toBe(0);
-	expect(asked).toEqual([['STA-1', stoppedAt]]);
+	expect(asked.at(-1)).toEqual(['STA-1', stoppedAt, 'wait']);
 	expect(h.out.at(-1)!).toMatch(/at 2026-11-09T18:31:00\.000Z/);
 
 	// The account has room, so the turn was throttled for a moment.

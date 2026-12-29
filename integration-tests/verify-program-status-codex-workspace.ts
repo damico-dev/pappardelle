@@ -38,7 +38,7 @@ const outer = 'codex-rail-outer';
 const inner = 'pappardelle_codex_rail';
 const branch = 'sd-codex-rail';
 const stateDir = path.join(home, '.pappardelle');
-const statusSocket = path.join(root, 'status-1.sock');
+const statusSocket = path.join(root, 'status-2.sock');
 const frames: Array<{
 	scenario: string;
 	frame: string;
