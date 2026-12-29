@@ -1,6 +1,6 @@
 import {expect, test} from 'bun:test';
 import {
-	capacityReport,
+	agentsReport,
 	READ_AT,
 	WEEK_RESET,
 } from '../test/helpers/brigade-reports.ts';
@@ -15,7 +15,7 @@ profiles: {}
 brigade: {enabled: true}
 agent_profiles:
   claude: {command: claude, model: claude-opus-5-6}
-  codex-sol: {command: codex, model: gpt-6.2-sol, class: standard}
+  codex-sol: {command: codex, model: gpt-6.2-sol, effort: high}
 `;
 
 async function capacity(
@@ -41,37 +41,51 @@ async function capacity(
 	return {code, out: out.join('\n'), err: err.join('\n'), calls: fake.calls()};
 }
 
-const LIMITED = capacityReport({
-	codex: {quotas: [{name: 'codex', used: 1, resets_at: WEEK_RESET}]},
+const LIMITED = agentsReport({
+	sol: {
+		state: 'limited',
+		limit: {since: READ_AT, message: 'quota reached', until: WEEK_RESET},
+	},
 });
 
-test('--json gives each profile its room, with times in ISO and the age of the reading', async () => {
+test('--json gives each agent and profile its room, with times in ISO and the age of the reading', async () => {
 	const {code, out} = await capacity(['--json'], {
-		brigade: fakeBrigade({capacity: LIMITED}),
+		brigade: fakeBrigade({agents: LIMITED}),
 	});
 	expect(code).toBe(0);
-	const report = JSON.parse(out) as {profiles: unknown[]};
+	const report = JSON.parse(out) as {agents: unknown[]; profiles: unknown[]};
 	expect(report).toMatchObject({brigade: 'read', refreshFailures: []});
-	expect(report.profiles[1]).toMatchObject({
-		profile: 'codex-sol',
-		agentClass: 'standard',
+	const reading = {
 		account: 'codex',
 		room: {kind: 'limited', until: new Date(WEEK_RESET * 1000).toISOString()},
 		quotasReadAt: new Date(READ_AT * 1000).toISOString(),
 		quotasAgeMinutes: 10,
+	};
+	expect(report.agents[2]).toMatchObject({
+		agent: 'sol',
+		routes: [{...reading, efforts: ['low', 'medium', 'high']}],
+	});
+	expect(report.profiles[1]).toMatchObject({
+		...reading,
+		profile: 'codex-sol',
+		agent: 'sol',
+		effort: 'high',
 	});
 });
 
-test('the text names each window and the room of each profile', async () => {
+test('the text names each window, then the room of each agent and profile', async () => {
 	const {out} = await capacity([], {
-		brigade: fakeBrigade({capacity: LIMITED}),
+		brigade: fakeBrigade({agents: LIMITED}),
 	});
 	const lines = out.split('\n');
 	expect(lines).toContain('claude, read 10 min ago');
 	expect(out).toContain('Current week (all models) 7d: 50% used, resets ');
-	expect(lines).toContain('claude     free  (opus on claude)');
+	expect(lines).toContain(
+		'  opus          standard  opus on claude        free',
+	);
+	expect(lines).toContain('  claude     opus      on claude  free');
 	expect(out).toMatch(
-		/^codex-sol {2}limited until \w+ \w+ \d+ \d\d:\d\d {2}\(gpt-6\.2-sol on codex\)$/m,
+		/^ {2}codex-sol {2}sol:high {2}on codex {3}limited until \w+ \w+ \d+ \d\d:\d\d$/m,
 	);
 });
 
@@ -80,7 +94,7 @@ test('with the switch off every profile is unknown and brigade is not started', 
 		project: CONFIG.replace('true', 'false'),
 	});
 	expect(code).toBe(0);
-	expect(out).toContain('codex-sol  unknown: brigade is off');
+	expect(out).toMatch(/codex-sol .*unknown: brigade is off$/m);
 	expect(calls).toStrictEqual([]);
 });
 

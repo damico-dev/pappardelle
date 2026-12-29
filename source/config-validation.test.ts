@@ -3060,22 +3060,12 @@ test('brigade.enabled needs brigade installed, unless this process cannot tell',
 	expect(errors(false, true)).toStrictEqual([]);
 });
 
-test('the brigade settings and an agent profile class are checked', () => {
+test('brigade.enabled is a boolean', () => {
 	const error = thrownBy(
-		() =>
-			validateConfig(
-				agentProfilesConfig({
-					brigade: {enabled: 'yes'},
-					agent_profiles: {
-						codex: {command: 'codex', class: 'heavy', brigade_agent: 3},
-					},
-				}),
-			),
+		() => validateConfig(agentProfilesConfig({brigade: {enabled: 'yes'}})),
 		ConfigValidationError,
 	);
-	expect(error.errors.map(({path}) => path.join('.')).sort()).toStrictEqual([
-		'agent_profiles.codex.brigade_agent',
-		'agent_profiles.codex.class',
+	expect(error.errors.map(({path}) => path.join('.'))).toStrictEqual([
 		'brigade.enabled',
 	]);
 });

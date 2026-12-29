@@ -1,13 +1,17 @@
-// brigade's `--json` output, parsed into the port's types. Fields and states
-// it doesn't know are ignored.
+// brigade's `--json` output, parsed into the port's types. Fields it doesn't
+// know are ignored, and a route state or a limit's end it doesn't know is
+// `unknown`: brigade is released on its own schedule.
 
 import {z} from 'zod';
+import {AGENT_CLASSES} from './agent-class.ts';
 import type {
 	BrigadeAccount,
 	BrigadeAgent,
+	BrigadeRoute,
 	BrigadeRun,
 	Limit,
 	Quota,
+	RouteState,
 } from './port.ts';
 
 const time = z.number().transform(seconds => seconds * 1000);
@@ -61,20 +65,16 @@ const limit = z
 		retry_at: time.optional(),
 		probe: z.string().optional(),
 	})
-	.transform((given, context): Limit => {
+	.transform((given): Limit => {
 		const {until, retry_at: retryAt, probe} = given;
-		const lifts: Limit['lifts'] | undefined =
+		const lifts: Limit['lifts'] =
 			until !== undefined
 				? {kind: 'at', at: until}
 				: retryAt !== undefined
 					? {kind: 'retry', at: retryAt}
 					: probe !== undefined
 						? {kind: 'probe', run: probe}
-						: undefined;
-		if (!lifts) {
-			context.addIssue({code: 'custom', message: 'a limit with no end'});
-			return z.NEVER;
-		}
+						: {kind: 'unknown'};
 
 		return {
 			model: given.model ?? null,
@@ -94,7 +94,6 @@ const held = z.object({limit: limit.optional()});
 const account = z
 	.object({
 		account: z.string(),
-		state: z.string(),
 		agents: z.array(held),
 		limit: limit.optional(),
 		other_limits: z.array(held).default([]),
@@ -117,7 +116,6 @@ const account = z
 			quotas: given.quotas,
 			quotasReadAt: given.quotas_read_at ?? null,
 			limits: [...limits.values()],
-			everyModelLimited: given.state === 'every_model_limited',
 			serving: given.serving,
 			running: given.running,
 			waiting: given.waiting,
@@ -132,29 +130,61 @@ export const capacityReport = z.object({
 		.default([]),
 });
 
+const routeState = z
+	.discriminatedUnion('state', [
+		z.object({state: z.enum(['free', 'full'])}),
+		z.object({state: z.enum(['limited', 'probing']), limit}),
+		z.object({state: z.literal('unset_var'), var: z.string()}),
+	])
+	.transform((given): RouteState => {
+		if ('limit' in given) return {kind: 'held', limit: given.limit};
+		if ('var' in given) return {kind: 'unset-var', variable: given.var};
+		return {kind: given.state};
+	});
+
+const route = z
+	.looseObject({
+		account: z.string(),
+		harness: z.string(),
+		model: z.string(),
+		effort: z.string().optional(),
+		efforts: z.array(z.string()),
+		source: z.string(),
+		quotas: z.array(quota).default([]),
+		quotas_read_at: time.optional(),
+		serving: z.array(z.string()).default([]),
+	})
+	.transform((given): BrigadeRoute => {
+		const state = routeState.safeParse(given);
+		return {
+			account: given.account,
+			harness: given.harness,
+			model: given.model,
+			effort: given.effort ?? null,
+			efforts: given.efforts,
+			builtIn: given.source === 'built-in',
+			state: state.success ? state.data : {kind: 'unknown'},
+			quotas: given.quotas,
+			quotasReadAt: given.quotas_read_at ?? null,
+			serving: given.serving,
+		};
+	});
+
 const agent = z
 	.object({
 		name: z.string(),
+		class: z.unknown().optional(),
 		best_for: z.string().optional(),
 		free: z.boolean(),
-		routes: z.array(
-			z.object({
-				account: z.string(),
-				harness: z.string(),
-				model: z.string(),
-				source: z.string(),
-			}),
-		),
+		routes: z.array(route),
 	})
 	.transform(
-		({name, best_for, free, routes}): BrigadeAgent => ({
+		({name, class: given, best_for, free, routes}): BrigadeAgent => ({
 			name,
+			agentClass: AGENT_CLASSES.find(known => known === given) ?? null,
 			bestFor: best_for ?? null,
 			free,
-			routes: routes.map(({source, ...route}) => ({
-				...route,
-				builtIn: source === 'built-in',
-			})),
+			routes,
 		}),
 	);
 

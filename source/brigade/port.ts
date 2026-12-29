@@ -1,6 +1,8 @@
 // What Pappardelle reads from brigade: what each account has left, and the runs
 // going. Times are epoch milliseconds.
 
+import type {AgentClass} from './agent-class.ts';
+
 /** `Reading` is what brigade's files held when it was asked; how old the quotas in it are is each account's `quotasReadAt`. */
 export type BrigadeOutcome<Reading> =
 	/** `brigade.enabled` is off, and nothing was started. */
@@ -36,8 +38,6 @@ export type BrigadeAccount = {
 	quotasReadAt: number | null;
 	/** The limits in effect, on the account or on one of its models. */
 	limits: Limit[];
-	/** Each of its models is held by a limit of its own, not the account's. */
-	everyModelLimited: boolean;
 	/** The models its own server has loaded, for an account on a local one. */
 	serving: string[];
 	running: number;
@@ -69,11 +69,15 @@ export type Limit = {
 		/** The harness gave no reset time: when brigade lets one run try again. */
 		| {kind: 'retry'; at: number}
 		/** The run trying it now. */
-		| {kind: 'probe'; run: string};
+		| {kind: 'probe'; run: string}
+		/** brigade gave an end this build doesn't know. */
+		| {kind: 'unknown'};
 };
 
 export type BrigadeAgent = {
 	name: string;
+	/** Null when its roster entry gives none, or brigade is too old to say. */
+	agentClass: AgentClass | null;
 	bestFor: string | null;
 	/** Whether a run on it would start now. */
 	free: boolean;
@@ -86,9 +90,31 @@ export type BrigadeRoute = {
 	/** A built-in harness's command: `claude`, `codex` or `agy`. */
 	harness: string;
 	model: string;
+	/** The effort it runs at unless told otherwise; null for the harness's default. */
+	effort: string | null;
+	/** The efforts it takes. */
+	efforts: string[];
 	/** Whether the account is one of brigade's own, not one the user's roster adds. */
 	builtIn: boolean;
+	state: RouteState;
+	/** The account's usage windows that cover the model. */
+	quotas: Quota[];
+	quotasReadAt: number | null;
+	/** The models the account's own server has loaded. */
+	serving: string[];
 };
+
+/** Whether brigade would start a run on the route now. */
+export type RouteState =
+	| {kind: 'free'}
+	/** The account runs as many of brigade's runs as it takes. No limit holds it. */
+	| {kind: 'full'}
+	/** Of several limits, the one that lifts last. */
+	| {kind: 'held'; limit: Limit}
+	/** The roster reads a variable that isn't set, so nothing can start on it. */
+	| {kind: 'unset-var'; variable: string}
+	/** One this build doesn't know. */
+	| {kind: 'unknown'};
 
 export type BrigadeRun = {
 	id: string;

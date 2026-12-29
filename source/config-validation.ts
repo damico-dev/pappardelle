@@ -1,4 +1,3 @@
-import {AGENT_CLASSES} from './agent-class.ts';
 import {classifierBackend} from './approve-classifier.ts';
 import {
 	isPaneName,
@@ -319,18 +318,6 @@ export function configErrors(
 						configError(
 							['agent_profiles', name, 'is_claude'],
 							'must be a boolean',
-						),
-					);
-				}
-				const agentClass = agentProfile['class'];
-				if (
-					agentClass !== undefined &&
-					!(AGENT_CLASSES as readonly unknown[]).includes(agentClass)
-				) {
-					errors.push(
-						configError(
-							['agent_profiles', name, 'class'],
-							`must be one of ${AGENT_CLASSES.join(', ')}`,
 						),
 					);
 				}
@@ -698,7 +685,6 @@ const AGENT_PROFILE_STRING_FIELDS = [
 	'args',
 	...AGENT_PROFILE_LAUNCH_FIELDS,
 	...BUILTIN_AGENT_PROFILE_FIELDS,
-	'brigade_agent',
 ] as const;
 
 const AGY_MODES = new Set(['accept-edits', 'auto', 'plan']);

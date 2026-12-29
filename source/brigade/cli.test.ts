@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {expect, test} from 'bun:test';
 import {
 	capacityReport,
@@ -8,7 +10,12 @@ import {
 	fakeBrigade,
 	type FakeBrigade,
 } from '../../test/helpers/fake-brigade.ts';
+import {stopPids} from '../../test/helpers/processes.ts';
+import {teardown} from '../../test/helpers/teardown.ts';
+import {tempDir} from '../../test/helpers/temp-dir.ts';
+import {until} from '../../test/helpers/wait.ts';
 import type {PappardelleConfig} from '../config.ts';
+import {isPidAlive} from '../file-lock.ts';
 import {brigadeCli, openBrigade} from './cli.ts';
 
 const config = (enabled: boolean): PappardelleConfig => ({
@@ -167,6 +174,23 @@ test('a failure, a hang and output of another shape are unreadable', async () =>
 	expect(await reason(fakeBrigade({capacity: {accounts: [{}]}}))).toStartWith(
 		"brigade capacity --json printed JSON Pappardelle can't read: accounts.0.account",
 	);
+});
+
+test('a brigade ended at its timeout has time to stop the harness it started', async () => {
+	const harness = path.join(tempDir('pappardelle-harness-'), 'pid');
+	const fake = fakeBrigade({
+		body: `trap 'sleep 0.4; kill -9 "$(cat "${harness}")"; exit 143' TERM
+perl -e 'setpgrp(0, 0); exec "sleep", "60"' &
+echo $! > "${harness}"
+wait`,
+	});
+	const outcome = await brigadeCli(fake.path, process.env, {
+		readTimeoutMs: 1000,
+	}).activeRuns();
+	expect(outcome.kind).toBe('unreadable');
+	const pid = Number(fs.readFileSync(harness, 'utf8'));
+	teardown(async () => stopPids([pid], 0));
+	await until(() => !isPidAlive(pid), {what: 'the harness to end'});
 });
 
 test('lists only the runs going, wherever they run', async () => {

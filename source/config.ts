@@ -55,7 +55,6 @@ import {
 import {WHOLE_CONFIG, type ConfigChecks} from './config-checks.ts';
 import {configErrors} from './config-validation.ts';
 import type {TerminalBackendName} from './backend.ts';
-import type {AgentClass} from './agent-class.ts';
 import {
 	DEFAULT_STATUS_NOTIFICATIONS,
 	type StatusNotificationsMode,
@@ -209,14 +208,6 @@ export interface AgentProfileConfig {
 	 * select, not the one the sous-chef launches with.
 	 */
 	env?: Record<string, string>;
-	/** The profiles that can stand in for this one when its account runs short. */
-	class?: AgentClass;
-	/**
-	 * The brigade agent this profile runs as, for one that `command` and
-	 * `model` don't match to the right account, such as a wrapper around a
-	 * local model. Read only with `brigade.enabled`.
-	 */
-	brigade_agent?: string;
 }
 
 export interface HooksConfig {

@@ -97,8 +97,6 @@ const agentProfile = fields<AgentProfileConfig>({
 	prompt_args: value,
 	skill_prefix: value,
 	env: value,
-	class: value,
-	brigade_agent: value,
 });
 
 const partner = fields<PartnerAgentConfig>({

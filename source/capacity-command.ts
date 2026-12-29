@@ -1,11 +1,12 @@
-// `pappardelle capacity`: what each brigade account has left, and the room it
-// gives each agent profile.
+// `pappardelle capacity`: what each brigade account has left, and the room
+// that gives each agent of its roster and each agent profile of the config.
 
 import {parseArgs} from 'node:util';
 import {openBrigade} from './brigade/cli.ts';
 import {capacityJson, formatCapacity} from './brigade/format.ts';
 import type {Brigade} from './brigade/port.ts';
-import {profileRooms} from './brigade/room.ts';
+import {profileRooms} from './brigade/profile-match.ts';
+import {agentRooms} from './brigade/room.ts';
 import {CAPACITY_HELP, CAPACITY_USAGE} from './cli-args.ts';
 import {
 	currentConfig,
@@ -64,7 +65,11 @@ export async function runCapacityCommand(
 	const outcome = await deps
 		.brigade(snapshot)
 		.capacity({refresh: options.refresh ?? false});
-	const report = {outcome, profiles: profileRooms(config, outcome)};
+	const report = {
+		outcome,
+		agents: outcome.kind === 'read' ? agentRooms(outcome.reading.agents) : [],
+		profiles: profileRooms(config, outcome),
+	};
 	deps.out(
 		options.json
 			? JSON.stringify(capacityJson(report, deps.now()), null, 2)

@@ -7,7 +7,8 @@ import type {
 	Limit,
 	Quota,
 } from './port.ts';
-import type {ProfileRoom, Room, UnknownRoom} from './room.ts';
+import type {ProfileRoom} from './profile-match.ts';
+import type {AgentRooms, Room, UnknownRoom} from './room.ts';
 
 const HOUR = 60;
 const DAY = 24 * HOUR;
@@ -43,13 +44,15 @@ const WHY_UNKNOWN: Record<UnknownRoom, string> = {
 	off: 'brigade is off',
 	'not-installed': "brigade wasn't found",
 	unreadable: "brigade can't be read",
-	'no-match': 'no brigade account matches it',
-	'no-agent': 'brigade has no agent of its brigade_agent name',
-	ambiguous: 'its brigade_agent runs on several accounts',
-	'no-model': 'it names no model, and some have less room',
-	'other-account': 'its own login or server, needs brigade_agent',
 	'not-read': 'its quotas were never read',
 	'no-window': 'no quota window read that covers it',
+	'unset-var': "the roster reads a variable that isn't set",
+	'unknown-state': "brigade gave a state Pappardelle doesn't know",
+	'no-match': 'brigade has no agent or account for its command',
+	'no-agent': "brigade's roster has no agent for its model",
+	ambiguous: 'its agent runs on several accounts',
+	'no-model': 'it names no model, and some have less room',
+	'other-account': "a login or server of its own, which brigade can't tell",
 };
 
 export function formatRoom(room: Room): string {
@@ -73,11 +76,12 @@ export function formatRoom(room: Room): string {
 
 export type CapacityReport = {
 	outcome: BrigadeOutcome<CapacityReading>;
+	agents: AgentRooms[];
 	profiles: ProfileRoom[];
 };
 
 export function formatCapacity(
-	{outcome, profiles}: CapacityReport,
+	{outcome, agents, profiles}: CapacityReport,
 	now: number,
 ): string {
 	const reading = outcome.kind === 'read' ? outcome.reading : undefined;
@@ -95,6 +99,10 @@ export function formatCapacity(
 					'',
 				]
 			: []),
+		...(agents.length > 0
+			? ["Agents of brigade's roster", ...agentLines(agents), '']
+			: []),
+		'Agent profiles of the config, with the agent each stands for',
 		...profileLines(profiles),
 	].join('\n');
 }
@@ -143,19 +151,44 @@ function formatLifts(lifts: Limit['lifts']): string {
 		case 'probe': {
 			return `brigade run ${lifts.run} is trying it`;
 		}
+
+		case 'unknown': {
+			return "with an end Pappardelle doesn't know";
+		}
 	}
 }
 
+function agentLines(agents: readonly AgentRooms[]): string[] {
+	return table(
+		agents.flatMap(({agent, agentClass, routes}) =>
+			routes.map(({account, model, room}) => [
+				agent,
+				agentClass ?? '-',
+				`${model} on ${account}`,
+				formatRoom(room),
+			]),
+		),
+	);
+}
+
 function profileLines(profiles: readonly ProfileRoom[]): string[] {
-	const widest = Math.max(...profiles.map(({profile}) => profile.length));
-	return profiles.map(({profile, account, model, room}) =>
-		[
-			profile.padEnd(widest),
+	return table(
+		profiles.map(({profile, agent, effort, account, room}) => [
+			profile,
+			agent === null ? '-' : [agent, effort].filter(Boolean).join(':'),
+			account === null ? '-' : `on ${account}`,
 			formatRoom(room),
-			...(account === null
-				? []
-				: [`(${model === null ? account : `${model} on ${account}`})`]),
-		].join('  '),
+		]),
+	);
+}
+
+/** Indented lines with every column but the last padded to its widest. */
+function table(rows: readonly string[][]): string[] {
+	const width = (column: number) =>
+		Math.max(...rows.map(row => row[column]!.length));
+	return rows.map(
+		row =>
+			`  ${row.map((cell, column) => (column === row.length - 1 ? cell : cell.padEnd(width(column)))).join('  ')}`,
 	);
 }
 
@@ -167,27 +200,37 @@ const minutesSince = (at: number, now: number): number =>
 
 /** The report as plain data, its times in ISO 8601 and the age of each reading in minutes. */
 export function capacityJson(
-	{outcome, profiles}: CapacityReport,
+	{outcome, agents, profiles}: CapacityReport,
 	now: number,
 ): unknown {
 	const reading = outcome.kind === 'read' ? outcome.reading : undefined;
 	return {
 		brigade: outcome.kind,
 		...(outcome.kind === 'unreadable' ? {reason: outcome.reason} : {}),
-		profiles: profiles.map(({quotas, room, ...profile}) => ({
-			...profile,
-			room: room.kind === 'limited' ? {...room, until: iso(room.until)} : room,
-			...readingJson(quotas, profile.quotasReadAt, now),
+		agents: agents.map(({routes, ...agent}) => ({
+			...agent,
+			routes: routes.map(route => withReading(route, now)),
 		})),
+		profiles: profiles.map(profile => withReading(profile, now)),
 		accounts: (reading?.accounts ?? []).map(({quotas, limits, ...account}) => ({
 			...account,
 			...readingJson(quotas, account.quotasReadAt, now),
 			limits: limits.map(({lifts, ...limit}) => ({
 				...limit,
-				lifts: lifts.kind === 'probe' ? lifts : {...lifts, at: iso(lifts.at)},
+				lifts: 'at' in lifts ? {...lifts, at: iso(lifts.at)} : lifts,
 			})),
 		})),
 		refreshFailures: reading?.refreshFailures ?? [],
+	};
+}
+
+function withReading<
+	Read extends {room: Room; quotas: Quota[]; quotasReadAt: number | null},
+>({room, quotas, quotasReadAt, ...rest}: Read, now: number) {
+	return {
+		...rest,
+		room: room.kind === 'limited' ? {...room, until: iso(room.until)} : room,
+		...readingJson(quotas, quotasReadAt, now),
 	};
 }
 
