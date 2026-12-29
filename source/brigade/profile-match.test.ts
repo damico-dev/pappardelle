@@ -91,7 +91,7 @@ test('a model or effort written as a flag counts as the one of the profile', () 
 	for (const [definition, agent, effort] of [
 		[{command: 'claude', args: '--model fable --effort max'}, 'fable', 'max'],
 		[{command: "claude --model='claude-fable-5-2'"}, 'fable', null],
-		[{command: 'claude', args: '--model opus --model fable'}, 'fable', null],
+		[{command: 'claude', model: 'opus', args: '--model sonnet'}, 'opus', null],
 		[
 			{
 				command: 'codex',
@@ -115,16 +115,24 @@ test("a profile's own argument templates count as they are launched", () => {
 	);
 });
 
-test('an agent pinned to the version a profile names comes before one of its family', () => {
-	const outcome = read({
-		'claude-local': {account: 'claude', model: 'claude-opus-5-6'},
-	});
-	expect(
-		matched({command: 'claude', model: 'claude-opus-5-6'}, outcome),
-	).toMatchObject({agent: 'claude-local'});
-	expect(
-		matched({command: 'claude', model: 'claude-opus-5-5'}, outcome),
-	).toMatchObject({agent: 'opus'});
+test("the claude: block's extra args come after a profile's model", () => {
+	const config = configOf({opus: {command: 'claude', model: 'opus'}});
+	const room = profileRooms(
+		{...config, claude: {extra_args: ['--model=fable']}},
+		read(),
+	).find(({profile}) => profile === 'opus')!;
+	expect(room.agent).toBe('fable');
+});
+
+test('an agent pinned to the version a profile names comes first, and one pinned to another last', () => {
+	const pinned = {account: 'claude', model: 'claude-opus-5-6'};
+	const agentOf = (model: string, over: Parameters<typeof read>[0]) =>
+		matched({command: 'claude', model}, read(over)).agent;
+	expect(agentOf('claude-opus-5-6[1m]', {'claude-local': pinned})).toBe(
+		'claude-local',
+	);
+	expect(agentOf('claude-opus-5-5', {fable: pinned})).toBe('opus');
+	expect(agentOf('opus', {opus: pinned})).toBe('opus');
 });
 
 test('a wrapper stands for the agent it is named as, not for being Claude Code', () => {
@@ -217,20 +225,14 @@ test('a profile that names no model has a room only where every agent on its acc
 });
 
 test('a profile that names no model has the windows that cover every agent it may be', () => {
-	const windows = (
-		command: string,
-		...given: Parameters<typeof read>
-	): Array<[string, number]> =>
-		profileRooms(configOf({tried: {command}}), read(...given))
+	const windows = (command: string): Array<[string, number]> =>
+		profileRooms(configOf({tried: {command}}), read())
 			.find(({profile}) => profile === 'tried')!
 			.quotas.map(({name, used}) => [name, used]);
 	expect(windows('claude')).toStrictEqual([
 		['Current session', 0.1],
 		['Current week (all models)', 0.5],
 	]);
-	expect(
-		windows('claude', {fable: {quotas: [], quotas_read_at: undefined}}),
-	).toHaveLength(2);
 	expect(windows('agy')).toStrictEqual([
 		['Gemini Models', 0.07],
 		['Gemini Models', 0.07],

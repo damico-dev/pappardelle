@@ -78,17 +78,20 @@ function roomOfMatch(
 		}
 
 		case 'any-agent': {
-			// One account, so one reading. A route no current window covers lacks it.
-			const {account, quotas, quotasReadAt} =
-				match.routes.find(route => route.quotasReadAt !== null) ??
-				match.routes[0]!;
+			const [{account, quotas, quotasReadAt}, ...others] = match.routes as [
+				BrigadeRoute,
+				...BrigadeRoute[],
+			];
 			return {
 				account,
 				room: roomOnAny(match.routes),
-				quotas: quotas.filter(
-					({models}) =>
-						models === null ||
-						match.routes.every(({model}) => models.includes(model)),
+				quotas: quotas.filter(({name, windowMinutes}) =>
+					others.every(route =>
+						route.quotas.some(
+							other =>
+								other.name === name && other.windowMinutes === windowMinutes,
+						),
+					),
 				),
 				quotasReadAt,
 			};
@@ -147,9 +150,12 @@ export function matchProfile(
 	if (model === '')
 		return {kind: 'any-agent', routes: own.map(({route}) => route)};
 	const family = modelFamily(command, model);
-	// An agent the user pinned to the same version comes before its family's.
+	const running = (wanted: string) =>
+		own.find(({route}) => route.model === wanted);
+	// An agent the user pinned to the same version comes before the family's own, and that before one pinned to another version.
 	const run =
-		own.find(({route}) => route.model === model) ??
+		running(model.replace(CONTEXT_SUFFIX, '')) ??
+		running(family) ??
 		own.find(({route}) => modelFamily(command, route.model) === family);
 	return run
 		? {kind: 'agent', agent: run.agent, effort, routes: [run.route]}
@@ -172,7 +178,10 @@ function roomOnAny(routes: readonly BrigadeRoute[]): Room {
 	};
 }
 
-const MODEL_FLAG = /(?:^|\s)(?:--model|-m)(?:\s+|=)['"]?([^\s'"]+)/g;
+/** Claude Code's `[1m]`. */
+const CONTEXT_SUFFIX = /\[.*]$/;
+
+const MODEL_FLAG = /(?:^|[\s'"])(?:--model|-m)(?:\s+|=)['"]?([^\s'"]+)/g;
 const EFFORT_FLAG =
 	/(?:^|[\s'"])(?:--effort|model_reasoning_effort)(?:\s+|=)['"]?([a-z]+)/g;
 
@@ -234,7 +243,7 @@ function movesAccount(profile: ResolvedAgentProfile): boolean {
 function modelFamily(harness: string, model: string): string {
 	switch (harness) {
 		case 'claude': {
-			const id = model.replace(/\[.*]$/, '');
+			const id = model.replace(CONTEXT_SUFFIX, '');
 			return /^claude-(?:\d+-)*([a-z]+)/.exec(id)?.[1] ?? id;
 		}
 
