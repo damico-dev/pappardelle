@@ -791,12 +791,9 @@ function startOnConfig(
 				...start,
 				profile: {...profile, resumeArgs: undefined},
 				sessionId: undefined,
-				warnings:
-					sessionId === undefined
-						? []
-						: [
-								`${profile.name} last ran on brigade's account ${before.account}, where the config's own "${profile.name}" doesn't run, so its conversation won't resume`,
-							],
+				warnings: [
+					`${profile.name} last ran on brigade's account ${before.account}, where the config's own "${profile.name}" doesn't run, so its conversation won't resume`,
+				],
 			};
 }
 
