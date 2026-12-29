@@ -127,6 +127,32 @@ test('an agent whose last turn failed hands the error over, unless its limit was
 	).toEqual({kind: 'usage-limit', resetsAt: null});
 });
 
+test('a permission prompt read only from the screen is handed over with its command', () => {
+	const {stopped} = oldAgent({
+		kind: 'report',
+		report: {
+			...reportOf('STA-1', '', 'permission'),
+			prompt: {
+				kind: 'approval',
+				source: {kind: 'screen', because: 'no daemon'},
+				tool: 'Bash',
+				subagent: null,
+				description: '',
+				action: {
+					kind: 'command',
+					command: 'rm -rf dist',
+					cwd: null,
+					joined: null,
+				},
+			},
+		},
+	});
+	expect(stopped).toMatchObject({
+		kind: 'permission',
+		request: expect.stringContaining('rm -rf dist'),
+	});
+});
+
 test('a refused switch says why and starts nothing', async () => {
 	const {ask, started, daos} = await space({state: 'working'});
 	for (const [request, reason] of [

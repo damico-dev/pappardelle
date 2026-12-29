@@ -78,7 +78,7 @@ import {
 	type Stations,
 } from './station.ts';
 import {draftIn} from './agent-screen.ts';
-import {describeJob, formatPrompt} from './supervise-format.ts';
+import {describeJob, formatWholePrompt} from './supervise-format.ts';
 import {pathSegment} from './program-status-monitor.ts';
 import {DEFAULT_REPO_STATE_ROOT} from './tui-marker.ts';
 import {getWorktreePath} from './tmux.ts';
@@ -373,7 +373,7 @@ function stoppedAt(read: AgentStateRead): StoppedAt {
 			return {
 				kind: 'permission',
 				request: prompt
-					? formatPrompt(prompt).join('\n')
+					? formatWholePrompt(prompt).join('\n')
 					: 'a call that could not be read',
 			};
 		}

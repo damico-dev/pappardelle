@@ -202,9 +202,14 @@ function actionLines(action: ApprovalAction): string[] {
  * What the agent's own record says its prompt asks. The screen's reading is
  * already shown above it, so of that only where it came from.
  */
-export function formatPrompt(prompt: PendingPrompt): string[] {
+export const formatPrompt = (prompt: PendingPrompt): string[] =>
+	prompt.source.kind === 'screen'
+		? [sourceLine(prompt.source)]
+		: formatWholePrompt(prompt);
+
+/** What a prompt asks and where that was read, for a reader without the screen. */
+export function formatWholePrompt(prompt: PendingPrompt): string[] {
 	const lines = [sourceLine(prompt.source)];
-	if (prompt.source.kind === 'screen') return lines;
 	switch (prompt.kind) {
 		case 'approval': {
 			lines.push(

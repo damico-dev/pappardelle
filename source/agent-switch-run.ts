@@ -18,9 +18,8 @@ import {draftIn} from './agent-screen.ts';
 import {isEndedAgentState, type AgentStateRead} from './agent-state.ts';
 import type {EnsureOutcome, KillOutcome} from './backend-port.ts';
 import type {StoppedAt} from './handoff.ts';
-import {unwrapped} from './pending-prompt.ts';
+import {asks} from './pending-prompt.ts';
 import {FROM_PAPPARDELLE} from './question-relays.ts';
-import {formatPrompt} from './supervise-format.ts';
 
 /** What only the running old agent could tell. */
 export type OldAgent = {
@@ -104,7 +103,7 @@ function askedIn(read: AgentStateRead): string | null {
 	if (read.kind !== 'report') return null;
 	const {state, prompt} = read.report;
 	if (state !== 'permission' && state !== 'question') return null;
-	return state + (prompt ? unwrapped(formatPrompt(prompt).join('')) : '');
+	return state + (prompt ? asks(prompt) : '');
 }
 
 /** Whether the agent stands at a prompt that `before` didn't show. */

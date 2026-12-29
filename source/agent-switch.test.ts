@@ -4,6 +4,7 @@ import {testState} from '../test/helpers/state.ts';
 import {unreachable} from '../test/helpers/unreachable.ts';
 import {withSwitchHold} from './agent-switch-hold.ts';
 import type {AgentState} from './agent-state.ts';
+import type {PendingPrompt} from './pending-prompt.ts';
 import type {
 	EnsureOutcome,
 	StartPolicy,
@@ -156,6 +157,7 @@ class World {
 	open = true;
 	agent: {start: SwitchStart; at: number} | null = null;
 	oldState: AgentState = 'idle';
+	oldPrompt: PendingPrompt | null = null;
 	readonly starts: SwitchStart[] = [];
 	readonly handoffs: StartAttempt[] = [];
 	readonly reminders: number[] = [];
@@ -208,7 +210,10 @@ class World {
 								this,
 							);
 				if (pending) await pending;
-				return {kind: 'report', report: reportOf('STA-1', '', state)};
+				return {
+					kind: 'report',
+					report: {...reportOf('STA-1', '', state), prompt: this.oldPrompt},
+				};
 			},
 			describeOld: () => this.old,
 			withLimit: async read => read,
@@ -299,10 +304,32 @@ test('an agent that goes on while its limit is looked up is not ended, at a prom
 	}
 });
 
-test('an agent at a prompt since before the switch is switched', async () => {
-	const world = new World({sol: accepts});
-	world.oldState = 'question';
-	expect(await world.run(row())).toEqual({kind: 'taken-up'});
+test('an agent at a prompt since before the switch is switched, and one at another prompt is not', async () => {
+	const asking = (command: string): PendingPrompt => ({
+		kind: 'approval',
+		source: {kind: 'screen', because: 'no daemon'},
+		tool: 'Bash',
+		subagent: null,
+		description: '',
+		action: {kind: 'command', command, cwd: null, joined: null},
+	});
+	for (const [next, kind] of [
+		['rm -rf dist', 'taken-up'],
+		['rm -rf src', 'nothing-changed'],
+	] as const) {
+		const world: World = new World(
+			{sol: accepts},
+			{
+				async withLimit(read) {
+					world.oldPrompt = asking(next);
+					return read;
+				},
+			},
+		);
+		world.oldState = 'permission';
+		world.oldPrompt = asking('rm -rf dist');
+		expect(await world.run(row())).toMatchObject({kind});
+	}
 });
 
 test('an agent interrupted after its limit was looked up comes back told so, not as limited', async () => {
