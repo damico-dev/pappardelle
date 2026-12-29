@@ -142,6 +142,13 @@ export function formatCapacity(
 export const clipEnd = (text: string, width: number): string =>
 	text.length <= width ? text : `${text.slice(0, width - 1)}…`;
 
+/** Two accounts of one harness often differ only at the end. */
+export function clipMiddle(text: string, width: number): string {
+	if (text.length <= width) return text;
+	const end = Math.floor((width - 1) / 2);
+	return `${text.slice(0, width - 1 - end)}…${text.slice(text.length - end)}`;
+}
+
 export const oneLine = (text: string): string =>
 	text.replaceAll(/\s+/g, ' ').trim();
 

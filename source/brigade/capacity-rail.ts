@@ -10,6 +10,7 @@ import {
 import type {Capacity} from './capacity-feed.ts';
 import {
 	clipEnd,
+	clipMiddle,
 	formatShare,
 	formatSpan,
 	shortReset,
@@ -159,13 +160,6 @@ function windowTexts(
 		!isUnnamed,
 		0,
 	);
-}
-
-/** Two accounts of one harness often differ only at the end. */
-function clipMiddle(text: string, width: number): string {
-	if (text.length <= width) return text;
-	const end = Math.floor((width - 1) / 2);
-	return `${text.slice(0, width - 1 - end)}…${text.slice(text.length - end)}`;
 }
 
 function cellsOf(

@@ -98,6 +98,19 @@ test('a long quota name leaves the shares and reset times whole', () => {
 	}
 });
 
+test('a long account name leaves how long each run has been going', () => {
+	const runs = [run({account: 'claude-personal-account'}), run({})];
+	const lines = drawn(capacityOf(REPORTS.free, {runs}), 40).filter(line =>
+		line.startsWith('  sol-000001'),
+	);
+	expect(lines).toHaveLength(2);
+	for (const line of lines) {
+		expect(line).toContain('running 4m');
+		expect(line.trimEnd().length).toBeLessThanOrEqual(40);
+	}
+	expect(lines[0]).toMatch(/cl.*….*nt/);
+});
+
 test('a wrapped directory keeps its spaces', () => {
 	const cwd = '/dev/workspace with spaces /suffix/project';
 	const lines = drawn(capacityOf(REPORTS.free, {runs: [run({cwd})]}), 36);

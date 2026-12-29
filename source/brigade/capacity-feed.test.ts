@@ -23,7 +23,9 @@ import {
 const MINUTE = 60_000;
 const NOW = READ_AT * 1000 + MINUTE;
 
-function manualClock(): Clock & {pass(ms: number): void} {
+type ManualClock = Clock & {pass(ms: number): void; tick(): void};
+
+function manualClock(): ManualClock {
 	let now = NOW;
 	const timers = new Set<{ms: number; run: () => void; next: number}>();
 	return {
@@ -44,7 +46,25 @@ function manualClock(): Clock & {pass(ms: number): void} {
 				timer.run();
 			}
 		},
+		/** Runs every timer, with the time as it is. */
+		tick() {
+			for (const {run} of timers) run();
+		},
 	};
+}
+
+/** Lets `ms` pass. The feed skips a tick while it is busy, so the timer goes on until `check` holds. */
+async function passUntil(
+	clocks: ManualClock[],
+	ms: number,
+	check: () => boolean,
+) {
+	for (const clock of clocks) clock.pass(ms);
+	await until(() => {
+		if (check()) return true;
+		for (const clock of clocks) clock.tick();
+		return false;
+	});
 }
 
 const SWITCHED_OFF = {project: 'version: 1\nprofiles: {}'};
@@ -156,16 +176,22 @@ test('a read that fails keeps the last reading and says why, until one does well
 	const {accounts} = on(feed.current());
 
 	fakeBrigadeIn(fake.bin, {body: 'echo broken >&2; exit 1'});
-	clock.pass(FEED_READ_EVERY_MS);
-	await until(() => on(feed.current()).problems.accounts !== undefined);
+	await passUntil(
+		[clock],
+		FEED_READ_EVERY_MS,
+		() => on(feed.current()).problems.accounts !== undefined,
+	);
 	expect(on(feed.current())).toMatchObject({
 		accounts,
 		problems: {accounts: 'brigade capacity --json: broken'},
 	});
 
 	fakeBrigadeIn(fake.bin);
-	clock.pass(FEED_READ_EVERY_MS);
-	await until(() => on(feed.current()).problems.accounts === undefined);
+	await passUntil(
+		[clock],
+		FEED_READ_EVERY_MS,
+		() => on(feed.current()).problems.accounts === undefined,
+	);
 });
 
 test('a refresh that does well ends what an earlier read failed on', async () => {
@@ -182,21 +208,26 @@ test('quotas are refreshed once they are 10 minutes old, and an account that sta
 	const opened = await openFeed(fake);
 	const {clock} = opened;
 	await untilRead(opened);
-	clock.pass(FEED_READ_EVERY_MS);
-	await until(() => reads(fake) === 2);
+	await passUntil([clock], FEED_READ_EVERY_MS, () => reads(fake) === 2);
 	await Bun.sleep(50);
 	expect(refreshes(fake)).toBe(0);
 
-	clock.pass(FEED_REFRESH_EVERY_MS);
-	await until(() => refreshes(fake) === 1);
+	await passUntil([clock], FEED_REFRESH_EVERY_MS, () => refreshes(fake) === 1);
 	await until(() => !on(opened.feed.current()).refreshing);
-	clock.pass(FEED_REFRESH_EVERY_MS / 2);
-	await until(() => reads(fake) === 4);
+	const before = reads(fake);
+	await passUntil(
+		[clock],
+		FEED_REFRESH_EVERY_MS / 2,
+		() => reads(fake) > before,
+	);
 	await Bun.sleep(50);
 	expect(refreshes(fake)).toBe(1);
 
-	clock.pass(FEED_REFRESH_EVERY_MS / 2 + 1);
-	await until(() => refreshes(fake) === 2);
+	await passUntil(
+		[clock],
+		FEED_REFRESH_EVERY_MS / 2 + 1,
+		() => refreshes(fake) === 2,
+	);
 });
 
 test('of several TUIs one refreshes', async () => {
@@ -209,10 +240,13 @@ cat "$(dirname "$0")/brigade-$1.json"`,
 	const second = await openFeed(fake, {stampFile: first.stampFile});
 	const feeds = [first, second];
 	await Promise.all(feeds.map(async opened => untilRead(opened)));
-	await until(() => fs.existsSync(first.stampFile));
+	await until(() => refreshes(fake) === 1);
 	await until(() => feeds.every(({feed}) => !on(feed.current()).refreshing));
-	for (const {clock} of feeds) clock.pass(FEED_READ_EVERY_MS);
-	await until(() => reads(fake) === 4);
+	await passUntil(
+		feeds.map(({clock}) => clock),
+		FEED_READ_EVERY_MS,
+		() => reads(fake) >= 4,
+	);
 	await Bun.sleep(100);
 	expect(refreshes(fake)).toBe(1);
 });
@@ -288,8 +322,7 @@ cat "$(dirname "$0")/brigade-$1.json"`,
 	await until(() => problem() !== undefined);
 	expect(problem()).toContain('no network');
 
-	clock.pass(FEED_READ_EVERY_MS);
-	await until(() => reads(fake) === 2);
+	await passUntil([clock], FEED_READ_EVERY_MS, () => reads(fake) === 2);
 	await Bun.sleep(50);
 	expect(problem()).toContain('no network');
 	expect(reads(fake)).toBe(2);
@@ -309,8 +342,7 @@ cat "$(dirname "$0")/brigade-$1.json"`,
 			),
 		},
 	});
-	clock.pass(FEED_READ_EVERY_MS);
-	await until(() => problem() === undefined);
+	await passUntil([clock], FEED_READ_EVERY_MS, () => problem() === undefined);
 });
 
 test('what a refresh could not read is kept until the account is read', async () => {
@@ -324,16 +356,18 @@ test('what a refresh could not read is kept until the account is read', async ()
 	});
 	await feed.refresh();
 	fakeBrigadeIn(fake.bin);
-	clock.pass(FEED_READ_EVERY_MS);
-	await until(() => reads(fake) === 2);
+	await passUntil([clock], FEED_READ_EVERY_MS, () => reads(fake) === 2);
 	await Bun.sleep(50);
 	expect(on(feed.current()).refreshFailures).toStrictEqual([
 		{account: 'agy', message: 'timed out'},
 	]);
 
 	fakeBrigadeIn(fake.bin, {capacity: reportReadAt(READ_AT + 30)});
-	clock.pass(FEED_READ_EVERY_MS);
-	await until(() => on(feed.current()).refreshFailures.length === 0);
+	await passUntil(
+		[clock],
+		FEED_READ_EVERY_MS,
+		() => on(feed.current()).refreshFailures.length === 0,
+	);
 });
 
 test('a brigade that hangs holds up one call, and is ended with the feed', async () => {

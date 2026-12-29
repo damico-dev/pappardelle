@@ -12,6 +12,7 @@ import type {Capacity, PlacedRun} from './capacity-feed.ts';
 import type {CapacityText} from './capacity-rail.ts';
 import {
 	clipEnd,
+	clipMiddle,
 	formatLifts,
 	formatShare,
 	formatSpan,
@@ -294,15 +295,24 @@ function runLines(
 		home,
 	}: Drawn & {spaceName: (key: string) => string; home: string},
 ): CapacityLine[] {
-	const about = table(
-		runs.map(({id, account, state, startedAt}) => [
-			id,
-			account,
-			`${state} ${formatSpan(now - startedAt)}`,
-			'',
-		]),
-	);
-	const aboutWidth = Math.max(...about.map(({length}) => length));
+	const aboutRuns = (accountWidth: number) =>
+		table(
+			runs.map(({id, account, state, startedAt}) => [
+				id,
+				clipMiddle(account, accountWidth),
+				`${state} ${formatSpan(now - startedAt)}`,
+				'',
+			]),
+		);
+	const widest = (texts: string[]) =>
+		Math.max(...texts.map(({length}) => length));
+	const accountWidth = widest(runs.map(({account}) => account));
+	const whole = aboutRuns(accountWidth);
+	const tooWide = 2 + widest(whole) - width;
+	// The account gives way to how long a run has been going.
+	const about =
+		tooWide > 0 ? aboutRuns(Math.max(1, accountWidth - tooWide)) : whole;
+	const aboutWidth = widest(about);
 	const placeOf = ({space, startedIn, cwd}: PlacedRun): CapacityText =>
 		space === null
 			? {text: collapseHome(startedIn ?? cwd, home), tone: 'dim'}
