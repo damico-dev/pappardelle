@@ -142,6 +142,17 @@ test('a layer created after the watch started is found by the poll', async () =>
 	expect(changes()).toBe(2);
 });
 
+test('a file made executable, which keeps its size and time, is found by the poll', async () => {
+	const dir = watchedDir();
+	const file = path.join(dir, 'brigade');
+	fs.writeFileSync(file, '', {mode: 0o644});
+	const {fake, changes} = await started(() => [file]);
+	fs.chmodSync(file, 0o755);
+	fake.poll();
+	await settle(() => changes() > 1);
+	expect(changes()).toBe(2);
+});
+
 test('a worktree layer that appears in front of the main checkout one is reported', async () => {
 	const worktree = watchedDir();
 	const main = watchedDir();

@@ -94,6 +94,7 @@ const held = z.object({limit: limit.optional()});
 const account = z
 	.object({
 		account: z.string(),
+		state: z.string(),
 		agents: z.array(held),
 		limit: limit.optional(),
 		other_limits: z.array(held).default([]),
@@ -116,6 +117,7 @@ const account = z
 			quotas: given.quotas,
 			quotasReadAt: given.quotas_read_at ?? null,
 			limits: [...limits.values()],
+			everyModelLimited: given.state === 'every_model_limited',
 			serving: given.serving,
 			running: given.running,
 			waiting: given.waiting,

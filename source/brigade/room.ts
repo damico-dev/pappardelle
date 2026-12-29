@@ -104,7 +104,7 @@ export function profileRooms(
 
 		const covers = (covered: string) =>
 			match.harness === 'agy'
-				? isAgyModel(covered, model)
+				? coversAgyModel(covered, model)
 				: modelFamily(match.harness, covered) === model;
 		const quotas = account.quotas.filter(
 			({models}) => models?.some(covered => covers(covered)) ?? true,
@@ -249,18 +249,14 @@ function modelFamily(harness: string, model: string): string {
 }
 
 /**
- * Whether agy's name for a model is the id `model`, by brigade's own rule: an
- * agy model no brigade agent runs keeps agy's name, `claude-opus-5.5` for
- * `claude-opus-5-5` and `gemini-neon` for `gemini-4-neon`.
+ * Whether agy's name for a model covers the id `model`, by brigade's own rule:
+ * the name's words are in the id in order. An agy model no brigade agent runs
+ * keeps agy's name, `claude-opus-5.5` for `claude-opus-5-5` and
+ * `gemini-neon` for `gemini-4-neon`.
  */
-function isAgyModel(named: string, model: string): boolean {
-	const words = modelFamily('agy', named).split(/[-._ ]/);
-	const leftOver = model.split(/[-._ ]/).filter(word => {
-		if (word !== words[0]) return true;
-		words.shift();
-		return false;
-	});
-	return words.length === 0 && leftOver.every(word => /^\d+$/.test(word));
+function coversAgyModel(named: string, model: string): boolean {
+	const ids = model.split(/[-._ ]/).values();
+	return named.split(/[-._ ]/).every(word => ids.some(id => id === word));
 }
 
 /** For a profile that names no model: brigade can't tell which the harness starts on. */
@@ -277,7 +273,7 @@ function roomOfAnyModel(account: BrigadeAccount): {
 	);
 	return {
 		room:
-			worst.kind === 'free'
+			worst.kind === 'free' || account.everyModelLimited
 				? worst
 				: worst.kind === shared.kind
 					? shared

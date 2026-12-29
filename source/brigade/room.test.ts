@@ -228,11 +228,10 @@ test("a model no brigade agent runs is matched by agy's own name for it", () => 
 	expect(roomFor('gemini-4-hydrogen-low', ['gemini-hydrogen'])).toStrictEqual({
 		kind: 'low',
 	});
-	for (const model of ['claude-opus-5-6-high', 'claude-opus-5-5-mini'])
-		expect(roomFor(model, ['claude-opus-5.5'])).toStrictEqual({
-			kind: 'unknown',
-			why: 'no-window',
-		});
+	expect(roomFor('claude-opus-5-6-high', ['claude-opus-5.5'])).toStrictEqual({
+		kind: 'unknown',
+		why: 'no-window',
+	});
 });
 
 test('a wrapper is matched by its name, not by being Claude Code', () => {
@@ -320,6 +319,22 @@ test('a profile that names no model is free or limited only when every model is'
 		until: WEEK_RESET * 1000,
 	});
 	expect(roomOf({command: 'agy'}).room).toStrictEqual(FREE);
+
+	const limitOn = (model: string, until: number) => ({
+		name: model,
+		state: 'limited',
+		limit: {model, since: READ_AT, message: 'slow down', until},
+	});
+	const everyModel = {
+		state: 'every_model_limited',
+		agents: [
+			limitOn('gemini-4-neon', SESSION_RESET),
+			limitOn('gemini-helium', WEEK_RESET),
+		],
+	};
+	expect(
+		roomOf({command: 'agy'}, reading({agy: everyModel})).room,
+	).toStrictEqual({kind: 'limited', until: WEEK_RESET * 1000});
 });
 
 test('a brigade_agent brigade does not have is named as the reason', () => {

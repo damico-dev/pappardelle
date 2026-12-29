@@ -95,13 +95,9 @@ test('installing brigade clears its config error, and removing it keeps the last
 	};
 	repository.watch();
 	teardown(() => repository.close());
-	// A download is no program until it is made executable, which leaves its
-	// size and modification time as they were.
-	const installed = install('brigade');
-	fs.chmodSync(installed, 0o644);
-	poll();
+	let installed = '';
 	await changed(() => {
-		fs.chmodSync(installed, 0o755);
+		installed = install('brigade');
 	});
 	expect(errors()).toBe('valid');
 

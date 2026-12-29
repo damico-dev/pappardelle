@@ -23,8 +23,12 @@ const pathDirs = (env: LookupEnv): string[] =>
  * own directories.
  */
 export function brigadeCandidates(env: LookupEnv): string[] {
-	// Empty counts as unset, as the XDG spec has it.
-	const given = (name: string) => (env[name] === '' ? undefined : env[name]);
+	// Empty or relative counts as unset, as the XDG spec has it.
+	const given = (name: string) => {
+		const dir = env[name];
+		return dir !== undefined && path.isAbsolute(dir) ? dir : undefined;
+	};
+
 	const home = given('HOME') ?? homedir();
 	const miseData =
 		given('MISE_DATA_DIR') ??

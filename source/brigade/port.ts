@@ -36,6 +36,8 @@ export type BrigadeAccount = {
 	quotasReadAt: number | null;
 	/** The limits in effect, on the account or on one of its models. */
 	limits: Limit[];
+	/** Each of its models is held by a limit of its own, not the account's. */
+	everyModelLimited: boolean;
 	/** The models its own server has loaded, for an account on a local one. */
 	serving: string[];
 	running: number;
