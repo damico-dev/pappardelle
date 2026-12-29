@@ -621,6 +621,20 @@ test('the note leads with, and asks for the details of, only the spaces waiting 
 	expect(cursorIn(note)).toEqual({'STE-59': 'working', 'STE-62': 'working'});
 });
 
+test('the note says when a usage limit resets, where that is known', () => {
+	const limited = (resetText: string) => ({
+		key: 'STE-60',
+		state: 'usage_limit' as const,
+		usageLimit: {resetText, resetAt: null, passed: false},
+	});
+	expect(wakeNote([limited('Mon Dec 28 15:45')], {})).toStartWith(
+		'[from pappardelle] STE-60 usage_limit (resets Mon Dec 28 15:45). Call space_watch',
+	);
+	expect(wakeNote([limited('')], {})).toStartWith(
+		'[from pappardelle] STE-60 usage_limit. Call space_watch',
+	);
+});
+
 test('a note of spaces that only went idle or closed asks for nothing', () => {
 	expect(
 		wakeNote(

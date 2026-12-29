@@ -23,7 +23,7 @@ export type SwitchOutcome =
 			kind: 'went-back';
 			reason: string;
 			/** It had stopped at its usage limit, and nothing sends it on when that resets. */
-			atLimit?: true;
+			atLimit?: {resetsAt: string | null};
 			/** What was in its input box, which its new session starts without. */
 			unsent?: string;
 	  }
@@ -315,7 +315,7 @@ export function describeOutcome(
 				`${key} is back on ${was}: ${now} did not take over, since ${outcome.reason}`,
 				...(outcome.atLimit
 					? [
-							`${was} had stopped at its usage limit and no after_limit job is set, so it does not go on by itself when the limit resets`,
+							`${was} had stopped at its usage limit, which resets ${outcome.atLimit.resetsAt ?? 'at an unknown time'}. It reads as idle now and no after_limit job is set, so it goes on only when it is told to, or with a job set for a time`,
 						]
 					: []),
 				...(outcome.unsent === undefined

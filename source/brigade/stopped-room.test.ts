@@ -6,6 +6,7 @@ import {
 } from '../../test/helpers/brigade-reports.ts';
 import {testConfig} from '../../test/helpers/config-fixtures.ts';
 import {getNamedAgentProfile} from '../config.ts';
+import type {Brigade} from './port.ts';
 import {agentsReport} from './schema.ts';
 import {roomSince, stoppedRooms, type RoomRefresh} from './stopped-room.ts';
 
@@ -23,16 +24,19 @@ const profile = getNamedAgentProfile(
 /** brigade with `last` as its reading until it is refreshed. */
 function brigade(last: Record<string, unknown>, fresh = last) {
 	const asked: boolean[] = [];
+	let refreshed = false;
 	return {
 		asked,
 		async capacity({refresh = false} = {}) {
 			asked.push(refresh);
+			refreshed ||= refresh;
 			return {
 				kind: 'read' as const,
 				reading: {
 					accounts: [],
-					agents: agentsReport.parse(agentsJson({opus: refresh ? fresh : last}))
-						.agents,
+					agents: agentsReport.parse(
+						agentsJson({opus: refreshed ? fresh : last}),
+					).agents,
 					refreshFailures: [],
 				},
 			};
@@ -43,7 +47,7 @@ function brigade(last: Record<string, unknown>, fresh = last) {
 const STOPPED = (READ_AT + 60) * 1000;
 
 /** Asks about a stop on a clock that `later` moves. */
-function asking(fake: ReturnType<typeof brigade>) {
+function asking(fake: Pick<Brigade, 'capacity'>) {
 	let ms = STOPPED;
 	const rooms = stoppedRooms(() => new Date(ms));
 	return {
@@ -73,7 +77,7 @@ test('who waits has the quotas read again, once for every space that stopped', a
 	).toEqual([HELD, HELD, HELD]);
 	expect(fake.asked).toEqual([false, true]);
 	expect(await ask('none')).toEqual(HELD);
-	expect(fake.asked).toEqual([false, true]);
+	expect(fake.asked.filter(Boolean)).toHaveLength(1);
 });
 
 test('a loop is not held up by a refresh, and reads what it found the next time', async () => {
@@ -82,14 +86,10 @@ test('a loop is not held up by a refresh, and reads what it found the next time'
 	const held = new Promise<void>(resolve => {
 		finish = resolve;
 	});
-	let read = false;
 	const {ask} = asking({
-		...fake,
-		async capacity({refresh = false} = {}) {
-			if (refresh) await held;
-			const outcome = await fake.capacity({refresh: refresh || read});
-			read ||= refresh;
-			return outcome;
+		async capacity(options) {
+			if (options?.refresh) await held;
+			return fake.capacity(options);
 		},
 	});
 	expect(await ask('behind')).toEqual(NOT_READ);
@@ -106,7 +106,40 @@ test('a refresh that could not read the account is tried again, not at every ask
 	await Bun.sleep(0);
 	expect(await ask('behind')).toEqual(NOT_READ);
 	expect(refreshes()).toBe(1);
+	expect(await ask('wait')).toEqual(NOT_READ);
+	expect(refreshes()).toBe(1);
 	later(60);
 	expect(await ask('behind')).toEqual(NOT_READ);
 	expect(refreshes()).toBe(2);
+});
+
+test('a limit brigade held before the stop outlives a refresh that fails', async () => {
+	const fake = brigade(LIMITED);
+	const {ask} = asking({
+		...fake,
+		capacity: async ({refresh = false} = {}) =>
+			refresh
+				? {kind: 'unreadable' as const, reason: 'timed out'}
+				: fake.capacity(),
+	});
+	expect(await ask('wait')).toEqual(HELD);
+});
+
+test('a limit that lifts, and brigade turned on, are seen by a loop that asked before', async () => {
+	let answer: 'off' | 'limited' | 'free' = 'off';
+	const read = {
+		limited: brigade({...LIMITED, quotas_read_at: READ_AT + 90}),
+		free: brigade({quotas_read_at: READ_AT + 90}),
+	};
+	const {ask, later} = asking({
+		capacity: async () =>
+			answer === 'off' ? {kind: 'off' as const} : read[answer].capacity(),
+	});
+	expect(await ask('behind')).toEqual({kind: 'unknown', why: 'off'});
+	answer = 'limited';
+	later(10);
+	expect(await ask('behind')).toEqual(HELD);
+	answer = 'free';
+	later(10);
+	expect(await ask('behind')).toEqual({kind: 'free'});
 });

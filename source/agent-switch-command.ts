@@ -615,12 +615,11 @@ async function runDeps(
 			}
 		},
 		readState: async () => deps.readState(key),
-		describeOld: async read =>
-			oldAgent(
-				read.kind === 'report'
-					? {kind: 'report', report: await deps.withLimit(read.report)}
-					: read,
-			),
+		describeOld: oldAgent,
+		withLimit: async read =>
+			read.kind === 'report'
+				? {kind: 'report', report: await deps.withLimit(read.report)}
+				: read,
 		goesOnAfterLimit: () => limitJobs().length > 0,
 		async writeHandoff(stints, old, attempt) {
 			await saveHandoff(

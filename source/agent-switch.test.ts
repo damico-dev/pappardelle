@@ -210,7 +210,8 @@ class World {
 				if (pending) await pending;
 				return {kind: 'report', report: reportOf('STA-1', '', state)};
 			},
-			describeOld: async () => this.old,
+			describeOld: () => this.old,
+			withLimit: async read => read,
 			writeHandoff: async (_stints, _old, attempt) => {
 				this.handoffs.push(attempt);
 			},
@@ -281,19 +282,53 @@ test('a space closed before its new agent took the handoff up opens on the old o
 	expect(world.restored).toBe(1);
 });
 
-test('an agent that starts a turn while its limit is looked up is not ended', async () => {
+test('an agent that goes on while its limit is looked up is not ended, at a prompt or not', async () => {
+	for (const state of ['working', 'permission', 'question'] as const) {
+		const world: World = new World(
+			{sol: accepts},
+			{
+				async withLimit(read) {
+					world.oldState = state;
+					return read;
+				},
+			},
+		);
+		expect(await world.run(row())).toMatchObject({kind: 'nothing-changed'});
+		expect(world.agent?.start.agentProfile).toBe('old');
+		expect(world.starts).toEqual([]);
+	}
+});
+
+test('an agent at a prompt since before the switch is switched', async () => {
+	const world = new World({sol: accepts});
+	world.oldState = 'question';
+	expect(await world.run(row())).toEqual({kind: 'taken-up'});
+});
+
+test('an agent interrupted after its limit was looked up comes back told so, not as limited', async () => {
+	const limited: OldAgent = {
+		stopped: {kind: 'usage-limit', resetsAt: null},
+		draft: null,
+		queued: [],
+	};
 	const world: World = new World(
-		{sol: accepts},
+		{sol: () => 'exited', opus: idle},
 		{
-			async describeOld() {
+			describeOld: read =>
+				read.kind === 'report' && read.report.state === 'working'
+					? {...limited, stopped: {kind: 'interrupted'}}
+					: limited,
+			async withLimit(read) {
 				world.oldState = 'working';
-				return world.old;
+				return read;
 			},
 		},
 	);
-	expect(await world.run(row())).toMatchObject({kind: 'nothing-changed'});
-	expect(world.agent?.start.agentProfile).toBe('old');
-	expect(world.starts).toEqual([]);
+	world.oldState = 'usage_limit';
+	const outcome = await world.run(row({interrupt: true}));
+	expect(outcome.kind).toBe('went-back');
+	expect(outcome).not.toHaveProperty('atLimit');
+	expect(world.starts.at(-1)!.prompt).not.toBeNull();
 });
 
 test('an agent that never takes the handoff up is reminded once, ended, and the old one resumed', async () => {

@@ -55,8 +55,8 @@ const READING_MS = 10_000;
 const REFRESH_AGAIN_MS = 60_000;
 
 /**
- * Reads the room for the stops a process asks about again and again. A room
- * that is settled is kept, and all of them share one refresh.
+ * Reads the room for the stops a process asks about again and again. That there
+ * was room is kept, and all of them share one refresh.
  */
 export function stoppedRooms(
 	now: () => Date,
@@ -90,11 +90,23 @@ export function stoppedRooms(
 		const known = settled.get(stop);
 		if (known) return known;
 		let found = roomIn(await readLast(brigade), since, profile);
-		if (!found.settled && refresh === 'wait')
-			found = roomIn(await readAgain(brigade), since, profile);
-		if (found.settled) settled.set(stop, found.room);
-		else if (refresh === 'behind' && time() - refreshedAt >= REFRESH_AGAIN_MS)
-			void readAgain(brigade);
+		const tried =
+			refreshedAt >= since && time() - refreshedAt < REFRESH_AGAIN_MS;
+		if (!found.settled && !tried && refresh !== 'none') {
+			const again = readAgain(brigade);
+			if (refresh === 'wait') {
+				const outcome = await again;
+				// A refresh that failed leaves what brigade held before.
+				if (outcome.kind === 'read') found = roomIn(outcome, since, profile);
+			}
+		}
+
+		// A limit can lift, and brigade can be turned on.
+		if (
+			found.settled &&
+			(found.room.kind === 'free' || found.room.kind === 'low')
+		)
+			settled.set(stop, found.room);
 		return found.room;
 	};
 }
