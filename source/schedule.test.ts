@@ -868,11 +868,8 @@ storeTest(
 );
 
 storeTest(
-	'a message for a space that is moving to another agent waits for the new one',
+	'a message for a space that is switching to another agent waits for the new one',
 	async state => {
-		// The switch begins once the job has looked for one, and ends the agent.
-		let asked = 0;
-		const h = harness(state, [report('exited')], 'sent', () => asked++ > 0);
 		const job: Job = {
 			kind: 'at',
 			id: 'later',
@@ -881,10 +878,19 @@ storeTest(
 			at: NOW.toISOString(),
 			arm: 0,
 		};
-		await h.store.save(job);
-		expect(await h.fire(job)).toBe('waiting');
-		expect(h.sent).toStrictEqual([]);
-		expect(h.store.load('later')).not.toBeNull();
-		expect(h.timers).toHaveLength(1);
+		// The switch begins once the job has looked for one, and ends the agent
+		// before the job reads its state, or while the message is sent.
+		for (const [seen, outcome] of [
+			['exited', 'sent'],
+			['idle', 'exited'],
+			['idle', 'no-session'],
+		] as const) {
+			let asked = 0;
+			const h = harness(state, [report(seen)], outcome, () => asked++ > 0);
+			await h.store.save(job);
+			expect(await h.fire(job)).toBe('waiting');
+			expect(h.store.load('later')).not.toBeNull();
+			expect(h.timers).toHaveLength(1);
+		}
 	},
 );

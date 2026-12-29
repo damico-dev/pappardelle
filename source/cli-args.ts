@@ -55,7 +55,7 @@ export const CLI_HELP = `
                      Move spaces under another parent, adopt spaces under
                      one, or detach them. See pappardelle reparent --help
     switch-agent <key> --agent-profile <name>
-                     Move a space's work to another agent, with a handoff.
+                     Switch a space to another agent, with a handoff.
                      See pappardelle switch-agent --help
     send <key> --keys <key>
                      Press keys (tmux key names such as Escape, S-Tab, C-c,

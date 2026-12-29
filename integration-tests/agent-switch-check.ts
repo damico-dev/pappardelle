@@ -1,7 +1,7 @@
-// Agent switches end to end, with stub agents: a space moves from Claude to
-// Codex and back, to a copy of its conversation, to an agent that can't start,
-// to one that never takes the handoff up and to one that works without
-// confirming. The switch, its detached process and the handoff verbs are the
+// Agent switches end to end, with stub agents: a space switches from Claude
+// to Codex and back, to a copy of its conversation, to an agent that can't start,
+// to one that never takes the handoff up, to one that works without confirming
+// and to one that asks for permission first. The switch, its detached process and the handoff verbs are the
 // real CLI, and the sessions are recorded by the real hooks.
 //
 //   bun scripts/integration-tests.ts agent-switch [--backend=rex]
@@ -35,6 +35,7 @@ import {
 import {configPathsOf} from '../source/config.ts';
 import {fileConfigSource, openConfig} from '../source/config-repository.ts';
 import {newSpaceIdentity} from '../source/space-identity.ts';
+import {MAIN_WORKTREE_KEY} from '../source/space-utils.ts';
 import {readCheckout, requireCheckout} from '../source/space-target.ts';
 import {createStateDaos} from '../source/state-daos.ts';
 import {prepareStateDb} from '../source/state-prepare.ts';
@@ -111,7 +112,10 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 				sonnet: stub('sonnet', 'claude'),
 				sol: stub('sol', 'codex'),
 				neon: stub('neon', 'agy'),
+				chef: stub('chef', 'claude'),
 			},
+			workspace_aware_agents: true,
+			sous_chef: {enabled: true, agent_profile: 'chef'},
 			agent_profile: 'opus',
 		}),
 	);
@@ -223,7 +227,7 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 		storedLaunchOf(KEY, daos),
 		repo,
 	);
-	assert.ok(launch.kind === 'launch');
+	assert.ok(launch.kind === 'launch', JSON.stringify(launch));
 	const {agent} = launch;
 	const first = await runtime.ensureAgent(space, {
 		kind: 'start',
@@ -247,12 +251,14 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 	const companion = async () => runtime.companionPanes.list(space);
 	const before = JSON.stringify(await companion());
 
-	const cli = async (...args: string[]) => {
-		const child = spawn(
+	const run = (args: string[], env: NodeJS.ProcessEnv = {}) =>
+		spawn(
 			process.execPath,
 			[path.join(projectRoot, 'source/cli.tsx'), ...args],
-			{cwd: main, env: process.env},
+			{cwd: main, env: {...process.env, ...env}},
 		);
+	const cli = async (...args: string[]) => {
+		const child = run(args);
 		let text = '';
 		const said = (chunk: unknown) => {
 			text += String(chunk);
@@ -264,15 +270,15 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 		return {status, text};
 	};
 
-	const move = async (profile: string, ...args: string[]) =>
+	const switchTo = async (profile: string, ...args: string[]) =>
 		cli('switch-agent', KEY, '--agent-profile', profile, ...args);
 	const recorded = () => daos.spaceState.read(KEY)?.agentProfile?.name;
 
-	const refused = await move('nobody');
+	const refused = await switchTo('nobody');
 	assert.equal(refused.status, 1, refused.text);
 	assert.ok(isPidAlive(opus.pid));
 
-	const toSol = await move('sol', '--note', 'mind the paint');
+	const toSol = await switchTo('sol', '--note', 'mind the paint');
 	assert.equal(toSol.status, 0, toSol.text);
 	const sol = await nextRun(1, 'sol');
 	assert.ok(sol.accepted);
@@ -291,20 +297,20 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 	assert.equal(recorded(), 'sol');
 	assert.equal(JSON.stringify(await companion()), before);
 	console.log(
-		'PASS a space moves to another CLI with its handoff, companion left alone',
+		'PASS a space switches to another CLI with its handoff, companion left alone',
 	);
 
-	const back = await move('opus');
+	const back = await switchTo('opus');
 	assert.equal(back.status, 0, back.text);
 	const again = await nextRun(2, 'opus');
 	assert.equal(again.sessionId, opus.sessionId, 'its own conversation goes on');
 	assert.ok(again.handoff?.includes('sol went on with the work'));
 	assert.ok(!again.handoff?.includes('opus did the first step'));
 	console.log(
-		'PASS moving back resumes the first agent with what the second did',
+		'PASS switching back resumes the first agent with what the second did',
 	);
 
-	const copy = await move('sonnet');
+	const copy = await switchTo('sonnet');
 	assert.equal(copy.status, 0, copy.text);
 	const sonnet = await nextRun(3, 'sonnet');
 	assert.ok(sonnet.args.includes(opus.sessionId), sonnet.args.join(' '));
@@ -314,7 +320,7 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 	);
 
 	plan({sonnet: 'take-up', sol: 'fail', neon: 'ignore', opus: 'works'});
-	const failing = await move('sol');
+	const failing = await switchTo('sol');
 	assert.equal(failing.status, 1, failing.text);
 	assert.match(failing.text, /back on sonnet/);
 	const returned = await nextRun(4, 'sonnet');
@@ -322,13 +328,13 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 	assert.equal(recorded(), 'sonnet');
 	console.log('PASS an agent that cannot start gives the space back');
 
-	const ignoring = move('neon');
+	const ignoring = switchTo('neon');
 	const neon = await nextRun(5, 'neon');
 	const listed = await cli('spaces', '--json');
 	assert.match(listed.text, /"to": "neon"/);
 	const typed = await cli('send', KEY, 'hello');
 	assert.notEqual(typed.status, 0);
-	assert.match(typed.text, /moving to another agent/);
+	assert.match(typed.text, /switching to another agent/);
 	const ignored = await ignoring;
 	assert.equal(ignored.status, 1, ignored.text);
 	assert.match(ignored.text, /back on sonnet/);
@@ -339,7 +345,7 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 		'PASS an agent that never takes the handoff up is ended, and the old one is back',
 	);
 
-	const worked = await move('opus');
+	const worked = await switchTo('opus');
 	assert.equal(worked.status, 1, worked.text);
 	assert.match(worked.text, /had already done work/);
 	assert.ok(isPidAlive(runs().at(-1)!.pid));
@@ -348,7 +354,7 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 	console.log('PASS an agent that worked without confirming is left running');
 
 	plan({neon: 'ignore'});
-	const begun = await move('neon', '--no-wait');
+	const begun = await switchTo('neon', '--no-wait');
 	assert.equal(begun.status, 0, begun.text);
 	const orphan = await nextRun(8, 'neon');
 	await untilSeen(
@@ -364,11 +370,12 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 			return text;
 		},
 		text => text.includes('"cutOff": true'),
-		'spaces shows the move was cut off',
+		'spaces shows the switch was cut off',
 		60_000,
 	);
 	assert.match(cut, /"to": "neon"/);
 	assert.ok(isPidAlive(orphan.pid));
+	let orphanRead = '';
 	for (let page = 1; ; page++) {
 		const read = await cli(
 			'handoff',
@@ -377,7 +384,10 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 			`--page=${page}`,
 		);
 		if (read.status !== 0) break;
+		orphanRead += read.text;
 	}
+
+	assert.ok(orphanRead.includes('mind the paint'), 'an earlier note is kept');
 
 	const settled = await cli(
 		'handoff',
@@ -387,9 +397,14 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 		'--next-step=the roof',
 	);
 	assert.equal(settled.status, 0, settled.text);
-	assert.equal(daos.agentSwitches.list(KEY).at(-1)?.outcome?.kind, 'taken-up');
+	await untilSeen(
+		() => daos.agentSwitches.list(KEY).at(-1)?.outcome?.kind,
+		kind => kind === 'taken-up',
+		'a new process settles the switch',
+		60_000,
+	);
 	console.log(
-		'PASS a move whose process died shows as cut off until the new agent takes it up',
+		'PASS a switch whose process died shows as cut off until the new agent takes it up',
 	);
 
 	// Closed, then opened by hand, which registers no space.
@@ -412,9 +427,78 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 		60_000,
 	);
 	const opened = await nextRun(9, 'sonnet');
-	assert.ok(opened.handoff?.includes('by-opus.txt'), opened.handoff);
+	assert.ok(opened.handoff?.includes('by-opus.txt'), `${opened.handoff}`);
 	console.log('PASS a closed space opens on another agent with its handoff');
 
+	// As idow does once the space is open.
+	await daos.registry.add(KEY);
+	plan({chef: 'compose', opus: 'ask'});
+	const chefSpace = {repo, key: MAIN_WORKTREE_KEY};
+	const chefLaunch = resolveSpaceLaunch(
+		MAIN_WORKTREE_KEY,
+		undefined,
+		config.current().load,
+		storedLaunchOf(MAIN_WORKTREE_KEY, daos),
+		repo,
+	);
+	assert.ok(chefLaunch.kind === 'launch');
+	const chefUp = await runtime.ensureAgent(chefSpace, {
+		kind: 'start',
+		prepare: async () =>
+			prepareAgentLaunch(chefSpace, chefLaunch.agent, {
+				...context,
+				worktreePath: async () => main,
+			}),
+	});
+	assert.ok(ensuredRunning(chefUp), JSON.stringify(chefUp));
+	const chef = await nextRun(10, 'chef');
+	const wake = run(['watch', '--wake'], {PAPPARDELLE_SPACE: 'main'});
+	let wakeSaid = '';
+	const hear = (chunk: unknown) => {
+		wakeSaid += String(chunk);
+	};
+
+	const wakeEnded = once(wake, 'close');
+	wake.stdout.on('data', hear);
+	wake.stderr.on('data', hear);
+	try {
+		await untilSeen(
+			() => wakeSaid,
+			Boolean,
+			'the wake loop has looked',
+			30_000,
+		);
+		const asking = switchTo('opus');
+		const heard = path.join(
+			homedir(),
+			'.claude/projects/stub',
+			`${chef.sessionId}.jsonl`,
+		);
+		await untilSeen(
+			() => (existsSync(heard) ? readFileSync(heard, 'utf8') : ''),
+			said => said.includes(`${KEY} permission`),
+			`the sous-chef is woken for the prompt (${wakeSaid})`,
+			60_000,
+		);
+		assert.ok(await daos.agentSwitches.underWay(KEY));
+		const answered = await cli('answer', KEY, '--option', '1');
+		assert.equal(answered.status, 0, answered.text);
+		const asked = await asking;
+		assert.equal(asked.status, 0, asked.text);
+		const answeredRun = runs().at(-1)!;
+		assert.equal(answeredRun.profile, 'opus');
+		assert.equal(answeredRun.answered, '1');
+		assert.ok(answeredRun.accepted);
+	} finally {
+		wake.stdin.end();
+		await wakeEnded;
+	}
+
+	console.log(
+		'PASS a prompt of the new agent wakes the sous-chef and is answered while the switch waits',
+	);
+
+	await runtime.kill(chefSpace);
 	await runtime.kill(space);
 	daos.disconnectStatusDaemon();
 } finally {

@@ -3148,7 +3148,7 @@ function messageProblem(
 				}
 
 				case 'switching': {
-					return `Not sent: ${key} is moving to another agent, which has to read its handoff first. Carry on, and retry in a few minutes`;
+					return `Not sent: ${key} is switching to another agent, which has to read its handoff first. Carry on, and retry in a few minutes`;
 				}
 
 				case 'busy': {

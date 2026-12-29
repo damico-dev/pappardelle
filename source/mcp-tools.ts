@@ -813,14 +813,16 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'space_switch_agent',
 		description:
-			"End a space's agent and start it on another agent profile, in the same worktree and branch, with its companion left alone. Only on the chef's word: never move a space on your own judgment. The new agent goes on with a copy of the conversation where both profiles share one, and otherwise reads a handoff made from the old transcript, git, the issue and Pappardelle's records, so what was said in the space is sent to the new agent's vendor. Returns once the switch has started, with its id: the space's supervisor gets a [from pappardelle] note with the outcome, and spaces_list shows the switch until then. If the new agent never takes the work up, the old one comes back, unless the new one had already changed something. Refused in the middle of a turn without interrupt. Claude, Codex and agy only",
+			"End a space's agent and start it on another agent profile, in the same worktree and branch, with its companion left alone. Only on the chef's word: never switch a space on your own judgment. The new agent goes on with a copy of the conversation where both profiles share one, and otherwise reads a handoff made from the old transcript, git, the issue and Pappardelle's records, so what was said in the space is sent to the new agent's vendor. Returns once the switch has started, with its id: the space's supervisor gets a [from pappardelle] note with the outcome, and spaces_list shows the switch until then. If the new agent never takes the work up, the old one comes back, unless the new one had already changed something. Refused in the middle of a turn without interrupt. Claude, Codex and agy only",
 		destructive: true,
 		inputSchema: {
 			key,
 			agent_profile: z
 				.string()
 				.min(1)
-				.describe('The agent profile to move it to, from agent_profiles_list'),
+				.describe(
+					'The agent profile to switch it to, from agent_profiles_list',
+				),
 			interrupt: z
 				.boolean()
 				.optional()
@@ -844,7 +846,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
 	defineTool({
 		name: 'space_handoff_read',
 		description:
-			"Read one page of your own space's handoff, when Pappardelle moved the space's work to you from another agent. Read every page of the handoff part, then call space_handoff_accept. The other parts hold what it points to: conversation (the earlier exchanges in full), patch (the uncommitted changes when you took over) and skill (the text of a skill you don't have)",
+			"Read one page of your own space's handoff, when Pappardelle switched the space to you from another agent. Read every page of the handoff part, then call space_handoff_accept. The other parts hold what it points to: conversation (the earlier exchanges in full), patch (the uncommitted changes when you took over) and skill (the text of a skill you don't have)",
 		inputSchema: {
 			part: z.enum(HANDOFF_PARTS).optional().describe('Defaults to handoff'),
 			page: z.number().int().positive().optional().describe('Defaults to 1'),

@@ -31,7 +31,7 @@ bun run test:integration agent-switch
 bun run test:integration agent-switch --backend=rex
 ```
 
-Moves a space between stub `claude`, `codex` and `agy` agents through the real commands and hooks: a move that is taken up, a move back that resumes the first agent, a profile of the same CLI that goes on with a copy of the conversation, a new agent that can't start, one that never takes the handoff up, one that did work without recording it, and a closed space opened on another agent. With `--backend=rex` it starts a Rex server of its own. CI runs it on tmux.
+Switches a space between stub `claude`, `codex` and `agy` agents through the real commands and hooks: a switch that is taken up, a switch back that resumes the first agent, a profile of the same CLI that goes on with a copy of the conversation, a new agent that can't start, one that never takes the handoff up, one that did work without recording it, one that asks for permission first, which wakes the sous-chef, a switch whose process died, and a closed space opened on another agent. With `--backend=rex` it starts a Rex server of its own. CI runs it on tmux.
 
 ## Rail boxes
 

@@ -53,7 +53,7 @@ for packaging choices and performance measurements.
 | `~/.pappardelle/local/`                 | The build a local-clone install runs from, with the commit it came from in `commit-sha`                                 |
 | `~/.pappardelle/program-status/{repo}/` | Monitor leases per workspace and pane generation                                                                        |
 | `~/.pappardelle/resume/{repo}/{space}/` | One-shot [program resume](docs/protocols.md#program-resume) token files, each deleted by the process that reads it      |
-| `~/.pappardelle/repos/{repo}/handoffs/` | [Handoffs](docs/agents-and-mcp.md#moving-a-space-to-another-agent) written for the agents spaces were moved to          |
+| `~/.pappardelle/repos/{repo}/handoffs/` | [Handoffs](docs/agents-and-mcp.md#switching-a-space-to-another-agent) written for the agents spaces were switched to    |
 | `~/.pappardelle/state.db`               | [State database](pappardelle-config.md#state-database): open spaces, their identities and state, schedules and the rest |
 | `~/.pappardelle/status-1.sock`          | [Status daemon](pappardelle-config.md#status-daemon) socket                                                             |
 | `~/.pappardelle/logs/`                  | Daily TUI log files (7-day retention)                                                                                   |

@@ -117,7 +117,7 @@ export type FireDeps = {
 	now: Date;
 	readState: (key: string) => Promise<AgentStateRead>;
 	send: (key: string, text: string) => Promise<SendOutcome>;
-	/** Whether the space is moving to another agent. */
+	/** Whether the space is switching to another agent. */
 	switching: (key: string) => Promise<boolean>;
 	/**
 	 * Escape on a dismissable dialog (Codex's model-switch offer or agy's
@@ -236,14 +236,10 @@ async function fireOneShot(
 		return outcome;
 	}
 
-	if (outcome === 'no-session') {
+	if (outcome === 'no-session' || outcome === 'exited') {
+		if (await heldBySwitch()) return 'waiting';
 		await finish(job, deps);
-		return 'no_session';
-	}
-
-	if (outcome === 'exited') {
-		await finish(job, deps);
-		return 'exited';
+		return outcome === 'exited' ? 'exited' : 'no_session';
 	}
 
 	await rearm(job, new Date(now.getTime() + RETRY_MS), deps, outcome);

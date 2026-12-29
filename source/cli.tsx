@@ -1601,7 +1601,7 @@ function sendRefusal(
 		}
 
 		case 'switching': {
-			return `Not sent: ${issueKey} is moving to another agent. Send it again once \`pappardelle spaces\` no longer shows the switch`;
+			return `Not sent: ${issueKey} is switching to another agent. Send it again once \`pappardelle spaces\` no longer shows the switch`;
 		}
 
 		case 'busy': {

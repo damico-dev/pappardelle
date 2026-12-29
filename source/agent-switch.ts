@@ -79,6 +79,7 @@ export interface AgentSwitchDao {
 		id: string,
 		patch: Partial<Pick<AgentSwitch, 'phase' | 'runner' | 'startedAt'>>,
 	): Promise<void>;
+	/** Records how the switch ended, once: a later call changes nothing. */
 	finish(id: string, outcome: SwitchOutcome): Promise<void>;
 	/** Calls back with a space's key when a switch started an agent in it, or ended. */
 	watchStarted(listener: (key: string) => void): () => void;
@@ -89,7 +90,7 @@ export interface AgentSwitchDao {
 	recordRead(id: string, part: string, page: number): Promise<void>;
 	/** The pages of a part that were read, counted from 1. */
 	reads(id: string, part: string): ReadonlySet<number>;
-	/** False once the agent was given up on: another may have the handoff by now. */
+	/** False once the agent was given up on or the switch is over: another may have the handoff by now. */
 	accept(id: string, takeUp: TakeUp): Promise<boolean>;
 	/** Marks the new agent as given up on, unless it has taken the handoff up. */
 	giveUp(id: string): Promise<boolean>;
@@ -137,6 +138,8 @@ export type Stint = {
 	/** Null for the space's first agent. */
 	begun: string | null;
 	ended: string;
+	/** What was added to the switch that ended it. */
+	note: string | null;
 };
 
 /** Who did the work before `current` takes over, oldest first, its own agent last. */
@@ -150,7 +153,8 @@ export function stintsOf(
 		...switches.filter(past => changedAgent(past)),
 		current,
 	]) {
-		stints.push({from: past.from, begun, ended: past.startedAt});
+		const {from, note} = past;
+		stints.push({from, begun, ended: past.startedAt, note});
 		begun = past.startedAt;
 	}
 
@@ -296,7 +300,7 @@ export function describeOutcome(
 		}
 
 		case 'nothing-changed': {
-			return `${key} was not moved to ${now}: ${outcome.reason}. ${was} is as it was`;
+			return `${key} was not switched to ${now}: ${outcome.reason}. ${was} is as it was`;
 		}
 
 		case 'went-back': {

@@ -26,7 +26,7 @@ Set `workspace_aware_agents: true` in `.pappardelle.yml` to let agents in a repo
 | `space_open`, `space_close`, `tui_restart`                                                                                           | Open or close spaces, a child space under a parent included, and restart the TUI                                      |
 | `space_station_chef`                                                                                                                 | Mark your space a station chef, the coordinator of an epic                                                            |
 | `space_reparent`, `space_promote`                                                                                                    | Move spaces between stations; make an issue an epic and its space a station chef                                      |
-| `space_switch_agent`                                                                                                                 | [Move a space's work to another agent profile](#moving-a-space-to-another-agent), on the chef's word                  |
+| `space_switch_agent`                                                                                                                 | [Switch a space to another agent profile](#switching-a-space-to-another-agent), on the chef's word                    |
 | `space_handoff_read`, `space_handoff_accept`                                                                                         | What the new agent reads and records when a space's work is handed to it                                              |
 | `agent_profiles_list`                                                                                                                | List the agent profiles `space_open` can launch                                                                       |
 | `config_check`                                                                                                                       | Say whether the config loads, with its validation errors and the keys Pappardelle doesn't know                        |
@@ -101,24 +101,24 @@ A station chef is a space whose agent coordinates an epic end to end with the [`
 - Its first prompt is `<skill_prefix>station-chef`, on resume too
 - Pappardelle wakes a Claude Code parent when one of its children blocks, goes idle or closes, as it wakes the sous-chef. For a parent it can't wake, such as a space running Codex or OpenCode, the note goes to the sous-chef, which passes it on. With sous-chef mode off, that parent checks its children at the start of each turn. A [partner](../pappardelle-config.md#partner-agents) with the Pappardelle MCP server is woken itself, also on Codex or OpenCode
 
-## Moving a space to another agent
+## Switching a space to another agent
 
-`pappardelle switch-agent KEY --agent-profile NAME`, or `space_switch_agent`, ends a space's agent and starts it on another agent profile, in the same worktree and on the same branch, with the companion left alone. Claude, Codex and agy only. Pappardelle never moves a space by itself, and an agent moves one only on your word.
+`pappardelle switch-agent KEY --agent-profile NAME`, or `space_switch_agent`, ends a space's agent and starts it on another agent profile, in the same worktree and on the same branch, with the companion left alone. Claude, Codex and agy only. Pappardelle never switches a space by itself, and an agent switches one only on your word.
 
-**The conversation goes to the new agent's vendor.** Moving a space from Claude to Codex sends OpenAI what was said in the space, including what its commands printed.
+**The conversation goes to the new agent's vendor.** Switching a space from Claude to Codex sends OpenAI what was said in the space, including what its commands printed.
 
 - Where both profiles run the same CLI on the same account's files, the new agent goes on with a copy of the conversation. If that copy can't be started, it starts from a handoff instead
 - Otherwise the new agent starts from a handoff, which Pappardelle writes from what is on disk, with no model involved: the issue, the skill the space was launched on and how far it got, what you and the supervisor said, the last exchanges in full and the earlier ones in short, the files written and the commands run with their results, the commits and uncommitted changes, the PR, a question or prompt left open, messages and timers still waiting, and the space's parent and children. What couldn't be read is named in it
-- A move back to an agent the space ran before resumes that agent's own conversation, with a handoff of what was done since
+- A switch back to an agent the space ran before resumes that agent's own conversation, with a handoff of what was done since
 - A skill the new agent doesn't have is handed over as text
 
-The new agent reads the handoff a page at a time (`space_handoff_read` or `pappardelle handoff read`) and then records the task, its next step and the decisions that still hold (`space_handoff_accept`). The move holds only once it has. An agent that ends, or goes idle twice without recording it, is taken out and the old agent comes back in its own conversation, unless the new one had already changed something: then it stays, and you are told. A question or permission prompt of the new agent waits for its answer, however long that takes.
+The new agent reads the handoff a page at a time (`space_handoff_read` or `pappardelle handoff read`) and then records the task, its next step and the decisions that still hold (`space_handoff_accept`). The switch holds only once it has. If files the old agent had changed have no change left, or other ones, it is told which. An agent that ends, or goes idle twice without recording it, is taken out and the old agent comes back in its own conversation, unless the new one had already changed something: then it stays, and you are told. A question or permission prompt of the new agent waits for its answer, however long that takes: the space's supervisor is woken for it and answers it as usual.
 
 - A space in the middle of a turn is refused without `--interrupt`
-- While a move is under way, nothing else starts the space's agent or sends it a message, and scheduled messages wait for the new agent. `send --keys` still works, since the new agent may stop at a dialog. `spaces_list` shows it as `switching`, with `cutOff` when the process that carried it out has died: the new agent can still take the handoff up, or you switch again
+- While a switch is under way, nothing else starts the space's agent or sends it a message, and scheduled messages wait for the new agent. `send --keys` still works, since the new agent may stop at a dialog. `spaces_list` shows it as `switching`, with `cutOff` when the process that carried it out has died: the new agent can still take the handoff up, or you switch again
 - The new agent takes over the space's scheduled messages. An `after_limit` wake-up, which waited for the old account, is dropped once the work is taken up
-- `space_switch_agent` returns once the move has started, and the space's supervisor gets a `[from pappardelle]` note with the outcome, tried again for 30 minutes while a draft or prompt is in its way. The command waits for it, unless given `--no-wait`
-- Opening a space on another agent profile than it last ran (`pappardelle --agent-profile NAME STE-20`, or `a` in the new-session profile picker) goes through the same handoff. A space whose agent runs keeps it: move that one with `switch-agent`
+- `space_switch_agent` returns once the switch has started, and the space's supervisor gets a `[from pappardelle]` note with the outcome, tried again for 30 minutes while a draft or prompt is in its way. The command waits for it, unless given `--no-wait`
+- Opening a space on another agent profile than it last ran (`pappardelle --agent-profile NAME STE-20`, or `a` in the new-session profile picker) goes through the same handoff. A space whose agent runs keeps it: use `switch-agent` for that one
 
 ## Approval guardrails and supervision
 

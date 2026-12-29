@@ -489,7 +489,8 @@ export async function defaultSuperviseDeps(
 	};
 	/**
 	 * This process's environment without the homes that the profile of the agent
-	 * it runs in sets: they are not where another profile keeps its files.
+	 * it runs in sets: they are not where another profile keeps its files. HOME
+	 * is the user's own again, which git and the tracker's CLI need.
 	 */
 	const withoutOwnHomes = (): NodeJS.ProcessEnv => {
 		const caller = callerFromEnv(process.env);
@@ -497,12 +498,17 @@ export async function defaultSuperviseDeps(
 		if (caller.kind !== 'space' || config === null) return process.env;
 		const profile = profileOf(config, caller.key);
 		const own = (profileSideCommand(profile) ?? profile).env ?? {};
-		const homes = new Set(['HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME']);
-		return Object.fromEntries(
-			Object.entries(process.env).filter(
-				([name]) => !(homes.has(name) && Object.hasOwn(own, name)),
+		const homes = new Set(['CLAUDE_CONFIG_DIR', 'CODEX_HOME']);
+		return {
+			...Object.fromEntries(
+				Object.entries(process.env).filter(
+					([name]) => !(homes.has(name) && Object.hasOwn(own, name)),
+				),
 			),
-		);
+			...(Object.hasOwn(own, 'HOME') && {
+				HOME: process.env['PAPPARDELLE_USER_HOME'] ?? userInfo().homedir,
+			}),
+		};
 	};
 
 	const sousChefMode = () => lastGood()?.sous_chef?.enabled === true;

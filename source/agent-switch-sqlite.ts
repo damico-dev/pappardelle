@@ -158,7 +158,8 @@ export class SqliteAgentSwitchDao implements AgentSwitchDao {
 
 	async finish(id: string, outcome: SwitchOutcome): Promise<void> {
 		await this.openDb().write(() => {
-			this.set(id, 'outcome', JSON.stringify(outcome));
+			if (this.get(id)?.outcome === null)
+				this.set(id, 'outcome', JSON.stringify(outcome));
 		});
 	}
 
@@ -243,8 +244,9 @@ export class SqliteAgentSwitchDao implements AgentSwitchDao {
 
 	async accept(id: string, takeUp: TakeUp): Promise<boolean> {
 		return this.openDb().write(() => {
-			const phase = this.get(id)?.phase;
-			if (phase !== 'starting' && phase !== 'awaiting') return false;
+			const row = this.get(id);
+			if (row?.outcome !== null) return false;
+			if (row.phase !== 'starting' && row.phase !== 'awaiting') return false;
 			this.set(id, 'take_up', JSON.stringify(takeUp));
 			return true;
 		});

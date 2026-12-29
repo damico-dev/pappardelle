@@ -81,7 +81,7 @@ test('a space held back by an agent switch says so, and is no error', async () =
 		},
 	);
 	expect(shown).toMatchObject({kind: 'failed', explained: true});
-	expect(messages[0]).toBe('SS-3 is moving to another agent…');
+	expect(messages[0]).toBe('SS-3 is switching to another agent…');
 	expect(getRecentErrors().some(entry => entry.message.includes('SS-3'))).toBe(
 		false,
 	);

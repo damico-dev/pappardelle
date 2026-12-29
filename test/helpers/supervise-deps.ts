@@ -107,6 +107,8 @@ export function superviseDeps(
 		spawnRelayWatch: () => unreachable('spawnRelayWatch is not stubbed'),
 		timers: () => unreachable('timers is not stubbed'),
 		withAnswerLock: async (_key, task) => task(),
+		here: () => unreachable('here is not stubbed'),
+		switching: () => unreachable('switching is not stubbed'),
 		caller: {kind: 'space', key: 'main'},
 		moves: () => unreachable('moves is not stubbed'),
 		sousChefMode: () => false,

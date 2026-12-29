@@ -222,7 +222,7 @@ const verbs: Record<string, Verb> = {
 		const daos = await preparedDaos(repo);
 		if (await daos.agentSwitches.underWay(key)) {
 			console.error(
-				`${key} is moving to another agent; open it again once it has`,
+				`${key} is switching to another agent; open it again once it has`,
 			);
 			return 1;
 		}

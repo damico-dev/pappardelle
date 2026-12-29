@@ -4,6 +4,7 @@
 //
 //   bun switch-agent-stub.ts <claude|codex|agy> [the CLI's own args...]
 
+import type {Buffer} from 'node:buffer';
 import {spawnSync} from 'node:child_process';
 import {
 	appendFileSync,
@@ -13,14 +14,19 @@ import {
 	readFileSync,
 	writeFileSync,
 } from 'node:fs';
+import {once} from 'node:events';
 import {homedir} from 'node:os';
 import path from 'node:path';
 import {createInterface} from 'node:readline';
 
 export type StubPlan = Record<
 	string,
-	/** `works`: it changes a file and never confirms. */
-	'take-up' | 'ignore' | 'fail' | 'works'
+	/**
+	 * `works`: it changes a file and never confirms. `ask`: it waits at a
+	 * permission prompt, then takes the handoff up. `compose`: it draws an empty
+	 * input box and keeps what is typed into it.
+	 */
+	'take-up' | 'ignore' | 'fail' | 'works' | 'ask' | 'compose'
 >;
 export type StubRun = {
 	profile: string;
@@ -29,7 +35,12 @@ export type StubRun = {
 	sessionId: string;
 	handoff?: string;
 	accepted?: boolean;
+	/** The key its permission prompt got. */
+	answered?: string;
 };
+
+/** The command an `ask` agent waits to run. */
+export const ASKED = 'touch asked.txt';
 
 const [cli = '', ...args] = process.argv.slice(2);
 const profile = process.env['STUB_PROFILE'] ?? '';
@@ -126,7 +137,7 @@ function hook(event: string, id: string): void {
 	);
 }
 
-const report = (state: 'idle' | 'working') =>
+const report = (state: 'idle' | 'working' | 'blocked') =>
 	process.stdout.write(`\u001B]7501;state=${state}:app=${cli}\u0007`);
 
 function pappardelle(...words: string[]): {ok: boolean; text: string} {
@@ -161,7 +172,49 @@ function accept() {
 	);
 }
 
+const CLEAR = '\u001B[H\u001B[2J\u001B[3J';
+const RULE = '─'.repeat(40);
+
+/** Claude's prompt for a Bash call, until a key answers it. */
+async function askPermission(): Promise<string> {
+	report('blocked');
+	process.stdout.write(
+		[
+			CLEAR + RULE,
+			' Bash command',
+			' Mark the shed',
+			'╌'.repeat(40),
+			` ${ASKED}`,
+			'╌'.repeat(40),
+			' Do you want to proceed?',
+			' ❯ 1. Yes',
+			'   2. No',
+			' Esc to cancel',
+			'',
+		].join('\n'),
+	);
+	process.stdin.setRawMode(true);
+	const [key] = (await once(process.stdin, 'data')) as [Buffer];
+	process.stdin.setRawMode(false);
+	process.stdin.pause();
+	process.stdout.write(CLEAR);
+	report('working');
+	return key.toString();
+}
+
+/** Claude's input box, with the cursor in it. */
+const drawComposer = () =>
+	process.stdout.write(
+		`${CLEAR}${RULE}\n❯ ${'\n'.repeat(8)}${RULE}\u001B[2;3H`,
+	);
+
 async function main(): Promise<void> {
+	// The approval check asks claude about each command.
+	if (args.includes('-p')) {
+		console.log('{"structured_output":{"approve":true,"reason":"a stub"}}');
+		return;
+	}
+
 	const plan = JSON.parse(
 		readFileSync(path.join(root, 'plan.json'), 'utf8'),
 	) as StubPlan;
@@ -192,7 +245,8 @@ async function main(): Promise<void> {
 	}
 
 	if (prompt.includes('space_handoff_read')) {
-		if (plan[profile] === 'take-up') {
+		if (plan[profile] === 'ask') run.answered = await askPermission();
+		if (plan[profile] === 'take-up' || plan[profile] === 'ask') {
 			run.handoff = '';
 			for (let page = 1; ; page++) {
 				const early = page === 1 ? accept() : null;
@@ -215,9 +269,12 @@ async function main(): Promise<void> {
 	record(run);
 	report('idle');
 	hook('Stop', sessionId);
-	console.log(`${profile} is idle`);
+	const composes = plan[profile] === 'compose';
+	if (composes) drawComposer();
+	else console.log(`${profile} is idle`);
 	for await (const line of createInterface({input: process.stdin})) {
 		say('told', line);
+		if (composes) drawComposer();
 		report('idle');
 	}
 }

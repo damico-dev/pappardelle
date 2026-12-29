@@ -13,6 +13,7 @@ import {tempDir} from '../test/helpers/temp-dir.ts';
 import {unreachable} from '../test/helpers/unreachable.ts';
 import {
 	acceptHandoff,
+	carryOutSwitch,
 	readHandoff,
 	requestSwitch,
 	type SwitchCommandDeps,
@@ -149,7 +150,7 @@ test('a space opened again launches as usual where there is nothing to hand over
 	expect(await ask({reopen: true})).toMatchObject({kind: 'no-handoff'});
 });
 
-test('a space whose agent profile is gone is moved by the CLI its conversation is in', async () => {
+test('a space whose agent profile is gone is switched by the CLI its conversation is in', async () => {
 	const {ask, daos, deps, started} = await space();
 	await daos.spaceState.write('STA-1', {
 		agentProfile: {name: 'renamed', isClaude: false},
@@ -250,7 +251,24 @@ test('a handoff is taken up only once every page was read', async () => {
 	expect(await acceptHandoff('STA-1', takeUp, deps)).toMatchObject({
 		kind: 'ok',
 	});
+	// A new process settles it, as the one that died would have.
+	expect(started).toEqual([id, id]);
+	const removed: string[] = [];
+	deps.removeTimer = async job => {
+		removed.push(job.id);
+	};
+	await daos.schedules.save({
+		kind: 'after_limit',
+		id: 'limit',
+		key: 'STA-1',
+		message: 'continue',
+		at: '2026-01-01T12:00:00.000Z',
+		arm: 0,
+	});
+	await carryOutSwitch(id, deps);
 	expect(daos.agentSwitches.get(id)?.outcome).toEqual({kind: 'taken-up'});
+	expect(removed).toEqual(['limit']);
+	expect(daos.schedules.list()).toEqual([]);
 	expect(await acceptHandoff('STA-2', takeUp, deps)).toMatchObject({
 		kind: 'refused',
 	});

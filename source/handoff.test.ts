@@ -10,8 +10,8 @@ import {
 	findSkill,
 	handoffPages,
 	ignoredDocuments,
-	lostFiles,
 	parseIssue,
+	patchedFiles,
 	saveHandoff,
 	uncommittedPatch,
 	worktreeChanges,
@@ -202,7 +202,7 @@ test('the patch has new and changed files and leaves what was staged as it was',
 	expect(await worktreeChanges(dir)).toHaveLength(3);
 });
 
-test('a handoff is private, and names the uncommitted files that are gone', async () => {
+test('a handoff is private, and tells the uncommitted files that are gone from those that changed', async () => {
 	const {dir, git} = await worktree();
 	await writeFile(path.join(dir, 'kept.txt'), 'two\n');
 	await writeFile(path.join(dir, 'new.txt'), 'new\n');
@@ -221,12 +221,17 @@ test('a handoff is private, and names the uncommitted files that are gone', asyn
 	expect(await access(path.join(handoff, 'handoff.md'))).toBe(0o600);
 	expect(await handoffPages(handoff, 'skill')).toBeNull();
 	expect(await handoffPages(handoff, 'handoff')).toHaveLength(1);
-	expect(await lostFiles(handoff, dir)).toEqual([]);
+	const same = {lost: [], changed: []};
+	expect(await patchedFiles(handoff, dir)).toEqual(same);
 	git('add', 'new.txt');
 	git('commit', '-qm', 'the new file');
-	expect(await lostFiles(handoff, dir)).toEqual([]);
+	expect(await patchedFiles(handoff, dir)).toEqual(same);
+	await writeFile(path.join(dir, 'new.txt'), 'other\n');
 	git('checkout', '-q', 'kept.txt');
-	expect(await lostFiles(handoff, dir)).toEqual(['kept.txt']);
+	expect(await patchedFiles(handoff, dir)).toEqual({
+		lost: ['kept.txt'],
+		changed: ['new.txt'],
+	});
 });
 
 test('the patch applies to the commit it names', async () => {

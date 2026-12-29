@@ -56,6 +56,7 @@ const stint = (
 	from: {...agent, sessionId},
 	begun: null,
 	ended,
+	note: null,
 });
 
 test('a switch that did not hold leaves the work with the agent before it', () => {
@@ -99,7 +100,7 @@ test('the same CLI goes on with a copy of the conversation only where both profi
 	]);
 });
 
-test("moving back resumes the agent's own conversation, told what happened since it left", () => {
+test("switching back resumes the agent's own conversation, told what happened since it left", () => {
 	expect(
 		startAttempts(
 			[stint(CLAUDE, 'claude-1', 'T1'), stint(CODEX, 'codex-1', 'T2')],
@@ -404,6 +405,24 @@ test('an agent that was given up on can no longer take the handoff up', async ()
 	expect(await agentSwitches.giveUp('one')).toBe(false);
 });
 
+test('a switch that is over keeps its outcome, and its handoff can no longer be taken up', async () => {
+	const {daos} = await testState({repo: 'repo'});
+	const {agentSwitches} = daos;
+	await agentSwitches.begin(row());
+	await agentSwitches.update('one', {
+		phase: 'awaiting',
+		runner: {pid: process.pid, started: 'another process with this pid'},
+	});
+	// The next switch ends the one whose process died.
+	await agentSwitches.begin(row({id: 'two'}));
+	const over = agentSwitches.get('one')?.outcome;
+	expect(over).toMatchObject({kind: 'stopped'});
+	const takeUp = {task: 't', nextStep: 'n', decisions: []};
+	expect(await agentSwitches.accept('one', takeUp)).toBe(false);
+	await agentSwitches.finish('one', {kind: 'taken-up'});
+	expect(agentSwitches.get('one')).toMatchObject({outcome: over, takeUp: null});
+});
+
 test('a copy that does not come up is followed by a start on the full handoff', async () => {
 	const world = new World(
 		{
@@ -475,6 +494,38 @@ test('a space closed while it switches starts nothing more', async () => {
 	);
 	expect(await starting.run(row())).toMatchObject({kind: 'stopped'});
 	expect(starting.agent).toBeNull();
+
+	const returning = new World(
+		{},
+		{
+			async start(start) {
+				if (start.agentProfile === 'sol') throw new Error('no such file');
+				returning.agent = {start, at: returning.ms};
+				returning.open = false;
+				return {kind: 'started'};
+			},
+		},
+	);
+	expect(await returning.run(row())).toEqual({
+		kind: 'stopped',
+		reason: 'the space was closed',
+	});
+	expect(returning.agent).toBeNull();
+
+	const closedLater = new World(
+		{
+			sol: () => 'exited',
+			opus(ms, world) {
+				if (ms > 0) world.open = false;
+				return 'exited';
+			},
+		},
+		{sharesHome: false},
+	);
+	expect(await closedLater.run(row())).toEqual({
+		kind: 'stopped',
+		reason: 'the space was closed',
+	});
 });
 
 test('one switch of a space runs at a time, and one whose process died is over', async () => {

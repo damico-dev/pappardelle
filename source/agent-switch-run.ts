@@ -211,7 +211,7 @@ async function attempt(
 		return read.kind === 'report' && isEndedAgentState(read.report.state)
 			? {
 					kind: 'stopped',
-					reason: `${result.reason}, after it had done work`,
+					reason: `${result.reason}, after it had done work. Opening the space resumes it`,
 				}
 			: {kind: 'left-running', reason: result.reason};
 	}
@@ -232,7 +232,7 @@ function returnPrompt(
 	old: OldAgent,
 	reason: string,
 ): SwitchStart['prompt'] {
-	const why = `${FROM_PAPPARDELLE} Pappardelle ended your session to move this space to ${to.agentProfile}, and brought it back: ${reason}. The work is yours again.`;
+	const why = `${FROM_PAPPARDELLE} Pappardelle ended your session to switch this space to ${to.agentProfile}, and brought it back: ${reason}. The work is yours again.`;
 	const left = [
 		...(() => {
 			switch (old.stopped.kind) {
@@ -298,6 +298,18 @@ async function goBack(
 	const deadline = deps.now().getTime() + TAKE_UP_TIMES.launchMs;
 	let upSince: number | null = null;
 	for (;;) {
+		// A close while it started did not find it.
+		if (!deps.spaceOpen()) {
+			const ended = await deps.endAgent();
+			return {
+				kind: 'stopped',
+				reason:
+					ended.kind === 'killed'
+						? 'the space was closed'
+						: `the space was closed, but ${agentProfile} could not be ended (${ended.reason})`,
+			};
+		}
+
 		const read = await deps.readState();
 		const now = deps.now().getTime();
 		if (read.kind === 'report' && !isEndedAgentState(read.report.state)) {
@@ -332,6 +344,8 @@ async function carryOut(
 ): Promise<SwitchOutcome> {
 	let row = deps.switches.get(id);
 	if (!row) return {kind: 'nothing-changed', reason: 'it is not on record'};
+	// The process before this one died, and the new agent took the handoff up.
+	if (row.takeUp) return {kind: 'taken-up'};
 	const unchanged = (reason: string): SwitchOutcome => ({
 		kind: 'nothing-changed',
 		reason,

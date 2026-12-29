@@ -618,7 +618,7 @@ test('text output puts one space per line with its flags', () => {
 	);
 });
 
-test('a space moving to another agent says so until the switch is over', async () => {
+test('a space switching to another agent says so until the switch is over', async () => {
 	const home = await tempHome();
 	await openSpaces(home, ['STA-1', 'STA-2']);
 	const {agentSwitches} = stores(home);

@@ -4263,7 +4263,7 @@ function sendResultMessage(
 		}
 
 		case 'switching': {
-			return `✗ Not sent: ${targetSpace} is moving to another agent`;
+			return `✗ Not sent: ${targetSpace} is switching to another agent`;
 		}
 
 		case 'busy': {

@@ -611,7 +611,6 @@ export type SpaceFacts = Pick<
 	| 'children'
 	| 'stopped'
 	| 'draft'
-	| 'note'
 > & {
 	prs: HandoffFacts['prs'];
 	pending: Pick<HandoffFacts['pending'], 'jobs' | 'dropped' | 'relays'> & {
@@ -737,7 +736,11 @@ export async function gatherHandoff(
 					: [],
 			),
 		},
-		note: space.note,
+		// A copy of the conversation has the earlier ones.
+		note:
+			(space.covers === 'pending' ? stints.slice(-1) : stints)
+				.flatMap(stint => stint.note ?? [])
+				.join('\n\n') || null,
 		gaps,
 	};
 	const skillFile = skill?.own ?? skill?.old;
@@ -815,22 +818,37 @@ export async function pruneHandoffs(
 }
 
 // A path in a patch header: `diff --git a/x b/x`, quoted when it has odd bytes.
-const PATCH_FILE = /^diff --git "?a\/.+? "?b\/(.+?)"?$/gm;
+const PATCH_FILE = /^diff --git "?a\/.+? "?b\/(.+?)"?$/m;
 
-/** The files the patch changed that have no change left, in the worktree or its commits. */
-export async function lostFiles(
+/** Each file of a patch with its part of it. */
+function patchSections(patch: string): Map<string, string> {
+	return new Map(
+		patch.split(/^(?=diff --git )/m).flatMap(section => {
+			const file = PATCH_FILE.exec(section)?.[1];
+			return file === undefined ? [] : [[file, section] as const];
+		}),
+	);
+}
+
+/**
+ * What became of the files the handoff's patch changed, in the worktree or its
+ * commits. `lost`: no change of them is left. `changed`: they have others now.
+ */
+export async function patchedFiles(
 	dir: string,
 	worktree: string,
-): Promise<string[]> {
+): Promise<{lost: string[]; changed: string[]}> {
 	const patch = await Bun.file(path.join(dir, PART_FILES.patch))
 		.text()
 		.catch(() => '');
-	const had = [...patch.matchAll(PATCH_FILE)].map(([, file]) => file!);
 	const against = PATCH_BASE.exec(patch)?.[1];
-	if (against === undefined) return [];
-	const patchNow = await patchSince(worktree, against);
-	const still = new Set(
-		[...patchNow.matchAll(PATCH_FILE)].map(([, file]) => file!),
-	);
-	return had.filter(file => !still.has(file));
+	if (against === undefined) return {lost: [], changed: []};
+	const had = [...patchSections(patch)];
+	const now = patchSections(await patchSince(worktree, against));
+	return {
+		lost: had.flatMap(([file]) => (now.has(file) ? [] : [file])),
+		changed: had.flatMap(([file, section]) =>
+			now.has(file) && now.get(file) !== section ? [file] : [],
+		),
+	};
 }

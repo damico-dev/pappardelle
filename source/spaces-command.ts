@@ -491,12 +491,12 @@ export async function gatherSpaces(deps: SpacesDeps): Promise<SpacesReport> {
 				null;
 			entry.parent = parentOf(stations, name);
 			const underWay = await deps.agentSwitches.underWay(name);
-			const moving = underWay ?? (await deps.agentSwitches.cutOff(name));
-			if (moving)
+			const change = underWay ?? (await deps.agentSwitches.cutOff(name));
+			if (change)
 				entry.switching = {
-					id: moving.id,
-					from: moving.from.agentProfile,
-					to: moving.to.agentProfile,
+					id: change.id,
+					from: change.from.agentProfile,
+					to: change.to.agentProfile,
 					...(underWay ? {} : {cutOff: true}),
 				};
 			entry.prUrl = prUrl;
@@ -617,6 +617,16 @@ function describeAutomation(automation: AutomationEntry): string {
 	return `${automation.name} (${facts.join(', ')})`;
 }
 
+function switchingText({
+	from,
+	to,
+	cutOff,
+}: NonNullable<SpaceEntry['switching']>): string {
+	return cutOff
+		? `the switch from ${from} to ${to} was cut off: ${to} can still take the handoff up, or switch it again`
+		: `switching from ${from} to ${to}`;
+}
+
 function age(minutes: number | undefined): string {
 	if (minutes === undefined) return '-';
 	if (minutes < 1) return 'just now';
@@ -655,9 +665,7 @@ export function formatSpaces(report: SpacesReport): string {
 			space.title ??
 			(typeof recap['customTitle'] === 'string' ? recap['customTitle'] : '');
 		const flags = [
-			space.switching
-				? `[${space.switching.cutOff ? 'its move was cut off, ' : 'moving '}from ${space.switching.from} to ${space.switching.to}]`
-				: '',
+			space.switching ? `[${switchingText(space.switching)}]` : '',
 			space.git && space.git.ahead > 0 ? `+${space.git.ahead} commits` : '',
 			space.git && space.git.untracked > 0
 				? `+${space.git.untracked} new files`

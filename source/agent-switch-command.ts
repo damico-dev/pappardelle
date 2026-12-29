@@ -4,6 +4,7 @@
 
 import path from 'node:path';
 import {
+	changedAgent,
 	describeOutcome,
 	handoffCli,
 	type AgentSwitch,
@@ -32,7 +33,7 @@ import {
 	eventsWithin,
 	gatherHandoff,
 	handoffPages,
-	lostFiles,
+	patchedFiles,
 	pruneHandoffs,
 	readConversation,
 	readIssue,
@@ -171,7 +172,7 @@ async function runningOn(
 	};
 }
 
-/** Whether `caller` may move the space: the chef, main, the space itself and its supervisor. */
+/** Whether `caller` may switch the space: the chef, main, the space itself and its supervisor. */
 function maySwitch(caller: Caller, key: string, stations: Stations): boolean {
 	return (
 		caller.kind !== 'space' ||
@@ -220,7 +221,7 @@ export async function requestSwitch(
 	const stations = stationsOf(deps);
 	if (!reopen && !maySwitch(caller, key, stations))
 		return refused(
-			`only the chef, the sous-chef, ${key} and its supervisor @${supervisorOf(stations, key)} may move it to another agent`,
+			`only the chef, the sous-chef, ${key} and its supervisor @${supervisorOf(stations, key)} may switch it to another agent`,
 		);
 	if (!reopen && !stations.open.has(key))
 		return refused(
@@ -399,9 +400,9 @@ function stoppedAt(read: AgentStateRead): StoppedAt {
 /** The prompt that sends the new agent to its handoff. */
 export function handoffPrompt(key: string, conversation: StartAttempt): string {
 	const why = {
-		copy: `Pappardelle moved ${key} to another agent profile, and you go on with a copy of the conversation so far.`,
-		resume: `Pappardelle moved ${key} back to you. Another agent went on with the work since your last message.`,
-		new: `Pappardelle moved ${key} to you from another agent. You take over its work in the same worktree.`,
+		copy: `Pappardelle switched ${key} to another agent profile, and you go on with a copy of the conversation so far.`,
+		resume: `Pappardelle switched ${key} back to you. Another agent went on with the work since your last message.`,
+		new: `Pappardelle switched ${key} to you from another agent. You take over its work in the same worktree.`,
 	}[conversation.kind];
 	return `${FROM_PAPPARDELLE} ${why} First read the handoff, every page of it: call the Pappardelle MCP tool space_handoff_read, or run "pappardelle handoff read" if you have no such tool. Then record that you took it up with space_handoff_accept, or "pappardelle handoff accept". Change nothing before that. Then go on with the work from where it stopped.`;
 }
@@ -431,7 +432,7 @@ async function runDeps(
 			: bareAgentProfile(name, cli);
 	};
 
-	const registered = daos.registry.phase(key).kind === 'phase';
+	const before = daos.registry.phase(key);
 	const homeOf = (name: string, cli: HandoffCli): CliHome =>
 		cliHome(cli, profileOf(name, cli), worktree);
 	const recorded = {
@@ -535,7 +536,6 @@ async function runDeps(
 			),
 			stopped: old.stopped,
 			draft: old.draft,
-			note: row.note,
 			prs: (now?.prLinks ?? []).map(({url, number}) => ({
 				url,
 				pipeline: number === now?.prNumber ? (now.pipeline ?? null) : null,
@@ -577,12 +577,14 @@ async function runDeps(
 			const lookup = daos.registry.phase(key);
 			switch (lookup.kind) {
 				case 'phase': {
-					return lookup.phase !== 'closing';
+					if (lookup.phase !== 'starting') return lookup.phase === 'open';
+					// One that was open was closed since, and is being opened again.
+					return before.kind === 'phase' && before.phase === 'starting';
 				}
 
 				// idow run by hand registers no space, so there it is no news.
 				case 'unknown': {
-					return !registered;
+					return before.kind !== 'phase';
 				}
 
 				// No word that it closed.
@@ -732,12 +734,7 @@ async function handoffOf(
 	return (
 		(await agentSwitches.underWay(key)) ??
 		(await agentSwitches.cutOff(key)) ??
-		agentSwitches
-			.list(key)
-			.findLast(
-				({outcome}) =>
-					outcome?.kind === 'taken-up' || outcome?.kind === 'left-running',
-			) ??
+		agentSwitches.list(key).findLast(past => changedAgent(past)) ??
 		null
 	);
 }
@@ -803,15 +800,30 @@ export async function acceptHandoff(
 			`Read the whole handoff first. Not read yet: page ${unread.join(', ')} of ${pages.length}`,
 		);
 	const worktree = await getWorktreePath(spaceIdentities, key);
-	const lost = worktree === null ? [] : await lostFiles(dir, worktree);
+	const {lost, changed} =
+		worktree === null
+			? {lost: [], changed: []}
+			: await patchedFiles(dir, worktree);
 	if (!(await agentSwitches.accept(row.id, takeUp))) return none;
-	// Nothing waits for it any more, so this is what settles the switch.
-	if (underWay === null) await agentSwitches.finish(row.id, {kind: 'taken-up'});
+	// Its process died, so a new one settles the switch as that one would have.
+	if (underWay === null) {
+		const problem = deps.spawnRunner(row.id);
+		if (problem !== null) {
+			log.warn(`Could not settle agent switch ${row.id}: ${problem}`);
+			await agentSwitches.finish(row.id, {kind: 'taken-up'});
+		}
+	}
+
 	return {
 		kind: 'ok',
-		text:
-			lost.length === 0
-				? 'Recorded. Go on with the work.'
-				: `Recorded. These files had uncommitted changes when you took over, and have none now: ${lost.join(', ')}. Unless you meant that, take them from the handoff's patch part before you go on.`,
+		text: [
+			'Recorded. Go on with the work.',
+			lost.length > 0 &&
+				`These files had uncommitted changes when you took over, and have none now: ${lost.join(', ')}. Unless you meant that, take them from the handoff's patch part before you go on.`,
+			changed.length > 0 &&
+				`These files changed since the handoff was written: ${changed.join(', ')}. If you didn't change them, compare them with its patch part.`,
+		]
+			.filter(Boolean)
+			.join('\n\n'),
 	};
 }

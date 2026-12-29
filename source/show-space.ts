@@ -30,7 +30,7 @@ export function notShownMessage(key: string, reason: string): string {
 }
 
 export function switchingMessage(key: string): string {
-	return `${key} is moving to another agent…`;
+	return `${key} is switching to another agent…`;
 }
 
 export function startingMessage(key: string): string {

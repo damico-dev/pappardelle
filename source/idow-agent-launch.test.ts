@@ -159,7 +159,7 @@ test('idow hands a reopened space over to the agent profile it is given', async 
 			extraEnv: {IDOW_TEST_SWITCH: exit},
 		});
 	expect(await reopen('0')).toMatch(
-		'Moved from the agent it ran before to codex',
+		'Switched from the agent it ran before to codex',
 	);
 	expect(fs.readFileSync(launch, 'utf8').trim().split('\n')).toStrictEqual([
 		'switch-agent',
@@ -177,7 +177,7 @@ test('idow hands a reopened space over to the agent profile it is given', async 
 	);
 	expect(launchArgs()).not.toContain('--companion-only');
 	expect(String(await rejectionOf(reopen('1')))).toMatch(
-		'Could not move test-abc to codex: stub switch',
+		'Could not switch test-abc to codex: stub switch',
 	);
 });
 

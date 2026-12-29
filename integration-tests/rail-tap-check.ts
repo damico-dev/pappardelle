@@ -352,7 +352,8 @@ try {
 		outcome: null,
 		takeUp: null,
 	});
-	assert.equal((await backend.runtime.endAgent!(moving)).kind, 'killed');
+	const ended = await backend.runtime.endAgent!(moving);
+	assert.equal(ended.kind, 'killed');
 	await focusRail();
 	await tap('tap-1');
 	await untilFocused('agent');
@@ -361,7 +362,7 @@ try {
 	await daos.agentSwitches.finish('move', {kind: 'stopped', reason: 'fixture'});
 	await untilShown('tap-1');
 	console.log(
-		'PASS rail tap: a space that moves to another agent is shown, and only the move starts its agent',
+		'PASS rail tap: a space that switches to another agent is shown, and only the switch starts its agent',
 	);
 
 	// Closed by another process, its row stays until the next refresh.
