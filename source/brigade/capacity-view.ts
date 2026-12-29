@@ -11,6 +11,7 @@ import {
 import type {Capacity, PlacedRun} from './capacity-feed.ts';
 import type {CapacityText} from './capacity-rail.ts';
 import {
+	clipEnd,
 	formatLifts,
 	formatShare,
 	formatSpan,
@@ -32,6 +33,8 @@ const WIDE = 60;
 const MAX_BAR = 20;
 const MIN_BAR = 6;
 const BEFORE_BAR = '  ';
+/** The most of a window's line that the name before it takes. */
+const MAX_NAME_SHARE = 0.4;
 
 const BLANK: CapacityLine = [];
 
@@ -200,13 +203,15 @@ const windowRows = (
 			const window = windowLabel(quota.windowMinutes);
 			return {
 				quota,
-				of:
+				of: clipEnd(
 					models?.full ??
-					(window === undefined
-						? quota.name.toLowerCase()
-						: width >= WIDE
-							? 'all models'
-							: ''),
+						(window === undefined
+							? quota.name.toLowerCase()
+							: width >= WIDE
+								? 'all models'
+								: ''),
+					Math.floor(width * MAX_NAME_SHARE),
+				),
 				window: window ?? '',
 				reset: quota.resetsAt === null ? '' : shortReset(quota.resetsAt, now),
 			};
@@ -315,7 +320,11 @@ function runLines(
 				]
 			: [
 					[{text: `  ${about[index]!}`, tone: 'plain'}] as CapacityLine,
-					...wrapped(placeOf(run).text, placeOf(run).tone, {indent: 4, width}),
+					...wrapped(placeOf(run).text, placeOf(run).tone, {
+						indent: 4,
+						width,
+						isPath: true,
+					}),
 				],
 	);
 }
@@ -323,8 +332,21 @@ function runLines(
 const wrapped = (
 	text: string,
 	tone: CapacityText['tone'],
-	{indent, width}: {indent: number; width: number},
+	{
+		indent,
+		width,
+		isPath = false,
+	}: {
+		indent: number;
+		width: number;
+		/** Broken anywhere, with each space kept. */
+		isPath?: boolean;
+	},
 ): CapacityLine[] =>
-	wrapAnsi(text, Math.max(1, width - indent), {hard: true})
+	wrapAnsi(text, Math.max(1, width - indent), {
+		hard: true,
+		trim: !isPath,
+		wordWrap: !isPath,
+	})
 		.split('\n')
 		.map(line => [{text: ' '.repeat(indent) + line, tone}]);

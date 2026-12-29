@@ -4,7 +4,11 @@ import {
 	REPORTS,
 	type OnCapacity,
 } from '../../test/helpers/brigade-accounts.ts';
-import {capacityReport, READ_AT} from '../../test/helpers/brigade-reports.ts';
+import {
+	capacityReport,
+	READ_AT,
+	WEEK_RESET,
+} from '../../test/helpers/brigade-reports.ts';
 import type {PlacedRun} from './capacity-feed.ts';
 import {capacityViewLines} from './capacity-view.ts';
 import {shortReset} from './format.ts';
@@ -71,6 +75,39 @@ test('a quota with no window is shown by its name', () => {
 		expect(
 			drawn(capacityOf(report), width).some(line => /credits .*12%/.test(line)),
 		).toBe(true);
+});
+
+test('a long quota name leaves the shares and reset times whole', () => {
+	const report = capacityReport({
+		codex: {
+			quotas: [
+				{
+					name: 'Ordinary usage (workspace owner credits depleted)',
+					used: 1,
+					resets_at: WEEK_RESET,
+				},
+			],
+		},
+	});
+	for (const width of [60, 36]) {
+		const lines = drawn(capacityOf(report), width);
+		expect(lines.find(line => line.includes('ordinary'))).toMatch(/… .*100% /);
+		expect(Math.max(...lines.map(({length}) => length))).toBeLessThanOrEqual(
+			width,
+		);
+	}
+});
+
+test('a wrapped directory keeps its spaces', () => {
+	const cwd = '/dev/workspace with spaces /suffix/project';
+	const lines = drawn(capacityOf(REPORTS.free, {runs: [run({cwd})]}), 36);
+	const at = lines.findIndex(line => line.includes('sol-000001'));
+	expect(
+		lines
+			.slice(at + 1)
+			.map(line => line.slice(4))
+			.join(''),
+	).toBe(cwd);
 });
 
 test('a limit says its cause and end once, however many models it is on', () => {

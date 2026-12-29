@@ -139,6 +139,9 @@ export function formatCapacity(
 	].join('\n');
 }
 
+export const clipEnd = (text: string, width: number): string =>
+	text.length <= width ? text : `${text.slice(0, width - 1)}…`;
+
 export const oneLine = (text: string): string =>
 	text.replaceAll(/\s+/g, ' ').trim();
 

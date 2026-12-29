@@ -183,18 +183,16 @@ export function openCapacityFeed(
 		if (signal.aborted || capacity.kind === 'off') return;
 		const read = taken('accounts', outcome);
 		if (!read) return;
-		if (oldestReading(read.accounts) > oldestReading(capacity.accounts ?? []))
+		const {accounts: before} = capacity;
+		const isReadAgain = (account: string) =>
+			readAtOf(read.accounts, account) !== readAtOf(before, account);
+		if (read.accounts.some(({name}) => isReadAgain(name)))
 			setProblem('refresh', undefined);
 		update({
 			accounts: read.accounts,
-			refreshFailures: capacity.refreshFailures.filter(({account}) => {
-				const readAt = (accounts: BrigadeAccount[] | null) =>
-					accounts?.find(({name}) => name === account)?.quotasReadAt;
-				return (
-					capacity.kind === 'on' &&
-					readAt(read.accounts) === readAt(capacity.accounts)
-				);
-			}),
+			refreshFailures: capacity.refreshFailures.filter(
+				({account}) => !isReadAgain(account),
+			),
 		});
 	};
 
@@ -377,6 +375,9 @@ export function openCapacityFeed(
 		},
 	};
 }
+
+const readAtOf = (accounts: readonly BrigadeAccount[] | null, name: string) =>
+	accounts?.find(account => account.name === name)?.quotasReadAt;
 
 /** When the quotas read longest ago were read; 0 when none were. */
 function oldestReading(accounts: readonly BrigadeAccount[]): number {

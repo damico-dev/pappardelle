@@ -294,7 +294,21 @@ cat "$(dirname "$0")/brigade-$1.json"`,
 	expect(problem()).toContain('no network');
 	expect(reads(fake)).toBe(2);
 
-	fakeBrigadeIn(fake.bin, report(READ_AT));
+	// One account read again says a refresh went through, though another stays old.
+	const {accounts, ...rest} = reportReadAt(READ_AT - 3600) as {
+		accounts: Array<Record<string, unknown>>;
+	};
+	fakeBrigadeIn(fake.bin, {
+		...report(READ_AT),
+		capacity: {
+			...rest,
+			accounts: accounts.map(account =>
+				account['account'] === 'codex'
+					? {...account, quotas_read_at: READ_AT}
+					: account,
+			),
+		},
+	});
 	clock.pass(FEED_READ_EVERY_MS);
 	await until(() => problem() === undefined);
 });

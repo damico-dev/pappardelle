@@ -8,7 +8,13 @@ import {
 	type Level,
 } from './account-groups.ts';
 import type {Capacity} from './capacity-feed.ts';
-import {formatShare, formatSpan, shortReset, windowLabel} from './format.ts';
+import {
+	clipEnd,
+	formatShare,
+	formatSpan,
+	shortReset,
+	windowLabel,
+} from './format.ts';
 import {OLD_READING_MS} from './limits.ts';
 import type {BrigadeAccount} from './port.ts';
 
@@ -154,9 +160,6 @@ function windowTexts(
 		0,
 	);
 }
-
-const clipEnd = (text: string, width: number): string =>
-	text.length <= width ? text : `${text.slice(0, width - 1)}…`;
 
 /** Two accounts of one harness often differ only at the end. */
 function clipMiddle(text: string, width: number): string {
