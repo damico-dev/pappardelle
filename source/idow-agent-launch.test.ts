@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {test, expect} from 'bun:test';
 import {terminalCore} from '../test/helpers/fake-terminal-core.ts';
+import {fakeBrigadeIn} from '../test/helpers/fake-brigade.ts';
 import {rejectionOf} from '../test/helpers/thrown.ts';
 import {stringify} from 'yaml';
 import {agentRulesFlags} from './companion-rules.ts';
@@ -843,7 +844,7 @@ test('a space whose last-run agent profile is gone launches the configured one a
 	const stdout = await fixture.run({open: true});
 	expect(launchArg('--agent-command')).toBe('codex');
 	expect(stdout).toContain(
-		'The space last ran agent profile "opus", which is no longer in agent_profiles; launching codex, so its conversation won\'t resume',
+		'The space last ran agent profile "opus", which is no longer defined; launching codex, so its conversation won\'t resume',
 	);
 });
 
@@ -901,4 +902,48 @@ test('a claude space with no recorded session keeps its other resume flags', asy
 
 	await fixture.run();
 	expect(launchArg('--agent-resume-args')).toBe('--continue --fork-session');
+});
+
+test("idow opens a space on the agent of brigade's roster its profile stands for, and on the profile itself when brigade fails", async () => {
+	const fixture = setup();
+	const brigade = fakeBrigadeIn(fixture.bin);
+	fs.writeFileSync(
+		path.join(fixture.main, '.pappardelle.local.yml'),
+		stringify({
+			brigade: {enabled: true},
+			agent_profile: 'mine',
+			agent_env: {SHARED: '1'},
+			agent_profiles: {
+				mine: {command: 'claude', model: 'opus', effort: 'high'},
+			},
+		}),
+	);
+	const launched = () => {
+		const args = fs.readFileSync(fixture.launchArgs, 'utf8').split('\n');
+		const after = (flag: string) => args[args.indexOf(flag) + 1];
+		return {
+			start: after('--agent-start'),
+			flags: after('--agent-launch-flags'),
+			env: after('--agent-env'),
+			isResumable: !args.includes('--not-resumable'),
+		};
+	};
+
+	// Nothing of the roster was kept yet, so idow reads it first.
+	await fixture.run();
+	expect(launched()).toStrictEqual({
+		start: `'${brigade.path}' open opus --account claude --effort high --`,
+		flags: '',
+		env: 'SHARED=1',
+		isResumable: false,
+	});
+
+	fakeBrigadeIn(fixture.bin, {body: 'echo "brigade: bad roster" >&2; exit 1'});
+	const output = await fixture.run();
+	expect(launched()).toMatchObject({
+		start: 'claude',
+		flags: '--model opus --effort high',
+		isResumable: true,
+	});
+	expect(output).toContain('bad roster');
 });

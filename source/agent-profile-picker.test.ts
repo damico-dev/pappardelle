@@ -4,9 +4,15 @@ import {
 	agentPickerHeight,
 	agentPopupList,
 	agentProfileRequest,
+	choiceDetail,
+	chosenName,
 	cutAgentProfileName,
 	filterAgentProfiles,
+	openingEfforts,
+	rosterChoices,
 	withAgentProfilePick,
+	withEffortStep,
+	type AgentProfileChoice,
 } from './agent-profile-picker.ts';
 import {displayWidth} from './text-measure.ts';
 
@@ -97,6 +103,52 @@ test("filterAgentProfiles matches the profile's-agent row by its label", () => {
 
 test('filterAgentProfiles keeps the full list in order for an empty query', () => {
 	expect(names(' ')).toStrictEqual(choices.map(choice => choice.name));
+});
+
+const ROSTER = rosterChoices([
+	{
+		name: 'opus',
+		agentClass: 'standard',
+		bestFor: 'code',
+		efforts: ['low', 'high'],
+	},
+	{name: 'fast', agentClass: null, bestFor: null, efforts: []},
+]);
+
+test('the arrows step a roster agent through its efforts, from its default to its last', () => {
+	const [opus, fast] = ROSTER as [AgentProfileChoice, AgentProfileChoice];
+	let efforts = {};
+	const steps = ([1, 1, 1, -1, -1, -1] as const).map(step => {
+		efforts = withEffortStep(efforts, opus, step);
+		return chosenName(opus, efforts);
+	});
+	expect(steps).toStrictEqual([
+		'opus:low',
+		'opus:high',
+		'opus:high',
+		'opus:low',
+		'opus',
+		'opus',
+	]);
+	expect(chosenName(fast, withEffortStep({}, fast, 1))).toBe('fast');
+	const old = {name: 'codex', source: 'x'};
+	expect(chosenName(old, withEffortStep({}, old, 1))).toBe('codex');
+});
+
+test("the list opens on the picked agent at its effort, else on the profile's own", () => {
+	const opened = (picked?: string) =>
+		openingEfforts(agentProfileRequest(ROSTER, 'opus:high', picked));
+	expect(opened()).toStrictEqual({opus: 'high'});
+	expect(opened('opus:low')).toStrictEqual({opus: 'low'});
+});
+
+test("a roster agent's row says its room once brigade has answered", () => {
+	const [opus, fast] = ROSTER as [AgentProfileChoice, AgentProfileChoice];
+	expect(choiceDetail(opus, null)).toBe('… · standard · code');
+	expect(choiceDetail(opus, new Map([['opus', 'low']]))).toBe(
+		'low · standard · code',
+	);
+	expect(choiceDetail(fast, new Map())).toBe('room unknown');
 });
 
 test('cutAgentProfileName cuts wide names by display width, not characters', () => {

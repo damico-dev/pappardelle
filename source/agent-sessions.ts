@@ -51,7 +51,7 @@ export interface AgentSessionsDao {
 		key: string,
 		sessions: ReadonlyMap<string, AgentSession>,
 	): Promise<void>;
-	/** Forget every session recorded in a space. */
+	/** Forget every session recorded in a space, and the accounts they were on. */
 	clear(key: string): Promise<void>;
 }
 

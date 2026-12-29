@@ -2,7 +2,7 @@
 
 # start-agent-session.sh - Ensure agent and companion tmux sessions exist for an issue
 #
-# Usage: start-agent-session.sh --issue-key <KEY> --repo-name <NAME> --worktree <PATH> [--backend <NAME>] [--agent-session <NAME> --companion-session <NAME> --legacy-agent-session <NAME>] [--init-cmd <CMD>] [--no-prompt] [--companion-command <CMD>] [--no-agent] [--companion-only] [--relaunch-agent <ID>] [--skip-permissions] [--agent-command <CMD>] [--agent-args <ARGS>] [--agent-resume-args <ARGS>] [--agent-prompt-args <TEMPLATE>] [--agent-is-claude <true|false>] [--agent-launch-flags <FLAGS>] [--agent-env <NAME=VALUE>]...
+# Usage: start-agent-session.sh --issue-key <KEY> --repo-name <NAME> --worktree <PATH> [--backend <NAME>] [--agent-session <NAME> --companion-session <NAME> --legacy-agent-session <NAME>] [--init-cmd <CMD>] [--no-prompt] [--companion-command <CMD>] [--no-agent] [--companion-only] [--relaunch-agent <ID>] [--not-resumable] [--no-codex-daemon] [--skip-permissions] [--agent-start <LINE>] [--agent-command <CMD>] [--agent-args <ARGS>] [--agent-resume-args <ARGS>] [--agent-prompt-args <TEMPLATE>] [--agent-is-claude <true|false>] [--agent-launch-flags <FLAGS>] [--agent-env <NAME=VALUE>]...
 #
 # Creates detached tmux sessions with the names `pappardelle space get` reports
 # for the space:
@@ -37,13 +37,17 @@
 # --skip-permissions: pass --dangerously-skip-permissions to claude (claude agents only)
 # --agent-launch-flags: the agent profile's model/effort flags, then (claude
 #                     only) the deprecated claude.extra_args, already
-#                     rendered and shell-quoted by resolve-agent-config.sh
+#                     rendered and shell-quoted by idow's agent-launch
 #                     (e.g. "-m gpt-5.5 -c model_reasoning_effort=high").
 #                     Empty or omitted means no flag at all (the agent's
 #                     own default wins).
+# --not-resumable: the pane restores nothing its last program reported, since
+#              only this command line starts the agent as it ran before.
+# --no-codex-daemon: Codex runs on a login whose daemon can't be reached here.
+# --agent-start: what the launch line begins with, when it isn't
+#                     --agent-command: `brigade open <agent> ... --`.
 # --agent-command / --agent-args / --agent-resume-args / --agent-is-claude:
-#                     the agent profile resolved by resolve-agent-config.sh
-#                     (agent_profiles.<name> in .pappardelle.yml). --agent-is-claude
+#                     the agent profile idow launches on. --agent-is-claude
 #                     (pre-trust, --name/model/effort/dsp injection) is
 #                     required with --agent-command. Without --agent-command
 #                     the built-in claude agent profile runs, resuming with
@@ -74,6 +78,8 @@ BACKEND="tmux"
 LEGACY_AGENT_SESSION=""
 NO_AGENT=false
 COMPANION_ONLY=false
+RESUMABLE=true
+CODEX_DAEMON=true
 RELAUNCH_AGENT_SESSION_ID=""
 AGENT_PROFILE_ENV=()
 RUNTIME_ENV_ARGS=()
@@ -94,6 +100,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --companion-only)
             COMPANION_ONLY=true
+            shift
+            ;;
+        --not-resumable)
+            RESUMABLE=false
+            shift
+            ;;
+        --no-codex-daemon)
+            CODEX_DAEMON=false
             shift
             ;;
         --relaunch-agent)
@@ -207,7 +221,7 @@ fi
 # Codex is attached to its app-server daemon, so its prompts are read and
 # answered there (source/codex-daemon.ts). Without the daemon it launches
 # in-process as before.
-if [[ "$NO_AGENT" != true && "$COMPANION_ONLY" != true ]] && is_codex_command "$AGENT_COMMAND"; then
+if [[ "$NO_AGENT" != true && "$COMPANION_ONLY" != true && "$CODEX_DAEMON" == true ]] && is_codex_command "$AGENT_COMMAND"; then
     # shellcheck source=scripts/state-cli.sh
     source "$SCRIPT_DIR/state-cli.sh"
     CODEX_REMOTE_ARGS="$(_pappardelle_internal --internal-codex-daemon codex-daemon-cli.ts \
@@ -218,7 +232,7 @@ if [[ "$NO_AGENT" != true && "$COMPANION_ONLY" != true ]] && is_codex_command "$
 fi
 
 build_agent_words bash_quoted
-AGENT_CMD="${AGENT_COMMAND}${LAUNCH_FLAGS}${NAME_FLAG}"
+AGENT_CMD="${AGENT_START}${LAUNCH_FLAGS}${NAME_FLAG}"
 FINAL_CMD="${AGENT_CMD}${PROMPT_WORDS:+ $PROMPT_WORDS}"
 if [[ -n "$AGENT_RESUME_ARGS" ]]; then
     RESUME_CMD="${AGENT_CMD} ${AGENT_RESUME_ARGS}${RESUME_PROMPT_WORDS:+ $RESUME_PROMPT_WORDS}"
@@ -234,6 +248,9 @@ if [[ "$BACKEND" != tmux ]]; then
         --companion-command "$COMPANION_COMMAND" "${RUNTIME_ENV_ARGS[@]}")
     if [[ "$COMPANION_ONLY" == true ]]; then
         RUNTIME_ARGS+=(--companion-only)
+    fi
+    if [[ "$RESUMABLE" != true ]]; then
+        RUNTIME_ARGS+=(--not-resumable)
     fi
     if [[ "$NO_AGENT" == true ]]; then
         RUNTIME_ARGS+=(--no-agent)
@@ -341,7 +358,8 @@ discard_launch() {
 # PANE_ARGV, RESUME_MONITOR_TOKEN, RESUME_TOKEN_HASH and RESUME_PIPE. Without the binary the
 # pane gets the plain handoff and no token.
 prepare_launch() {
-    local pane="$1" command="$2" report_exit="$3" word index=0
+    local pane="$1" command="$2" report_exit="$3" word index=0 restore=1
+    if [[ "$pane" == agent && "$RESUMABLE" != true ]]; then restore=0; fi
     PANE_ARGV=()
     RESUME_MONITOR_TOKEN=""
     RESUME_TOKEN_HASH=""
@@ -355,7 +373,7 @@ prepare_launch() {
                 *) PANE_ARGV+=("$word") ;;
             esac
             index=$((index + 1))
-        done < <("${STATUS_MONITOR[@]}" prepare "$REPO_NAME" "$ISSUE_KEY" "$pane" "$WORKTREE_PATH" "$report_exit" "$command" 2>/dev/null)
+        done < <("${STATUS_MONITOR[@]}" prepare "$REPO_NAME" "$ISSUE_KEY" "$pane" "$WORKTREE_PATH" "$report_exit" "$restore" "$command" 2>/dev/null)
     fi
     if [[ ${#PANE_ARGV[@]} -eq 0 ]]; then
         RESUME_MONITOR_TOKEN=""

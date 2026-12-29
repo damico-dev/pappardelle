@@ -114,8 +114,12 @@ test('a required setting is not called missing while the file that may hold it c
 async function checkOutside(home: string) {
 	const repository = await openConfig({
 		async read() {
-			const {layers, brigade} = await memoryConfigSource({home}).read();
-			return {scope: {kind: 'home-only'}, layers: layers.slice(0, 1), brigade};
+			const read = await memoryConfigSource({home}).read();
+			return {
+				...read,
+				scope: {kind: 'home-only'},
+				layers: read.layers.slice(0, 1),
+			};
 		},
 	});
 	const out: string[] = [];

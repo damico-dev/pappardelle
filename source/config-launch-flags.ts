@@ -27,8 +27,7 @@ export const PROMPT_PLACEHOLDER = '{prompt}';
  * The built-in defaults an agent profile gets (scripts/builtin-agents.json).
  * The claude entry follows the claude gate rather than the basename, so a
  * wrapper with `is_claude: true` gets it and a `claude` with
- * `is_claude: false` doesn't. String inspection only, so
- * resolve-agent-config.sh applies the same rule.
+ * `is_claude: false` doesn't.
  */
 export function builtinAgentDefaults(
 	definition: Pick<AgentProfileConfig, 'command' | 'is_claude'>,
@@ -59,8 +58,7 @@ export function builtinPromptFlag(
 
 /**
  * Model ids like `claude-opus-5[1m]` carry glob characters, so anything that
- * isn't a bare token is single-quoted. resolve-agent-config.sh quotes the same
- * way, which keeps TUI- and idow-created launch lines identical.
+ * isn't a bare token is single-quoted.
  */
 export function quoteLaunchValue(value: string): string {
 	return /^[A-Za-z0-9._-]+$/.test(value) ? value : shellQuote(value);
@@ -172,9 +170,7 @@ export function resumeOrLaunch(resume: string, fresh: string): string {
 /**
  * Whether a command string gets claude treatment (pre-trust, --name/model/
  * effort/dsp injection): basename of the first whitespace-separated token
- * equals 'claude'. String inspection only — no probing the binary — so the
- * bash resolver (resolve-agent-config.sh) can apply the identical rule. An agent
- * profile's explicit `is_claude` overrides this.
+ * equals 'claude'. An agent profile's explicit `is_claude` overrides this.
  */
 export function isClaudeCommand(command: string): boolean {
 	return commandBasename(command) === 'claude';

@@ -233,3 +233,21 @@ test('lists only the runs going, wherever they run', async () => {
 		],
 	});
 });
+
+test('only a brigade that refuses the command itself has no open; one that fails may have it', async () => {
+	const canOpen = async (fake: FakeBrigade) =>
+		brigadeCli(fake.path, process.env).canOpen();
+	expect(await canOpen(fakeBrigade())).toBe('yes');
+	expect(
+		await canOpen(
+			fakeBrigade({
+				body: `echo "error: unrecognized subcommand 'open'" >&2; exit 2`,
+			}),
+		),
+	).toBe('no');
+	expect(
+		await canOpen(
+			fakeBrigade({body: 'echo "brigade: bad roster" >&2; exit 1'}),
+		),
+	).toBe('unknown');
+});

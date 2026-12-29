@@ -30,6 +30,11 @@ export type PreparedLaunch = {
 	command: string;
 	/** Mark the prompt when the command exits, so the agent's exit shows. */
 	reportExit: boolean;
+	/**
+	 * False when only this command starts the program as it ran before, so what
+	 * the pane's last program reported of how to resume it is not used.
+	 */
+	resumable?: false;
 	cwd: string;
 	env: Readonly<Record<string, string>>;
 };

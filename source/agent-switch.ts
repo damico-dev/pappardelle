@@ -43,7 +43,12 @@ export type AgentSwitch = {
 		/** The conversation it left, or null when its hook recorded none. */
 		sessionId: string | null;
 	};
-	to: {agentProfile: string; cli: HandoffCli};
+	to: {
+		agentProfile: string;
+		cli: HandoffCli;
+		/** What it was asked for by and the account chosen, when brigade starts it. */
+		roster?: {name: string; account: string | null};
+	};
 	/** The space that asked for it, or null for the chef. */
 	requestedBy: string | null;
 	note: string | null;

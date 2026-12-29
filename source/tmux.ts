@@ -5016,6 +5016,7 @@ export async function ensureAgentSession(
 		identity,
 		{kind: 'agent'},
 		launch.cwd,
+		launch.resumable,
 	);
 	try {
 		await readTmux(

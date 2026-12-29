@@ -121,11 +121,24 @@ team_prefix: ENG
 #     model_args: --model {model}           # Required before another CLI can take a model
 # agent_profile: codex                      # Global default agent profile (default: claude)
 
-# Read how much of its usage windows each account has left from brigade
-# (https://github.com/sddamico/brigade), for `pappardelle capacity` and agents'
-# agent_capacity tool. Off by default; an error if it isn't installed.
+# Launch spaces on brigade's roster of agents
+# (https://github.com/sddamico/brigade), and read how much of its usage windows
+# each account has left, for `pappardelle capacity` and agents' agent_capacity
+# tool. Off by default; an error if it isn't installed. agent_profile: then also
+# takes an agent of the roster, such as opus or opus:high, and a name from
+# agent_profiles: launches the roster agent it stands for. See "Brigade" in
+# pappardelle-config.md for a config before and after.
 # brigade:
 #   enabled: true
+# agent_profile: opus:high
+# agent_args:                               # For the agents brigade starts, by CLI
+#   codex: --yolo
+
+# Environment variables every agent starts with, brigade or not. A workspace
+# profile's or sous_chef's own agent_env replaces the whole map, and an agent
+# profile's env goes over it.
+# agent_env:
+#   CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: '1'
 
 # Auto-remove spaces from the rail when the tracker reports their issue as
 # completed or canceled. Same teardown as pressing `d` (runs pre_workspace_deinit,

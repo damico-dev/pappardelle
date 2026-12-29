@@ -218,15 +218,12 @@ section "resolve-agent-config.sh keeps the project config beside an empty local 
 write_config_layers "version: 1
 workspace_aware_agents: true
 initialization_command: /init-workspace
-agent_profile: codex
-agent_profiles:
-  codex:
-    command: codex"
+companion_command: lazygit"
 : > "$(layer_file local)"
 RESOLVED=$("$SCRIPT_DIR/resolve-agent-config.sh" \
     --config "$(layer_file project)" \
     --local-config "$(layer_file local)")
-assert_eq "agent_command" "codex" "$(jq -r '.agent_command' <<<"$RESOLVED")"
+assert_eq "companion_command" "lazygit" "$(jq -r '.companion_command' <<<"$RESOLVED")"
 assert_eq "init_cmd" "/init-workspace" "$(jq -r '.init_cmd' <<<"$RESOLVED")"
 assert_eq "workspace_aware" "true" "$(jq -r '.workspace_aware' <<<"$RESOLVED")"
 

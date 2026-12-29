@@ -7,7 +7,7 @@ import type {
 	Limit,
 	Quota,
 } from './port.ts';
-import type {ProfileRoom} from './profile-match.ts';
+import type {ProfileRoom} from './profile-rooms.ts';
 import type {AgentRooms, Room, UnknownRoom} from './room.ts';
 
 const HOUR = 60;
@@ -161,7 +161,7 @@ function formatLifts(lifts: Limit['lifts']): string {
 }
 
 function agentLines(agents: readonly AgentRooms[]): string[] {
-	return table(
+	return indented(
 		agents.flatMap(({agent, agentClass, routes}) =>
 			routes.map(({account, model, room}) => [
 				agent,
@@ -174,7 +174,7 @@ function agentLines(agents: readonly AgentRooms[]): string[] {
 }
 
 function profileLines(profiles: readonly ProfileRoom[]): string[] {
-	return table(
+	return indented(
 		profiles.map(({profile, agent, effort, account, room}) => [
 			profile,
 			agent === null ? '-' : [agent, effort].filter(Boolean).join(':'),
@@ -184,15 +184,22 @@ function profileLines(profiles: readonly ProfileRoom[]): string[] {
 	);
 }
 
-/** Indented lines with every column but the last padded to its widest. */
-function table(rows: readonly string[][]): string[] {
+/** Lines with every column but the last padded to its widest. */
+export function table(rows: readonly string[][]): string[] {
 	const width = (column: number) =>
 		Math.max(...rows.map(row => row[column]!.length));
-	return rows.map(
-		row =>
-			`  ${row.map((cell, column) => (column === row.length - 1 ? cell : cell.padEnd(width(column)))).join('  ')}`,
+	return rows.map(row =>
+		row
+			.map((cell, column) =>
+				column === row.length - 1 ? cell : cell.padEnd(width(column)),
+			)
+			.join('  ')
+			.trimEnd(),
 	);
 }
+
+const indented = (rows: readonly string[][]): string[] =>
+	table(rows).map(line => `  ${line}`);
 
 const iso = (at: number | null): string | null =>
 	at === null ? null : new Date(at).toISOString();
@@ -226,12 +233,16 @@ export function capacityJson(
 	};
 }
 
+/** A room as plain data, its reset in ISO 8601. */
+export const roomJson = (room: Room) =>
+	room.kind === 'limited' ? {...room, until: iso(room.until)} : room;
+
 function withReading<
 	Read extends {room: Room; quotas: Quota[]; quotasReadAt: number | null},
 >({room, quotas, quotasReadAt, ...rest}: Read, now: number) {
 	return {
 		...rest,
-		room: room.kind === 'limited' ? {...room, until: iso(room.until)} : room,
+		room: roomJson(room),
 		...readingJson(quotas, quotasReadAt, now),
 	};
 }

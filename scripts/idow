@@ -208,105 +208,88 @@ fi
 
 LOCAL_CONFIG_PATH=$(resolve_repo_config .pappardelle.local.yml)
 
-# An existing space relaunches on the agent profile it last ran, so a config
-# that switched agents doesn't strand the conversation recorded under the old
-# one, and a space that ran none launches on the one config gives it, a line
-# cook's included (resumeAgentProfile() in source/config.ts). The notice waits
-# for the launch: a tracker project can re-select the profile, and an agent
-# already running isn't relaunched.
-resume_agent_profile() {
-    local json kind name configured last_run
-    local this_open=()
+# read_agent_launch [--start]: sets AGENT_* to what the space's agent launches
+# on, resolved by the TUI's own code (agent-launch in source/state-cli.ts): the
+# agent profile forced here, else the one the space last ran, whose
+# conversation it keeps, else the one config gives it. --start is the launch
+# itself, once nothing else starts the agent: it is recorded, and for an agent
+# that brigade starts its account is chosen.
+read_agent_launch() {
+    local json agent_env env_var line
+    local query=(--project-root "$REPO_ROOT" --main-root "$MAIN_REPO_ROOT" --repo "$REPO_NAME" --profile "$SELECTED_PROFILE" "$@")
+    if [[ -n "$FORCED_AGENT_PROFILE" ]]; then
+        query+=(--agent-profile "$FORCED_AGENT_PROFILE")
+    fi
     if [[ "$STATION_CHEF" == true ]]; then
-        this_open+=(--station-chef)
+        query+=(--station-chef)
     fi
     if [[ "$IS_NEW_ISSUE" == true ]]; then
-        this_open+=(--created-issue)
+        query+=(--created-issue)
     fi
-    json=$(pappardelle_state resume-agent-profile --project-root "$REPO_ROOT" --main-root "$MAIN_REPO_ROOT" --repo "$REPO_NAME" --profile "$1" "${this_open[@]}" -- "$ISSUE_KEY" 2>"$STATE_CLI_ERRORS") ||
-        error "Could not look up the agent profile $ISSUE_KEY last ran: $(cat "$STATE_CLI_ERRORS")"
-    jq -e 'has("kind") and has("name")' <<< "$json" >/dev/null 2>&1 ||
-        error "Could not read the agent profile $ISSUE_KEY last ran from: $json"
-    {
-        IFS= read -r -d '' kind
-        IFS= read -r -d '' name
-        IFS= read -r -d '' configured
-        IFS= read -r -d '' last_run
-    } < <(jq -j '[.kind, .name, .configured // "", .lastRun // ""][] + "\u0000"' <<< "$json")
-    RESUMED_AGENT_PROFILE="$name"
-    RESUME_NOTICE=""
-    RESUME_WARNING=""
-    case "$kind" in
-        last-run)
-            if [[ "$name" != "$configured" ]]; then
-                RESUME_NOTICE="Agent profile: $name (the space's last run; config has $configured)"
-            fi
-            ;;
-        last-run-undefined)
-            RESUME_WARNING="The space last ran agent profile \"$last_run\", which is no longer in agent_profiles; launching $name, so its conversation won't resume"
-            ;;
-    esac
-}
-
-# Resolve the agent profile with its rendered launch flags, the companion
-# command, and the per-profile initialization_command for the selected profile.
-# profiles.<name>.<field> beats the top-level <field>; an explicit empty
-# string at the profile level clears the inherited value. Called at each
-# point where SELECTED_PROFILE is assigned or changed. No model or effort ⇒
-# no flags at all, which is what keeps the launch identical for configs that
-# never mention them (STA-1829). Values come from the merged snapshot; the
-# layers are passed so each deprecation warning can name the file to edit.
-DEPRECATIONS_SHOWN=false
-resolve_agent_launch_config() {
-    local profile="$1"
-    local json agent_profile="$FORCED_AGENT_PROFILE"
-    RESUME_NOTICE=""
-    RESUME_WARNING=""
-    # The lookup is by key, which a description has only once its issue is created.
-    if [[ -z "$agent_profile" && -n "$ISSUE_KEY" ]]; then
-        resume_agent_profile "$profile"
-        agent_profile="$RESUMED_AGENT_PROFILE"
+    # A description has a key only once its issue is created.
+    if [[ -n "$ISSUE_KEY" ]]; then
+        query+=(-- "$ISSUE_KEY")
     fi
-    json=$("$SCRIPT_DIR/resolve-agent-config.sh" --config "$PROJECT_CONFIG_PATH" --local-config "$LOCAL_CONFIG_PATH" --home-config "$HOME_CONFIG_PATH" --merged "$CONFIG_PATH" --profile "$profile" --agent-profile "$agent_profile") ||
-        error "Could not resolve the agent config for profile $profile"
+    json=$(pappardelle_state agent-launch "${query[@]}" 2>"$STATE_CLI_ERRORS") ||
+        error "Could not resolve the agent launch${ISSUE_KEY:+ of $ISSUE_KEY}: $(cat "$STATE_CLI_ERRORS")"
+    jq -e 'has("agent_command")' <<< "$json" >/dev/null 2>&1 ||
+        error "Could not read the agent launch from: $json"
     # One jq pass, NUL-separated so empty and multi-line values survive.
-    local profile_init_cmd_set profile_init_cmd deprecations profile_deprecations agent_rules_flags agent_env
     {
-        IFS= read -r -d '' COMPANION_COMMAND
-        IFS= read -r -d '' SKIP_PERMISSIONS
-        IFS= read -r -d '' AGENT_MODEL
-        IFS= read -r -d '' AGENT_EFFORT
+        IFS= read -r -d '' AGENT_PROFILE
+        IFS= read -r -d '' AGENT_START
         IFS= read -r -d '' AGENT_COMMAND
+        IFS= read -r -d '' AGENT_IS_CLAUDE
         IFS= read -r -d '' AGENT_ARGS
         IFS= read -r -d '' AGENT_RESUME_ARGS
         IFS= read -r -d '' AGENT_PROMPT_ARGS
-        IFS= read -r -d '' AGENT_IS_CLAUDE
         IFS= read -r -d '' AGENT_SKILL_PREFIX
-        IFS= read -r -d '' AGENT_PROFILE
         IFS= read -r -d '' AGENT_LAUNCH_FLAGS
-        IFS= read -r -d '' agent_rules_flags
+        IFS= read -r -d '' AGENT_BY_BRIGADE
+        IFS= read -r -d '' AGENT_OTHER_LOGIN
         IFS= read -r -d '' agent_env
+        IFS= read -r -d '' AGENT_SUMMARY
+        IFS= read -r -d '' STARTED_SESSION_ID
+        IFS= read -r -d '' START_NOTICE
+        IFS= read -r -d '' START_WARNINGS
+    } < <(jq -j '[.agent_profile, .agent_start, .agent_command, .agent_is_claude, .agent_args, .agent_resume_args,
+        .agent_prompt_args, .agent_skill_prefix, .agent_launch_flags, .by_brigade, .other_login, (.agent_env | tojson),
+        (.summary | join("\n")), .session_id // "", .notice // "", (.warnings // [] | join("\n"))][] | tostring + "\u0000"' <<< "$json")
+    AGENT_ENV_ARGS=()
+    while IFS= read -r -d '' env_var; do
+        AGENT_ENV_ARGS+=(--agent-env "$env_var")
+    done < <(jq -j 'to_entries[] | "\(.key)=\(.value)\u0000"' <<< "$agent_env")
+}
+
+# Resolve the agent launch, the companion command, and the per-profile
+# initialization_command for the selected profile. profiles.<name>.<field>
+# beats the top-level <field>; an explicit empty string at the profile level
+# clears the inherited value. Called at each point where SELECTED_PROFILE is
+# assigned or changed. Values come from the merged snapshot; the layers are
+# passed so each deprecation warning can name the file to edit.
+DEPRECATIONS_SHOWN=false
+resolve_agent_launch_config() {
+    local json line
+    read_agent_launch
+    while IFS= read -r line; do
+        if [[ -n "$line" ]]; then log "$line"; fi
+    done <<< "$AGENT_SUMMARY"
+    json=$("$SCRIPT_DIR/resolve-agent-config.sh" --config "$PROJECT_CONFIG_PATH" --local-config "$LOCAL_CONFIG_PATH" --home-config "$HOME_CONFIG_PATH" --merged "$CONFIG_PATH" --profile "$SELECTED_PROFILE") ||
+        error "Could not resolve the agent config for profile $SELECTED_PROFILE"
+    # One jq pass, NUL-separated so empty and multi-line values survive.
+    local profile_init_cmd_set profile_init_cmd deprecations profile_deprecations
+    {
+        IFS= read -r -d '' COMPANION_COMMAND
+        IFS= read -r -d '' SKIP_PERMISSIONS
         IFS= read -r -d '' WORKSPACE_AWARE
         IFS= read -r -d '' INIT_CMD
         IFS= read -r -d '' profile_init_cmd_set
         IFS= read -r -d '' profile_init_cmd
         IFS= read -r -d '' deprecations
         IFS= read -r -d '' profile_deprecations
-    } < <(jq -j '[.companion_command, .skip_permissions, .model, .effort, .agent_command, .agent_args,
-        .agent_resume_args, .agent_prompt_args, .agent_is_claude, .agent_skill_prefix, .agent_profile, .agent_launch_flags, .agent_rules_flags, .agent_env, .workspace_aware, .init_cmd,
+    } < <(jq -j '[.companion_command, .skip_permissions, .workspace_aware, .init_cmd,
         .profile_init_cmd_set, .profile_init_cmd, .deprecation_warnings,
         .profile_deprecation_warnings][] | tostring | sub("\n+$"; "") + "\u0000"' <<< "$json")
-    AGENT_ENV_ARGS=()
-    local env_var
-    while IFS= read -r -d '' env_var; do
-        AGENT_ENV_ARGS+=(--agent-env "$env_var")
-    done < <(jq -j 'to_entries[] | "\(.key)=\(.value)\u0000"' <<< "$agent_env")
-    if [[ -n "$agent_rules_flags" ]]; then
-        AGENT_LAUNCH_FLAGS="${AGENT_LAUNCH_FLAGS:+$AGENT_LAUNCH_FLAGS }$agent_rules_flags"
-    fi
-    [[ -n "$AGENT_MODEL" ]] && log "Model: $AGENT_MODEL"
-    [[ -n "$AGENT_EFFORT" ]] && log "Effort: $AGENT_EFFORT"
-    [[ "$AGENT_COMMAND" != "claude" ]] && log "Agent: $AGENT_COMMAND"
 
     local warning
     # The top-level warnings don't depend on the profile, so they print once
@@ -330,9 +313,6 @@ resolve_agent_launch_config() {
     fi
     if [[ "$INIT_CMD" == /* ]]; then
         error "initialization_command \"$INIT_CMD\" includes the skill prefix. Write \"${INIT_CMD#/}\": the agent profile's skill_prefix is added at launch. The Pappardelle TUI offers to rewrite it."
-    fi
-    if [[ -n "$INIT_CMD" ]]; then
-        INIT_CMD="${AGENT_SKILL_PREFIX}${INIT_CMD}"
     fi
     return 0
 }
@@ -367,7 +347,7 @@ export PAPPARDELLE_BACKEND="$BACKEND"
 
 # From here on, read the merged config so home and local layers apply to
 # every field (profiles, team_prefix, providers, apps, links, hooks, ...),
-# not only the Claude settings that resolve-agent-config.sh layers itself.
+# not only those that resolve-agent-config.sh layers itself.
 MERGED_CONFIG_PATH=$(mktemp -t pappardelle-config.XXXXXX)
 CONFIG_RECORDS_PATH=$(mktemp -t pappardelle-records.XXXXXX)
 STATE_CLI_ERRORS=$(mktemp -t pappardelle-state-cli.XXXXXX)
@@ -605,8 +585,8 @@ if [[ "$1" == "--agent-profile" ]]; then
     fi
     shift 2
 
-    # Checked here rather than left to resolve-agent-config.sh, which only runs
-    # after the issue fetch and worktree setup.
+    # Checked here rather than left to read_agent_launch, which only runs after
+    # the issue fetch and worktree setup.
     if ! pappardelle_state check-agent-profile --project-root "$REPO_ROOT" --main-root "$MAIN_REPO_ROOT" "$FORCED_AGENT_PROFILE"; then
         exit 1
     fi
@@ -793,7 +773,7 @@ PROJECT_KEY="$SELECTED_PROFILE"
 # Get VCS label from profile (provider-agnostic, falls back to github.label)
 VCS_LABEL=$(yq -r ".profiles.$SELECTED_PROFILE.vcs.label // .profiles.$SELECTED_PROFILE.github.label // \"\"" "$CONFIG_PATH")
 
-resolve_agent_launch_config "$SELECTED_PROFILE"
+resolve_agent_launch_config
 
 log "Profile: $SELECTED_PROFILE, vars:$PROFILE_VAR_KEYS"
 
@@ -822,7 +802,7 @@ if [[ "$IS_NEW_ISSUE" == true ]]; then
     # The agent profile above was resolved before the issue had a key, without
     # asking what a station chef launches on.
     if [[ "$STATION_CHEF" == true ]]; then
-        resolve_agent_launch_config "$SELECTED_PROFILE"
+        resolve_agent_launch_config
     fi
 else
     # Fetch existing issue via provider
@@ -872,7 +852,7 @@ else
                 VCS_LABEL=$(yq -r ".profiles.$SELECTED_PROFILE.vcs.label // .profiles.$SELECTED_PROFILE.github.label // \"\"" "$CONFIG_PATH")
 
                 log "Profile updated: $SELECTED_PROFILE, vars:$PROFILE_VAR_KEYS"
-                [[ "$SELECTED_PROFILE" == "$PREVIOUS_PROFILE" ]] || resolve_agent_launch_config "$SELECTED_PROFILE"
+                [[ "$SELECTED_PROFILE" == "$PREVIOUS_PROFILE" ]] || resolve_agent_launch_config
             fi
         fi
     else
@@ -1033,7 +1013,7 @@ cd "$WORKTREE_PATH"
 
 # Step 6: Ensure the agent and companion run (always, regardless of --open)
 print_step 6 "Starting the agent and companion..."
-space_get --agent-profile "$AGENT_PROFILE" --field tmux --field agentSessions --field role --field parent --field launchPrompt || error "Workspace $ISSUE_KEY was not recorded"
+space_get --field tmux --field agentSessions || error "Workspace $ISSUE_KEY was not recorded"
 {
     IFS= read -r -d '' AGENT_SESSION_NAME
     IFS= read -r -d '' COMPANION_SESSION_NAME
@@ -1042,11 +1022,94 @@ space_get --agent-profile "$AGENT_PROFILE" --field tmux --field agentSessions --
     IFS= read -r -d '' PAPPARDELLE_TMUX_SOCKET
     IFS= read -r -d '' TMUX_SOCKET_FLAG
     IFS= read -r -d '' RECORDED_SESSION_ID
+} < <(jq -j --arg profile "$AGENT_PROFILE" '[.tmux.agentSession, .tmux.companionSession, .tmux.legacyAgentSession, .tmux.agentTarget, .tmux.socket, .tmux.socketFlag,
+    (.agentSessions[$profile] // "")][] + "\u0000"' <<< "$SPACE_GET")
+# start-agent-session.sh starts the sessions on the same socket.
+export PAPPARDELLE_TMUX_SOCKET
+# agent_live: whether the space's agent runs, as the backend tells it. An
+# agent back at its shell does not, though its terminal lives on. A backend
+# idow cannot reach stops it, since a guess either way would record the wrong
+# launch or start a second agent.
+agent_live() {
+    local status=0
+    pappardelle_runtime agent-live --repo "$REPO_NAME" -- "$ISSUE_KEY" 2>"$STATE_CLI_ERRORS" || status=$?
+    case "$status" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) error "Could not ask backend $BACKEND whether the agent of $ISSUE_KEY runs: $(cat "$STATE_CLI_ERRORS")" ;;
+    esac
+}
+# agent_running: on tmux, whether the agent session exists, so an agent back
+# at its shell counts (the relaunch check below handles it); elsewhere, whether
+# the agent itself runs.
+agent_running() {
+    if [[ "$BACKEND" == tmux ]]; then
+        tmux "$TMUX_SOCKET_FLAG" "$PAPPARDELLE_TMUX_SOCKET" has-session -t "$AGENT_SESSION_TARGET" 2>/dev/null
+        return
+    fi
+    agent_live
+}
+# A tmux session whose agent is back at its shell is ended and made again by
+# start-agent-session.sh. Its id is read first, so a session another launch
+# makes meanwhile is not the one ended.
+START_ARGS=()
+RELAUNCH_SESSION_ID=""
+if [[ "$BACKEND" == tmux ]] &&
+    SESSION_ID=$(tmux "$TMUX_SOCKET_FLAG" "$PAPPARDELLE_TMUX_SOCKET" display-message -p -t "$AGENT_SESSION_TARGET" '#{session_id}' 2>/dev/null) &&
+    [[ -n "$SESSION_ID" ]] && ! agent_live; then
+    RELAUNCH_SESSION_ID="$SESSION_ID"
+    START_ARGS+=(--relaunch-agent "$RELAUNCH_SESSION_ID")
+fi
+# move_to_forced_agent: hands the space's work to the agent profile asked for,
+# when it ran another one before. Fails when there is nothing to hand over, and
+# the space then launches as any other.
+move_to_forced_agent() {
+    local status=0 said
+    said=$(pappardelle_switch_agent --reopen --agent-profile "$FORCED_AGENT_PROFILE" -- "$ISSUE_KEY" 2>&1) || status=$?
+    case "$status" in
+        0) return 0 ;;
+        3)
+            if [[ -n "$said" ]]; then print_warning "Starting $AGENT_PROFILE without a handoff: $said"; fi
+            return 1
+            ;;
+        *) error "Could not switch $ISSUE_KEY to $AGENT_PROFILE: $said" ;;
+    esac
+}
+# start-agent-session.sh leaves a running agent alone, so the space keeps the
+# agent profile its agent was started with.
+AGENT_ALREADY_RUNNING=false
+if [[ -z "$RELAUNCH_SESSION_ID" ]] && agent_running; then
+    AGENT_ALREADY_RUNNING=true
+    # It may end meanwhile for an agent switch, which starts the next one.
+    # Off tmux the runtime holds the start back itself.
+    if [[ "$BACKEND" == tmux ]]; then START_ARGS+=(--companion-only); fi
+    if [[ -n "$FORCED_AGENT_PROFILE" ]]; then
+        print_warning "Agent session already running, so the agent profile override was not applied. Switch it with: pappardelle switch-agent $ISSUE_KEY --agent-profile $FORCED_AGENT_PROFILE"
+        # Read by idowSkippedAgentOverride() in source/session-routing.ts.
+        echo "PAPPARDELLE_AGENT_PROFILE_OVERRIDE=skipped"
+    fi
+elif [[ -n "$FORCED_AGENT_PROFILE" && "$FRESH_WORKSPACE" != true ]] && move_to_forced_agent; then
+    # The switch started the agent, and alone may start it again.
+    START_ARGS+=(--companion-only)
+    print_success "Switched from the agent it ran before to $AGENT_PROFILE, which starts from a handoff"
+else
+    read_agent_launch --start
+    RECORDED_SESSION_ID="$STARTED_SESSION_ID"
+    if [[ -n "$START_NOTICE" ]]; then print_success "$START_NOTICE"; fi
+    while IFS= read -r START_WARNING; do
+        if [[ -n "$START_WARNING" ]]; then print_warning "$START_WARNING"; fi
+    done <<< "$START_WARNINGS"
+fi
+# Read once it is settled which agent runs: the prompt is written for it.
+space_get --field role --field parent --field launchPrompt || error "Workspace $ISSUE_KEY was not recorded"
+{
     IFS= read -r -d '' SPACE_ROLE
     IFS= read -r -d '' SPACE_PARENT
     IFS= read -r -d '' LAUNCH_PROMPT
-} < <(jq -j --arg profile "$AGENT_PROFILE" '[.tmux.agentSession, .tmux.companionSession, .tmux.legacyAgentSession, .tmux.agentTarget, .tmux.socket, .tmux.socketFlag,
-    (.agentSessions[$profile] // ""), .role, (.parent // ""), (.launchPrompt // "")][] + "\u0000"' <<< "$SPACE_GET")
+} < <(jq -j '[.role, (.parent // ""), (.launchPrompt // "")][] + "\u0000"' <<< "$SPACE_GET")
+if [[ -n "$INIT_CMD" ]]; then
+    INIT_CMD="${AGENT_SKILL_PREFIX}${INIT_CMD}"
+fi
 # A space whose role opens on a skill gets it at every launch in place of the
 # profile's initialization_command, a reopened one too: a station chef picks its
 # epic back up from the brief, with or without a conversation to resume.
@@ -1054,8 +1117,6 @@ if [[ -n "$LAUNCH_PROMPT" ]]; then
     INIT_CMD="$LAUNCH_PROMPT"
     RESUME_MODE=false
 fi
-# start-agent-session.sh starts the sessions on the same socket.
-export PAPPARDELLE_TMUX_SOCKET
 # A new issue has no conversation of its own to resume. An existing issue keeps
 # its conversation even when its worktree was deleted and recreated:
 # {session_id} is the id the agent's hook recorded for this space under the
@@ -1095,7 +1156,7 @@ fi
 
 # One array for the resolved agent profile, appended to both start-agent-session.sh
 # and the terminal launchers below so the two launch paths can't drift.
-AGENT_FLAG_ARGS=(--agent-command "$AGENT_COMMAND" --agent-args "$AGENT_ARGS" --agent-resume-args "$AGENT_RESUME_ARGS" --agent-prompt-args "$AGENT_PROMPT_ARGS" --agent-is-claude "$AGENT_IS_CLAUDE" --agent-launch-flags "$AGENT_LAUNCH_FLAGS")
+AGENT_FLAG_ARGS=(--agent-start "$AGENT_START" --agent-command "$AGENT_COMMAND" --agent-args "$AGENT_ARGS" --agent-resume-args "$AGENT_RESUME_ARGS" --agent-prompt-args "$AGENT_PROMPT_ARGS" --agent-is-claude "$AGENT_IS_CLAUDE" --agent-launch-flags "$AGENT_LAUNCH_FLAGS")
 SESSION_NAME_ARGS=(--agent-session "$AGENT_SESSION_NAME" --companion-session "$COMPANION_SESSION_NAME")
 # The terminal launchers attach to the session start-agent-session.sh made,
 # where tmux ignores -e, so only it gets the agent profile's env.
@@ -1111,89 +1172,12 @@ if [[ "$SKIP_PERMISSIONS" == "true" ]]; then
     AGENT_SESSION_ARGS+=(--skip-permissions)
 fi
 AGENT_SESSION_ARGS+=("${AGENT_FLAG_ARGS[@]}")
-AGENT_SESSION_ARGS+=(--backend "$BACKEND")
-# agent_live: whether the space's agent runs, as the backend tells it. An
-# agent back at its shell does not, though its terminal lives on. A backend
-# idow cannot reach stops it, since a guess either way would record the wrong
-# launch or start a second agent.
-agent_live() {
-    local status=0
-    pappardelle_runtime agent-live --repo "$REPO_NAME" -- "$ISSUE_KEY" 2>"$STATE_CLI_ERRORS" || status=$?
-    case "$status" in
-        0) return 0 ;;
-        1) return 1 ;;
-        *) error "Could not ask backend $BACKEND whether the agent of $ISSUE_KEY runs: $(cat "$STATE_CLI_ERRORS")" ;;
-    esac
-}
-# agent_running: on tmux, whether the agent session exists, so an agent back
-# at its shell counts (the relaunch check below handles it); elsewhere, whether
-# the agent itself runs.
-agent_running() {
-    if [[ "$BACKEND" == tmux ]]; then
-        tmux "$TMUX_SOCKET_FLAG" "$PAPPARDELLE_TMUX_SOCKET" has-session -t "$AGENT_SESSION_TARGET" 2>/dev/null
-        return
-    fi
-    agent_live
-}
-# A tmux session whose agent is back at its shell is ended and made again by
-# start-agent-session.sh. Its id is read first, so a session another launch
-# makes meanwhile is not the one ended.
-RELAUNCH_SESSION_ID=""
-if [[ "$BACKEND" == tmux ]] &&
-    SESSION_ID=$(tmux "$TMUX_SOCKET_FLAG" "$PAPPARDELLE_TMUX_SOCKET" display-message -p -t "$AGENT_SESSION_TARGET" '#{session_id}' 2>/dev/null) &&
-    [[ -n "$SESSION_ID" ]] && ! agent_live; then
-    RELAUNCH_SESSION_ID="$SESSION_ID"
-    AGENT_SESSION_ARGS+=(--relaunch-agent "$RELAUNCH_SESSION_ID")
+AGENT_SESSION_ARGS+=(--backend "$BACKEND" "${START_ARGS[@]}")
+if [[ "$AGENT_BY_BRIGADE" == true ]]; then
+    AGENT_SESSION_ARGS+=(--not-resumable)
 fi
-# move_to_forced_agent: hands the space's work to the agent profile asked for,
-# when it ran another one before. Fails when there is nothing to hand over, and
-# the space then launches as any other.
-move_to_forced_agent() {
-    local status=0 said
-    said=$(pappardelle_switch_agent --reopen --agent-profile "$AGENT_PROFILE" -- "$ISSUE_KEY" 2>&1) || status=$?
-    case "$status" in
-        0) return 0 ;;
-        3)
-            if [[ -n "$said" ]]; then print_warning "Starting $AGENT_PROFILE without a handoff: $said"; fi
-            return 1
-            ;;
-        *) error "Could not switch $ISSUE_KEY to $AGENT_PROFILE: $said" ;;
-    esac
-}
-# start-agent-session.sh leaves a running agent alone, so the space keeps the
-# agent profile its agent was started with.
-AGENT_ALREADY_RUNNING=false
-if [[ -z "$RELAUNCH_SESSION_ID" ]] && agent_running; then
-    AGENT_ALREADY_RUNNING=true
-    # It may end meanwhile for an agent switch, which starts the next one.
-    # Off tmux the runtime holds the start back itself.
-    if [[ "$BACKEND" == tmux ]]; then AGENT_SESSION_ARGS+=(--companion-only); fi
-    if [[ -n "$FORCED_AGENT_PROFILE" ]]; then
-        print_warning "Agent session already running, so the agent profile override was not applied. Switch it with: pappardelle switch-agent $ISSUE_KEY --agent-profile $FORCED_AGENT_PROFILE"
-        # Read by idowSkippedAgentOverride() in source/session-routing.ts.
-        echo "PAPPARDELLE_AGENT_PROFILE_OVERRIDE=skipped"
-        # The prompt above was written for the agent profile that was not
-        # launched; what is said and opened below takes the running agent's.
-        space_get --field launchPrompt || error "Workspace $ISSUE_KEY was not recorded"
-        LAUNCH_PROMPT="$SPACE_GET"
-        if [[ -n "$LAUNCH_PROMPT" ]]; then
-            INIT_CMD="$LAUNCH_PROMPT"
-        fi
-    fi
-elif [[ -n "$FORCED_AGENT_PROFILE" && "$FRESH_WORKSPACE" != true ]] && move_to_forced_agent; then
-    # The switch started the agent, and alone may start it again.
-    AGENT_SESSION_ARGS+=(--companion-only)
-    print_success "Switched from the agent it ran before to $AGENT_PROFILE, which starts from a handoff"
-else
-    if [[ -n "$RESUME_NOTICE" ]]; then print_success "$RESUME_NOTICE"; fi
-    if [[ -n "$RESUME_WARNING" ]]; then print_warning "$RESUME_WARNING"; fi
-    AGENT_LAUNCH_ARGS=(--repo "$REPO_NAME" --agent-profile "$AGENT_PROFILE")
-    if [[ "$AGENT_IS_CLAUDE" == true ]]; then
-        AGENT_LAUNCH_ARGS+=(--claude)
-    fi
-    # The agent's hook records its session id under this agent profile.
-    pappardelle_state launch-agent "${AGENT_LAUNCH_ARGS[@]}" -- "$ISSUE_KEY" 2>"$STATE_CLI_ERRORS" ||
-        error "Could not record the agent profile of $ISSUE_KEY: $(cat "$STATE_CLI_ERRORS")"
+if [[ "$AGENT_OTHER_LOGIN" == true ]]; then
+    AGENT_SESSION_ARGS+=(--no-codex-daemon)
 fi
 if [[ "$BACKEND" == tmux ]]; then
     "$SCRIPT_DIR/start-agent-session.sh" "${AGENT_SESSION_ARGS[@]}" || print_warning "Failed to start the agent and companion"

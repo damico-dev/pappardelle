@@ -515,9 +515,11 @@ interface PappardelleConfig {
 	ide_command?: string; // Command the `d` key runs to open an editor (default: cursor). Per-profile overridable. "" = disable `d`.
 	initialization_command?: string; // Skill the agent runs on new sessions, without its prefix (e.g. "idow"). Agent-agnostic; replaces claude.initialization_command.
 	agent_profiles?: Record<string, AgentProfileConfig>; // Named agent profiles for the agent pane. Built-in "claude" always exists.
-	agent_profile?: string; // Default agent profile name for all profiles (default: "claude"). Per-profile overridable.
+	agent_profile?: string; // Default agent profile name for all profiles (default: "claude"). Per-profile overridable. With brigade on, also an agent of its roster ("opus:high").
+	agent_env?: Record<string, string>; // Variables every agent starts with. An agent profile's env goes over it. Per-profile overridable.
+	agent_args?: {claude?: string; codex?: string; agy?: string}; // Arguments for the agents brigade starts, by CLI.
 	brigade?: {
-		enabled?: boolean; // Read what each account has left from brigade (default: false). See "Brigade".
+		enabled?: boolean; // Launch spaces on brigade's roster, and read what each account has left (default: false). See "Brigade".
 	};
 	approval_classifier?: {
 		command?: string; // "claude", "agy", or an absolute path to one. Unset tries claude and falls back to agy on ENOENT.
@@ -559,6 +561,7 @@ interface Profile {
 		issue_type?: string; // Override the Jira issue type used when creating issues under this profile (e.g. "Feature", "Bug"). Falls back to issue_tracker.default_issue_type, then "Task".
 	};
 	agent_profile?: string; // Agent profile to run in this profile's agent pane. "" = clear an inherited reference back to claude.
+	agent_env?: Record<string, string>; // Replaces the top-level agent_env for this profile; {} clears it.
 	initialization_command?: string; // Override the global init command for this profile (agent-agnostic)
 	claude?: {
 		initialization_command?: string; // DEPRECATED: use the profile-level initialization_command
@@ -909,14 +912,14 @@ profiles:
 
 **Semantics:**
 
-- In the new-session profile picker, `a` on a profile opens a tmux popup to pick a different agent profile for the space (`idow --agent-profile <name>`). The space keeps it: later relaunches use it and resume its conversation until another agent profile is picked. Picked for a space that ran another agent, it [hands that agent's work over](docs/agents-and-mcp.md#switching-a-space-to-another-agent) to the new one. The `profile's agent` row at the top of the popup takes the pick back. From the command line it is `pappardelle --agent-profile <name> <issue-key or prompt>` (the sous-chef's `space_open` has the same `agent_profile` option), and `pappardelle agent-profile list` prints the names it takes.
+- In the new-session profile picker, `a` on a profile opens a tmux popup to pick a different agent profile for the space (`idow --agent-profile <name>`). The space keeps it: later relaunches use it and resume its conversation until another agent profile is picked. Picked for a space that ran another agent, it [hands that agent's work over](docs/agents-and-mcp.md#switching-a-space-to-another-agent) to the new one. The `profile's agent` row at the top of the popup takes the pick back. From the command line it is `pappardelle --agent-profile <name> <issue-key or prompt>` (the sous-chef's `space_open` has the same `agent_profile` option), and `pappardelle agent-profile list` prints the names it takes. With [brigade](#brigade) on, the popup lists the agents of its roster first, with their room, and ←/→ picks the effort.
 - `agent_profile:` is a **string reference** into the `agent_profiles:` map — no inline definitions. A built-in `claude` agent profile (command `claude`) always exists; defining `agent_profiles.claude` shadows it.
 - Resolution: workspace profile `agent_profile` → top-level `agent_profile` → `claude`. An explicit `agent_profile: ''` at the profile level clears an inherited reference back to claude.
 - Two kinds of space resolve another name first when it is set: the main space in sous-chef mode launches on [`sous_chef.agent_profile`](#sous-chef-mode), and a station chef on [`station_chef.agent_profile`](#station-chefs).
 - An existing space relaunches on the agent profile it last ran, not the one config names now, so switching `agent_profile` doesn't strand a space's conversation. Only new spaces, and the main space, follow the config; pick an agent profile explicitly to switch an existing space. idow says so when the two differ, and warns when the last-run agent profile is no longer defined, in which case the configured one launches.
 - Referencing an undefined agent profile is a validation error, as is an `agent_profiles` entry without a `command`. `idow` fails the same way on an undefined name.
 - `model`, `effort` and `mode` reach the CLI through their templates, placed after `args` and before the resume args, so codex's `resume` subcommand still follows every flag. Values that aren't a bare token are single-quoted for the shell (`'claude-opus-5[1m]'`). Setting `model`, `effort` or `mode` on a CLI with no template, or a template without its placeholder, is a validation error in the TUI and an error in `idow`.
-- `env` is per agent profile, so the sous-chef, which launches with `sous_chef.agent_profile` (or the top-level `agent_profile`), gets it only if that profile sets it. To give spaces a variable the sous-chef shouldn't have (Claude Code's `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`, say), put it on the agent profiles workspace profiles select and leave the sous-chef's without it. `env:` replaces `command: env X=1 claude`, which also loses claude gating without `is_claude: true`
+- `env` is per agent profile, so the sous-chef, which launches with `sous_chef.agent_profile` (or the top-level `agent_profile`), gets it only if that profile sets it. To give every agent a variable, set the top-level `agent_env`; a workspace profile's or `sous_chef`'s own `agent_env` replaces the whole map, and an agent profile's `env` goes over it. To give spaces one the sous-chef shouldn't have (Claude Code's `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`, say), set it in `agent_env` and give `sous_chef` an `agent_env: {}`. `env:` replaces `command: env X=1 claude`, which also loses claude gating without `is_claude: true`
 - Claude agent profiles that set no `model` or `effort` of their own fall back to the deprecated `claude.model` / `claude.effort` (see [Claude Configuration](#claude-configuration)); other CLIs never read those
 
 **Claude gating.** Several behaviors Pappardelle injects are Claude Code features, not generic agent features: the `~/.claude.json` pre-trust write, the `--name`/`--dangerously-skip-permissions` flags, the `--model`/`--effort` templates, and the `--resume {session_id}` default. Whether an agent gets them is decided by the agent profile's explicit `is_claude` when set, else by whether the basename of the command's first token equals `claude`:
@@ -954,12 +957,63 @@ Relaunching a workspace's agent (the TUI recreating a dead session, `idow` reope
 
 ### Brigade
 
-[brigade](https://github.com/sddamico/brigade) keeps a roster of agents (`opus`, `sol`, `neon`) and reads how much of each account's usage windows is used. With it on, `pappardelle capacity` and the `agent_capacity` MCP tool say how much room each agent has on the accounts it runs on. Agents get the tool only with [`workspace_aware_agents`](#workspace-aware-agents) on too:
+[brigade](https://github.com/sddamico/brigade) keeps a roster of agents (`opus`, `sol`, `neon`) and reads how much of each account's usage windows is used. With it on, new spaces launch on that roster, so a config needs no `agent_profiles` of its own for them, and `pappardelle capacity` and the `agent_capacity` MCP tool say how much room each agent has on the accounts it runs on. Agents get the tool only with [`workspace_aware_agents`](#workspace-aware-agents) on too:
 
 ```yaml
 brigade:
   enabled: true # Default: false. In any config layer
 ```
+
+**Launching.** `agent_profile:`, the `a` popup, `--agent-profile` and `space_open` take an agent of the roster, at its default effort (`opus`) or at one it takes (`opus:high`). Pappardelle starts it with `brigade open` (brigade 0.23.0 or newer), which knows the model, the account and its login.
+
+```yaml
+# Before
+agent_profile: opus-high
+agent_profiles:
+  opus-high:
+    command: claude
+    model: claude-opus-5-6[1m]
+    effort: high
+    env: {CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: '1'}
+  sol:
+    command: codex
+    args: --yolo
+    model: gpt-6.2-sol
+sous_chef:
+  enabled: true
+  agent_profile: claude
+
+# After
+brigade:
+  enabled: true
+agent_profile: opus:high
+agent_env: {CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: '1'} # Every agent
+agent_args: {codex: --yolo} # Every agent brigade runs in Codex
+sous_chef:
+  enabled: true
+  agent_profile: opus
+  agent_env: {} # The sous-chef's own, in place of the shared one
+```
+
+You can turn the switch on before you change anything else. A name in `agent_profiles` then stands for the roster agent with its `command` and `model`, as [`pappardelle capacity`](#room) matches them, and launches that:
+
+- The version and `[1m]` of a model are dropped: `claude-opus-5-6` and `opus[1m]` launch `opus`, on the model the roster gives it
+- It keeps the profile's `args`, `env`, `resume_args`, `mode`, `prompt_args` and `skill_prefix`, without the model and effort flags in its `args`, which brigade passes. An effort the agent doesn't take becomes its default, with a warning
+- A profile that stands for no agent launches as it always has: another CLI, one with a login or server of its own, or one whose `command` is more than a program's name
+- A name both have is the config's profile
+
+What brigade changes for a space:
+
+- A space opened before the switch stays on its agent profile until you [switch it](docs/agents-and-mcp.md#switching-a-space-to-another-agent). The main space and [partner agents](#partner-agents) follow the config at their next start, and keep their conversation when the roster agent runs on the same account
+- A new space starts on the agent's first account with room, in the roster's order, and stays on it: its conversation is there. When there is a choice and a reading is over 10 minutes old, brigade is asked for a fresh one first, for up to 10 seconds
+- `agent_args` gives the arguments for every agent brigade runs in `claude`, `codex` or `agy`; the `args` of a profile go in their place. Don't repeat a flag the roster's own `args` in brigade set: Codex refuses to start on some flags given twice
+- When brigade fails or takes too long, a profile that stands for an agent launches as itself, with a warning, unless its conversation is on another account. An agent named directly launches on the roster as last read
+- A pane doesn't bring such an agent back from its own [resume record](#session-resume), which doesn't name the account. Pappardelle resumes the conversation through brigade
+- On an account with a home of its own (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) only brigade knows where that is. Claude asks to trust a new worktree there, and the recap, a handoff made from its transcript and messages through Codex's daemon aren't available
+
+A name is checked against the roster brigade gave last, kept in `~/.pappardelle/brigade-roster.json`: one it doesn't have is a config error that names those it does. The TUI reads it again when it starts, and each launch and the popup do too.
+
+#### Room
 
 An agent's room on an account is `free`, `low` (a window that covers its model is at 80% or more), `limited` until the window resets, where brigade knows when, or `unknown` with the reason. It counts every session on the account, brigade's or not, and is what brigade last read: `pappardelle capacity --refresh` has it ask each harness again. The MCP tool never refreshes, and gives the age of each account's reading.
 
@@ -967,7 +1021,7 @@ An agent's room on an account is `free`, `low` (a window that covers its model i
 - Each [agent profile](#agent-profiles) is listed too, with the roster's agent and the effort it stands for, and the room of a space that runs on it. It is matched by its `command` (`claude`, `codex`, `agy`) and `model` to an agent on that program's own login: `claude-opus-5-6` and `opus` are both `opus`, and `gemini-4-neon-high` is `neon` at `high`. A wrapper with the name of an agent, such as `claude-local`, stands for that agent
 - A profile that names no model stands for no agent, and its room is `unknown` when some of the account's agents have less room than others, as Pappardelle can't tell which model it starts on: set `model` to settle it. It is also `unknown` for a profile whose `env`, `command` or `args` give it a login or server of its own (`ANTHROPIC_BASE_URL`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, codex's `model_provider`)
 - `enabled: true` without brigade installed is a config error. Pappardelle looks on its PATH, in mise's shims, `~/.cargo/bin`, `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. If you keep it anywhere else, a program that starts `pappardelle` with a shorter PATH than your shell's gets the error although brigade is installed: link it into one of these. A program whose PATH has no `pappardelle` on it can't tell, so there it is no error and the room is unknown
-- With the switch off, Pappardelle never looks for brigade or starts it
+- With the switch off, Pappardelle never looks for brigade or starts it, and `agent_profile` takes only names from `agent_profiles`
 
 ## Claude Configuration
 
@@ -1332,6 +1386,7 @@ The top-level `sous_chef` map runs the agent in the main checkout as the coordin
 sous_chef:
   enabled: true # default: false
   agent_profile: claude # default: the top-level agent_profile
+  agent_env: {} # default: the top-level agent_env
   key: M-s # default: M-s; false or '' turns it off
   emoji: 👨‍🍳 # default: default_emoji, then 👨‍🍳
 ```
@@ -1340,6 +1395,7 @@ sous_chef:
 sous_chef?: {
 	enabled?: boolean;
 	agent_profile?: string;
+	agent_env?: Record<string, string>;
 	key?: string | false;
 	emoji?: string;
 };
@@ -1349,6 +1405,7 @@ sous_chef?: {
 | --------------- | ----------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `enabled`       | `boolean`         | `false`                   | Turns sous-chef mode on. Needs `workspace_aware_agents: true`, since the sous-chef works through the MCP tools; config validation rejects it without.                                                                                                                               |
 | `agent_profile` | `string`          | top-level `agent_profile` | The agent profile the main checkout's agent launches with while `enabled` is true, a name from `agent_profiles:` (or `claude`). `''` or leaving it out uses the top-level `agent_profile`. Workspace profiles keep their own.                                                       |
+| `agent_env`     | `map`             | top-level `agent_env`     | Environment variables for the sous-chef in place of the whole top-level [`agent_env`](#agent-profiles). `{}` leaves it with none.                                                                                                                                                   |
 | `key`           | `string \| false` | `M-s`                     | The tmux key that jumps to the sous-chef. See [Sous-chef key](#sous-chef-key).                                                                                                                                                                                                      |
 | `emoji`         | `string`          | `default_emoji`, then 👨‍🍳  | Shown left of main's row in the rail, and before `main` in Rex's Switch Space picker, while `enabled` is true. `''` keeps the slot blank. Outside sous-chef mode main's row takes the emoji of a row with no profile: `default_emoji`, or a blank slot when a profile has an emoji. |
 
@@ -1446,7 +1503,7 @@ Pappardelle keeps its state in one SQLite database, `~/.pappardelle/state.db`, s
 - `pappardelle space get` reads a space's stored values. Scripts and hooks should use it rather than reading the database
 - The hooks need a Python whose SQLite is 3.37 or newer. A hook that cannot write to the database records nothing, and logs why to `~/.pappardelle/logs/hook-events.log` at most once a minute. Hook status does not use SQLite and is not affected
 - A database that cannot be opened or read does not stop the TUI. The rail keeps running without the spaces and other state it could not read, reports the failed reads in its error list, and reads the database again once it can, with no restart
-- Locks (`restart.lock`, `send-locks/`), the lease files in `program-status/`, `supervise.jsonl`, logs and config stay files
+- Locks (`restart.lock`, `send-locks/`), brigade's roster as last read (`brigade-roster.json`), the lease files in `program-status/`, `supervise.jsonl`, logs and config stay files
 - `PAPPARDELLE_STATE_DB` moves the database, `PAPPARDELLE_STATUS_SOCKET` the status daemon's socket and `PAPPARDELLE_TMUX_SOCKET` the inner tmux server's. They exist for tests. The repo's [`.envrc`](#repo-envrc) may set them, and an empty value means unset
 
 ### Upgrading from state kept in files

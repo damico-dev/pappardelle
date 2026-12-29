@@ -8,7 +8,7 @@ import {
 } from '../../test/helpers/brigade-reports.ts';
 import type {AgentProfileConfig, PappardelleConfig} from '../config.ts';
 import type {BrigadeOutcome, CapacityReading} from './port.ts';
-import {profileRooms, type ProfileRoom} from './profile-match.ts';
+import {profileRooms, type ProfileRoom} from './profile-rooms.ts';
 import type {UnknownRoom} from './room.ts';
 import {agentsReport} from './schema.ts';
 
@@ -184,7 +184,7 @@ test("a command is matched only on its own login: brigade's account, or the user
 	);
 	const only = (account: string) => {
 		const user = {account, source: 'user'};
-		return read({opus: user, fable: user});
+		return read({opus: user, fable: user, haiku: user});
 	};
 	expect(matched(plain, only('claude')).account).toBe('claude');
 	expect(matched(plain, only('claude-work'))).toStrictEqual(
@@ -193,7 +193,7 @@ test("a command is matched only on its own login: brigade's account, or the user
 });
 
 test('a model no agent of the roster runs is named as the reason', () => {
-	expect(matched({command: 'claude', model: 'haiku'})).toStrictEqual(
+	expect(matched({command: 'claude', model: 'mythos'})).toStrictEqual(
 		unknown('no-agent'),
 	);
 });
@@ -220,7 +220,11 @@ test('a profile that names no model has a room only where every agent on its acc
 		}).room,
 	).toStrictEqual(differs);
 	expect(
-		plain({fable: held(WEEK_RESET), opus: held(SESSION_RESET)}).room,
+		plain({
+			fable: held(WEEK_RESET),
+			opus: held(SESSION_RESET),
+			haiku: held(SESSION_RESET),
+		}).room,
 	).toStrictEqual({kind: 'limited', until: WEEK_RESET * 1000});
 });
 

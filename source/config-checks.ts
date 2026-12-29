@@ -1,3 +1,5 @@
+import type {KeptRoster} from './brigade/roster.ts';
+
 /**
  * The checks a config file that wasn't read could settle, off where one is
  * missing from what is checked.
@@ -9,6 +11,8 @@ export type ConfigChecks = {
 	references: boolean;
 	/** brigade was looked for and isn't installed. */
 	brigadeMissing?: boolean;
+	/** What is kept of brigade's roster, whose agents a config may name. As if never read when absent. */
+	roster?: KeptRoster;
 };
 
 export const WHOLE_CONFIG: ConfigChecks = {
@@ -18,7 +22,8 @@ export const WHOLE_CONFIG: ConfigChecks = {
 
 /** What settings refer to elsewhere in the config; everything, when references aren't checked. */
 export type References = {
-	agentProfiles: Pick<ReadonlySet<string>, 'has'>;
+	/** Why no agent profile has a name, or undefined when one does. */
+	agentProfileProblem(name: string): string | undefined;
 	workspaceAware: boolean;
 };
 

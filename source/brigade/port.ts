@@ -9,7 +9,7 @@ export type BrigadeOutcome<Reading> =
 	| {kind: 'off'}
 	| {kind: 'not-installed'}
 	/** It failed, timed out or printed something else than expected. */
-	| {kind: 'unreadable'; reason: string}
+	| {kind: 'unreadable'; reason: string; timedOut?: boolean}
 	| {kind: 'read'; reading: Reading};
 
 export type Brigade = {
@@ -21,6 +21,8 @@ export type Brigade = {
 		refresh?: boolean;
 	}): Promise<BrigadeOutcome<CapacityReading>>;
 	activeRuns(): Promise<BrigadeOutcome<BrigadeRun[]>>;
+	/** Whether this brigade can start a session of an agent in a terminal; `unknown` when it couldn't be asked. */
+	canOpen(): Promise<'yes' | 'no' | 'unknown'>;
 };
 
 export type CapacityReading = {

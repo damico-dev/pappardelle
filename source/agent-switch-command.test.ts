@@ -24,6 +24,7 @@ import type {AgentState} from './agent-state.ts';
 import type {TerminalBackend} from './backend-port.ts';
 import {bareAgentProfile, type PappardelleConfig} from './config.ts';
 import {processStarted} from './process-tree.ts';
+import {NO_BRIGADE} from '../test/helpers/launch-brigade.ts';
 import {configLaunchDefinitions} from './launch-definitions.ts';
 import {cliHome, saveHandoff} from './handoff-facts.ts';
 import {worktreePathFor} from './space-identity.ts';
@@ -63,6 +64,7 @@ async function space({
 		}),
 		config: repository,
 		definitions: configLaunchDefinitions(repository, daos.spaceState),
+		brigade: NO_BRIGADE,
 		tracker: {name: 'beads', buildIssueUrl: () => ''},
 		backend: async () =>
 			({name: 'tmux', runtime: {endAgent: true}}) as unknown as TerminalBackend,

@@ -45,6 +45,8 @@ import {
 	projectRoot,
 	untilSeen,
 } from './program-status-harness.ts';
+import {NO_BRIGADE} from '../test/helpers/launch-brigade.ts';
+import {startRexServer} from './rex-server.ts';
 import type {StubPlan, StubRun} from './switch-agent-stub.ts';
 
 assert.match(
@@ -125,36 +127,7 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 	writeFileSync(path.join(worktree, 'half-done.txt'), 'a wall\n');
 
 	if (backendName === 'rex') {
-		const socket = path.join(harness.root, 'rex.sock');
-		process.env['REX_SERVER'] = `unix://${socket}`;
-		const pidFile = path.join(harness.root, 'rex.pid');
-		// An orphan, as a user's is: the agents' hooks look for the shell that
-		// started the agent, and would find the check's own above the server.
-		execFileSync(
-			'setsid',
-			[
-				'--fork',
-				'sh',
-				'-c',
-				'echo $$ > "$1"; shift; exec "$@"',
-				'sh',
-				pidFile,
-				'rex',
-				'server',
-				'run',
-				'--listen',
-				`unix://${socket}`,
-				'--config',
-				path.join(harness.root, 'init.lua'),
-				'--state-dir',
-				path.join(harness.root, 'rex-state'),
-				'--restore=false',
-				'--log-level=error',
-			],
-			{stdio: 'ignore'},
-		);
-		await untilSeen(() => existsSync(socket), Boolean, 'the Rex server starts');
-		rexServer = Number(readFileSync(pidFile, 'utf8'));
+		rexServer = await startRexServer(harness.root);
 	}
 
 	const plan = (behaviours: StubPlan) => {
@@ -219,6 +192,7 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 		worktreePath: async () => worktree,
 		stateDb: daos.dbPath,
 		states: daos.spaceState,
+		brigade: NO_BRIGADE,
 	} as const;
 	const launch = resolveSpaceLaunch(
 		KEY,

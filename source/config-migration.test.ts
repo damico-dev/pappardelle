@@ -25,6 +25,8 @@ import {
 import {getRecentErrors} from './logger.ts';
 import {stateDbPath} from './state-db.ts';
 import {recordAgentSessions, testState} from '../test/helpers/state.ts';
+import {memoryConfigSource} from '../test/helpers/memory-config-source.ts';
+import {rosterAgents} from '../test/helpers/roster.ts';
 import {tempDir} from '../test/helpers/temp-dir.ts';
 import {fileConfigSource, openConfig} from './config-repository.ts';
 
@@ -1005,4 +1007,22 @@ test('mode on an agy profile never triggers deprecation or rewrites and drops re
 	const migrated = await loadConfigAt(withRedundantTemplate);
 	expect(migrated.agent_profiles?.['agy']?.mode).toBe('plan');
 	expect(migrated.agent_profiles?.['agy']?.mode_args).toBe(undefined);
+});
+
+test('a profile that launches a roster agent keeps its own claude: settings, which have no agent profile to move to', async () => {
+	const source = memoryConfigSource({
+		project: stringify({
+			version: 1,
+			brigade: {enabled: true},
+			agent_profile: 'sol',
+			profiles: {p: {display_name: 'P', claude: {model: 'opus'}}},
+		}),
+		brigade: {kind: 'installed', path: '/bin/brigade'},
+		roster: {kind: 'kept', agents: rosterAgents()},
+	});
+	const repository = await openConfig(source);
+	expect(planConfigMigrations(repository.current().layers)).toMatchObject({
+		kind: 'unsupported',
+		reason: expect.stringContaining("brigade's roster"),
+	});
 });

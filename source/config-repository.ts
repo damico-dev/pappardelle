@@ -14,6 +14,7 @@ import {
 	lookUpBrigade,
 	type BrigadeLookup,
 } from './brigade/lookup.ts';
+import {readKeptRoster, rosterPath, type KeptRoster} from './brigade/roster.ts';
 import {
 	buildConfigFromLayers,
 	getDefaultHomeConfigDir,
@@ -23,6 +24,7 @@ import {
 	mergeConfigLayers,
 	parsedLayers,
 	readConfigLayers,
+	type BrigadeRoster,
 	type ConfigLayerFile,
 	type ConfigLoad,
 	type ConfigPaths,
@@ -58,6 +60,7 @@ export type ConfigRead = {
 	layers: ConfigLayerFile[];
 	/** Read with the files, since `brigade.enabled` needs it. */
 	brigade: BrigadeLookup;
+	roster: KeptRoster;
 };
 
 export type ConfigSource = {
@@ -190,6 +193,7 @@ async function readFrom(source: ConfigSource): Promise<ConfigRead> {
 		return {
 			scope: {kind: 'repo', projectDir: undefined},
 			brigade: {kind: 'unknown'},
+			roster: {kind: 'off'},
 			layers: [
 				{
 					kind: 'invalid',
@@ -206,6 +210,7 @@ function sameRead(previous: ConfigSnapshot, read: ConfigRead): boolean {
 	if (previous.scope.kind !== read.scope.kind) return false;
 	if (previous.layers.length !== read.layers.length) return false;
 	if (!isDeepStrictEqual(previous.brigade, read.brigade)) return false;
+	if (!isDeepStrictEqual(previous.roster, read.roster)) return false;
 	return previous.layers.every((layer, index) =>
 		sameLayer(layer, read.layers[index]!),
 	);
@@ -247,7 +252,12 @@ function snapshotOf(
 }
 
 /** Only a missing config falls back to the built-in defaults: an invalid one would replace the settings the user wrote. */
-export function loadOf({scope, layers, brigade}: ConfigRead): ConfigLoad {
+export function loadOf({
+	scope,
+	layers,
+	brigade,
+	roster,
+}: ConfigRead): ConfigLoad {
 	if (scope.kind === 'home-only') return {kind: 'missing'};
 	const errors = layerErrors(layers);
 	if (errors.length > 0) return {kind: 'invalid', errors};
@@ -256,15 +266,40 @@ export function loadOf({scope, layers, brigade}: ConfigRead): ConfigLoad {
 	const parsed = structuredClone(parsedLayers(layers));
 	if (parsed.every(({layer}) => !layer)) return {kind: 'missing'};
 	try {
-		return {
-			kind: 'valid',
-			config: buildConfigFromLayers(parsed, {
-				...WHOLE_CONFIG,
-				brigadeMissing: brigade.kind === 'missing',
-			}),
-		};
+		const config = buildConfigFromLayers(parsed, {
+			...WHOLE_CONFIG,
+			brigadeMissing: brigade.kind === 'missing',
+			roster,
+		});
+		const attached = rosterIn(brigade, roster);
+		if (attached) config.roster = attached;
+		// A key of that name in a file is no setting.
+		else delete config.roster;
+		return {kind: 'valid', config};
 	} catch (error) {
 		return {kind: 'invalid', errors: thrownConfigErrors(error)};
+	}
+}
+
+/** What a loaded config can launch through brigade; nothing with one that has no `open`. */
+function rosterIn(
+	brigade: BrigadeLookup,
+	roster: KeptRoster,
+): BrigadeRoster | undefined {
+	switch (roster.kind) {
+		case 'off':
+		case 'no-open': {
+			return undefined;
+		}
+
+		case 'none':
+		case 'kept': {
+			return {
+				// Not found from here, it may still be on the PATH of a pane's shell.
+				brigade: brigade.kind === 'installed' ? brigade.path : 'brigade',
+				agents: roster.kind === 'kept' ? roster.agents : null,
+			};
+		}
 	}
 }
 
@@ -282,6 +317,7 @@ export function fileConfigSource(options: {
 	env?: NodeJS.ProcessEnv;
 }): ConfigSource {
 	const {paths, watchDeps, env = process.env} = options;
+	const roster = rosterPath(paths?.homeConfigDir ?? getDefaultHomeConfigDir());
 	let brigadeOn = false;
 	return {
 		async read() {
@@ -295,13 +331,19 @@ export function fileConfigSource(options: {
 					: {kind: 'home-only'},
 				layers,
 				brigade: brigadeOn ? await lookUpBrigade(env) : {kind: 'unknown'},
+				roster: brigadeOn ? await readKeptRoster(roster) : {kind: 'off'},
 			};
 		},
 		watch(onChange: () => void) {
-			return watchConfigFiles(() => candidatePaths(paths), onChange, {
-				...watchDeps,
-				polledOnly: () => (brigadeOn ? brigadeCandidates(env) : []),
-			});
+			// In the home config's own directory, so it adds no directory to watch.
+			return watchConfigFiles(
+				() => [...candidatePaths(paths), roster],
+				onChange,
+				{
+					...watchDeps,
+					polledOnly: () => (brigadeOn ? brigadeCandidates(env) : []),
+				},
+			);
 		},
 	};
 }

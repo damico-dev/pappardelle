@@ -5,10 +5,12 @@
 // undo another's write, and a write that changes nothing leaves the row
 // alone.
 
+import type {RosterRecord} from './brigade/roster-profile.ts';
 import {isDeepStrictEqual} from './deep-equal.ts';
 import {createLogger} from './logger.ts';
 import type {PipelineStatus} from './providers/types.ts';
 import {
+	type LaunchedAgentProfile,
 	type SpacePrLink,
 	type SpaceState,
 	type SpaceStateDao,
@@ -50,6 +52,13 @@ type LinkRow = {
 	remote_branch: string;
 	url: string;
 	number: number;
+};
+
+type RosterLaunchRow = {
+	agent_profile: string;
+	account: string;
+	from_profile: string | null;
+	shares_account: 0 | 1;
 };
 
 const EMPTY: Columns = {
@@ -118,9 +127,17 @@ function toLink(row: LinkRow): SpacePrLink {
 	};
 }
 
-function toState(row: Row | null, links: SpacePrLink[]): SpaceState | null {
+function toState(
+	row: Row | null,
+	links: SpacePrLink[],
+	rosterLaunches: ReadonlyMap<string, RosterRecord>,
+): SpaceState | null {
 	if (!row && links.length === 0) return null;
 	const stored: Row = row ?? {...EMPTY, updated_at: null};
+	const roster =
+		stored.agent_profile === null
+			? undefined
+			: rosterLaunches.get(stored.agent_profile);
 	const recap = {
 		...(stored.recap_custom_title === null
 			? {}
@@ -154,6 +171,7 @@ function toState(row: Row | null, links: SpacePrLink[]): SpaceState | null {
 					agentProfile: {
 						name: stored.agent_profile,
 						isClaude: stored.agent_is_claude === 1,
+						...(roster && {roster}),
 					},
 				}),
 		...(stored.station_chef === null
@@ -200,9 +218,15 @@ export class SqliteSpaceStateDao implements SpaceStateDao {
 	): Promise<void> {
 		const updatedAt = this.clock().toISOString();
 		await this.openDb().write(() => {
-			for (const {key, patch} of entries)
+			for (const {key, patch} of entries) {
 				this.apply(key, columnsOf(patch), updatedAt);
+				if (patch.agentProfile) this.putRosterLaunch(key, patch.agentProfile);
+			}
 		});
+	}
+
+	rosterLaunches(key: string): ReadonlyMap<string, RosterRecord> {
+		return this.reads.or(new Map(), () => this.storedRosterLaunches(key));
 	}
 
 	/**
@@ -254,7 +278,60 @@ export class SqliteSpaceStateDao implements SpaceStateDao {
 	}
 
 	private stored(key: string): SpaceState | null {
-		return toState(this.row(key), this.links(key));
+		return toState(
+			this.row(key),
+			this.links(key),
+			this.storedRosterLaunches(key),
+		);
+	}
+
+	private storedRosterLaunches(key: string): Map<string, RosterRecord> {
+		return new Map(
+			this.openDb()
+				.db.query<RosterLaunchRow, [string, string]>(
+					`SELECT agent_profile, account, from_profile, shares_account
+					FROM roster_launches WHERE repo = ? AND key = ?`,
+				)
+				.all(this.repo, key)
+				.map(row => [
+					row.agent_profile,
+					{
+						account: row.account,
+						from: row.from_profile,
+						sharesAccount: row.shares_account === 1,
+					},
+				]),
+		);
+	}
+
+	private putRosterLaunch(
+		key: string,
+		{name, roster}: LaunchedAgentProfile,
+	): void {
+		const {db} = this.openDb();
+		if (!roster) {
+			db.query(
+				`DELETE FROM roster_launches
+				WHERE repo = ? AND key = ? AND agent_profile = ?`,
+			).run(this.repo, key, name);
+			return;
+		}
+
+		db.query(
+			`INSERT INTO roster_launches
+				(repo, key, agent_profile, account, from_profile, shares_account)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT (repo, key, agent_profile) DO UPDATE SET
+				account = excluded.account, from_profile = excluded.from_profile,
+				shares_account = excluded.shares_account`,
+		).run(
+			this.repo,
+			key,
+			name,
+			roster.account,
+			roster.from,
+			roster.sharesAccount ? 1 : 0,
+		);
 	}
 
 	private row(key: string): Row | null {

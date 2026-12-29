@@ -338,5 +338,46 @@ describe.if(Boolean(process.env[TEST_REAL_REX]))(
 				},
 			);
 		}, 30_000);
+
+		test('an agent started as not resumable is given no token to report a resume record with', async () => {
+			const rex = await startIsolatedRex({restore: true});
+			const seen = path.join(tempDir('rtc-token-'), 'token');
+			const tokenOf = async (key: string, ...flags: string[]) => {
+				const file = `${seen}-${key}`;
+				const started = await runtimeCli(
+					[
+						'start-space',
+						'--repo',
+						'repo',
+						'--key',
+						key,
+						'--worktree',
+						tempDir('rtc-wt-'),
+						...flags,
+						'--',
+						`printf %s "\${OSC7577_TOKEN:-none}" > '${file}'; exec sleep 3128`,
+					],
+					'',
+					{
+						PAPPARDELLE_BACKEND: 'rex',
+						REX_SERVER: rex.server,
+						PAPPARDELLE_TEST_TMPDIR:
+							process.env['PAPPARDELLE_TEST_TMPDIR'] ?? '',
+					},
+				);
+				expect(started.status, started.stderr).toBe(0);
+				return untilValue(
+					async () =>
+						Bun.file(file)
+							.text()
+							.catch(() => ''),
+					text => text !== '',
+					{what: 'the agent runs', timeoutMs: 10_000, intervalMs: 50},
+				);
+			};
+
+			expect(await tokenOf('STA-1')).not.toBe('none');
+			expect(await tokenOf('STA-2', '--not-resumable')).toBe('none');
+		}, 30_000);
 	},
 );

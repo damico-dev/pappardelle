@@ -61,7 +61,11 @@ test('--json gives each agent and profile its room, with times in ISO and the ag
 		quotasReadAt: new Date(READ_AT * 1000).toISOString(),
 		quotasAgeMinutes: 10,
 	};
-	expect(report.agents[2]).toMatchObject({
+	expect(
+		(report.agents as Array<{agent: string}>).find(
+			({agent}) => agent === 'sol',
+		),
+	).toMatchObject({
 		agent: 'sol',
 		routes: [{...reading, efforts: ['low', 'medium', 'high']}],
 	});

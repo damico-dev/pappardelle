@@ -1,10 +1,14 @@
 import {homedir} from 'node:os';
 import path from 'node:path';
+import {startCommand} from './brigade/open.ts';
+import type {AgentArgs} from './brigade/roster-profile.ts';
 import {
+	bareAgentProfile,
 	checkAgentProfile,
 	getCompanionCommand,
 	getDangerouslySkipPermissions,
 	getNamedAgentProfile,
+	getSpaceAgentProfile,
 	resolveAgentProfileName,
 	workspaceAwareAgents,
 	type PappardelleConfig,
@@ -135,7 +139,7 @@ export function buildPartnerLaunchCommand(
 		memoryDir?: string;
 	},
 ): string {
-	const parts = [agentProfile.command];
+	const parts = [startCommand(agentProfile)];
 	if (agentProfile.isClaude && options.skipPermissions)
 		parts.push('--dangerously-skip-permissions');
 	if (agentProfile.args) parts.push(agentProfile.args);
@@ -204,7 +208,9 @@ export function sharesOpencodeDirectory(
 		if (!last) return false;
 		// A profile deleted along with its partner may have been OpenCode's.
 		return checkAgentProfile(config, last.name).kind === 'known'
-			? isOpencodeCommand(getNamedAgentProfile(config, last.name).command)
+			? isOpencodeCommand(
+					getSpaceAgentProfile(config, partner, {agentProfile: last}).command,
+				)
 			: !last.isClaude;
 	});
 }
@@ -243,7 +249,7 @@ export function partnerLaunchKey(
 	const agent = findPartnerAgent(config, name);
 	if (!agent) return undefined;
 	if (agent.attach) return JSON.stringify({attach: agent.attach});
-	const profile = partnerAgentProfile(config, agent);
+	const {profile, extra} = launchKeyProfile(config, agent);
 	return JSON.stringify({
 		launch: buildPartnerLaunchCommand(name, profile, {
 			skipPermissions: getDangerouslySkipPermissions(config),
@@ -251,10 +257,34 @@ export function partnerLaunchKey(
 			rules: workspaceAwareAgents(config),
 			memoryDir: partnerMemoryDir(repoName, name, home),
 		}),
+		...extra,
 		env: profile.env,
 		// The partner reads it in its MCP instructions, built when it starts.
 		description: agent.description,
 	});
+}
+
+/**
+ * The profile a partner's launch key is of. An agent profile keeps its own
+ * line when it stands for an agent of brigade's roster, so turning brigade on
+ * or off restarts no partner. An agent of the roster goes by its name, since
+ * the harness and account it runs on are for a launch to find out.
+ */
+function launchKeyProfile(
+	config: PappardelleConfig,
+	agent: PartnerAgent,
+): {profile: ResolvedAgentProfile; extra?: {args: AgentArgs | undefined}} {
+	const profile = partnerAgentProfile(config, agent);
+	const {roster} = profile;
+	if (!roster) return {profile};
+	if (roster.from) return {profile: roster.from.profile};
+	return {
+		profile: {
+			...bareAgentProfile(profile.name, profile.name),
+			env: profile.env,
+		},
+		extra: {args: config.agent_args},
+	};
 }
 
 /**
@@ -348,10 +378,14 @@ export type PartnerAgentRow = {
 /** How a partner agent's pane or block is started. */
 export type PartnerLaunch = {
 	/**
-	 * The whole launch line: the agent, or the attach loop. `launched` is the
-	 * profile with what its CLI needs at this start, such as Codex's MCP settings.
+	 * The whole launch line: the agent, or the attach loop. `start` has the
+	 * profile with what its CLI needs at this start, such as Codex's MCP
+	 * settings, and the session it goes on with.
 	 */
-	command: (launched?: ResolvedAgentProfile) => string;
+	command: (start?: {
+		profile: ResolvedAgentProfile;
+		sessionId: string | undefined;
+	}) => string;
 	/** True for an attach partner: nothing of the agent's own is started. */
 	attached: boolean;
 	profile: ResolvedAgentProfile;
@@ -367,7 +401,6 @@ export function resolvePartnerLaunch(
 	config: PappardelleConfig,
 	repoName: string,
 	name: string,
-	sessionId: (agentProfile: string) => string | undefined,
 	home = homedir(),
 ): PartnerLaunch | undefined {
 	const agent = findPartnerAgent(config, name);
@@ -388,16 +421,15 @@ export function resolvePartnerLaunch(
 			attached: true,
 			command: () => buildAttachCommand(name, attach, home),
 		};
-	const recorded = sessionId(profile.name);
 	const instructionsFile = partnerInstructionsFile(agent, home);
 	return {
 		...base,
 		attached: false,
 		instructionsFile,
-		command: (launched = profile) =>
-			buildPartnerLaunchCommand(name, launched, {
+		command: start =>
+			buildPartnerLaunchCommand(name, start?.profile ?? profile, {
 				skipPermissions,
-				sessionId: recorded,
+				sessionId: start?.sessionId,
 				initializationCommand: agent.initialization_command,
 				instructionsFile,
 				rules,

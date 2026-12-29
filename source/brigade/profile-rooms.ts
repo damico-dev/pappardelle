@@ -1,0 +1,108 @@
+// The room a space on each agent profile of the config has.
+
+import {
+	agentProfileNames,
+	getConfigAgentProfile,
+	type PappardelleConfig,
+} from '../config.ts';
+import type {
+	BrigadeOutcome,
+	BrigadeRoute,
+	CapacityReading,
+	Quota,
+} from './port.ts';
+import {matchProfile, type ProfileMatch} from './profile-match.ts';
+import {roomOf, type Room} from './room.ts';
+
+export type ProfileRoom = {
+	profile: string;
+	/** The agent of the roster it stands for, and the effort it names. */
+	agent: string | null;
+	effort: string | null;
+	account: string | null;
+	room: Room;
+	/** The usage windows that cover what it runs. */
+	quotas: Quota[];
+	quotasReadAt: number | null;
+};
+
+export const profileRooms = (
+	config: PappardelleConfig,
+	outcome: BrigadeOutcome<CapacityReading>,
+): ProfileRoom[] =>
+	agentProfileNames(config).map(name => ({
+		profile: name,
+		agent: null,
+		effort: null,
+		account: null,
+		quotas: [],
+		quotasReadAt: null,
+		...(outcome.kind === 'read'
+			? roomOfMatch(
+					matchProfile(
+						getConfigAgentProfile(config, name),
+						outcome.reading.agents,
+					),
+				)
+			: {room: {kind: 'unknown', why: outcome.kind}}),
+	}));
+
+function roomOfMatch(
+	match: ProfileMatch<BrigadeRoute>,
+): Partial<ProfileRoom> & Pick<ProfileRoom, 'room'> {
+	switch (match.kind) {
+		case 'none': {
+			return {room: {kind: 'unknown', why: match.why}};
+		}
+
+		case 'any-agent': {
+			const [{account, quotas, quotasReadAt}, ...others] = match.routes as [
+				BrigadeRoute,
+				...BrigadeRoute[],
+			];
+			return {
+				account,
+				room: roomOnAny(match.routes),
+				quotas: quotas.filter(({name, windowMinutes}) =>
+					others.every(route =>
+						route.quotas.some(
+							other =>
+								other.name === name && other.windowMinutes === windowMinutes,
+						),
+					),
+				),
+				quotasReadAt,
+			};
+		}
+
+		case 'agent': {
+			const stands = {agent: match.agent.name, effort: match.effort};
+			const [route, ...others] = match.routes;
+			if (!route || others.length > 0)
+				return {...stands, room: {kind: 'unknown', why: 'ambiguous'}};
+			return {
+				...stands,
+				account: route.account,
+				room: roomOf(route),
+				quotas: route.quotas,
+				quotasReadAt: route.quotasReadAt,
+			};
+		}
+	}
+}
+
+/** Known only where every agent it may be has the same: brigade can't tell which model the harness starts on. */
+function roomOnAny(routes: readonly BrigadeRoute[]): Room {
+	const rooms = routes.map(route => roomOf(route));
+	const [first] = rooms as [Room];
+	const why = (room: Room) => (room.kind === 'unknown' ? room.why : undefined);
+	if (rooms.some(room => room.kind !== first.kind || why(room) !== why(first)))
+		return {kind: 'unknown', why: 'no-model'};
+	if (first.kind !== 'limited') return first;
+	const ends = rooms.map(room => (room.kind === 'limited' ? room.until : null));
+	const known = ends.filter(at => at !== null);
+	return {
+		kind: 'limited',
+		until: known.length === ends.length ? Math.max(...known) : null,
+	};
+}

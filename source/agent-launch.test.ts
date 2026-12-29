@@ -21,9 +21,17 @@ import {
 import type {PreparedLaunch, SpaceRef, StartPolicy} from './backend-port.ts';
 import {
 	DEFAULT_RESOLVED_AGENT_PROFILE,
+	getNamedAgentProfile,
 	type ResolvedAgentProfile,
 } from './config.ts';
+import {
+	answeringBrigade,
+	brigadeAgents,
+	rosterAgents,
+	rosterConfig,
+} from '../test/helpers/roster.ts';
 import {testConfig} from '../test/helpers/config-fixtures.ts';
+import {NO_BRIGADE} from '../test/helpers/launch-brigade.ts';
 import {CoreConnection} from './herdr/client.ts';
 import {clearRecentErrors, getRecentErrors} from './logger.ts';
 import {succeeded} from './herdr/failure.ts';
@@ -88,6 +96,7 @@ function launchDeps(overrides: Partial<AgentLaunchDeps> = {}) {
 		mainRepoRoot: () => undefined,
 		worktreePath: async () => null,
 		stateDb: '/state.db',
+		brigade: NO_BRIGADE,
 		states: {
 			async write(key, patch) {
 				recorded.set(key, patch.agentProfile);
@@ -235,6 +244,7 @@ test('a held-back space starts no herdr terminal', async () => {
 const NEVER_RAN: StoredLaunch = {
 	profile: undefined,
 	lastRun: {kind: 'none'},
+	rosterLaunch: () => undefined,
 	sessionId: () => undefined,
 	stationChef: false,
 	parent: null,
@@ -328,7 +338,7 @@ test('an agent started on config says its last-run agent profile is gone', async
 
 	expect(prepared?.kind).toBe('prepared');
 	expect(getRecentErrors().map(error => error.message)).toStrictEqual([
-		'K-1 last ran agent profile "zeta", which is no longer in agent_profiles; relaunching pi, so its conversation won\'t resume',
+		'K-1 last ran agent profile "zeta", which is no longer defined; relaunching pi, so its conversation won\'t resume',
 	]);
 });
 
@@ -693,6 +703,54 @@ test('other agents start no Codex daemon', async () => {
 	expect(calls()).toBe('');
 });
 
+test('an agent of the roster is started and resumed by brigade, and only its own login uses the shared daemon', async () => {
+	const daemon = stubCodexOnPath(0);
+	const launched = async (sol: Record<string, unknown>) => {
+		const {deps, recorded} = launchDeps();
+		const config = await rosterConfig(
+			"profiles: {}\nagent_env: {A: '1'}",
+			rosterAgents({sol}),
+		);
+		const prepared = await prepareAgentLaunch(
+			SPACE,
+			{
+				worktreePath: tempDir('wt-'),
+				skipPermissions: false,
+				profile: getNamedAgentProfile(config, 'sol:high'),
+				stored: {
+					rosterLaunch: () => ({
+						account: sol['account'] === undefined ? 'codex' : 'codex-2',
+						from: null,
+						sharesAccount: false,
+					}),
+					sessionId: () => 'abc',
+				},
+			},
+			{...deps, brigade: answeringBrigade(brigadeAgents({sol}))},
+		);
+		if (prepared.kind !== 'prepared') throw new Error(prepared.kind);
+		return {launch: prepared.launch, recorded: recorded.get(SPACE.key)};
+	};
+
+	const own = await launched({});
+	const open = "'/bin/brigade' open sol --account codex --effort high --";
+	expect(own.launch.command).toStartWith(`${open} --remote 'unix:`);
+	expect(own.launch.command.split(open)).toHaveLength(3);
+	expect(own.launch).toMatchObject({resumable: false, env: {A: '1'}});
+	expect(own.recorded).toStrictEqual({
+		name: 'sol:high',
+		isClaude: false,
+		roster: {account: 'codex', from: null, sharesAccount: false},
+	});
+
+	const calls = daemon();
+	const other = await launched({account: 'codex-2', source: 'user'});
+	expect(other.launch.command).toStartWith(
+		"'/bin/brigade' open sol --account codex-2 --effort high -- resume",
+	);
+	expect(daemon()).toBe(calls);
+});
+
 const WITH_PARTNERS = {
 	kind: 'valid',
 	config: testConfig({
@@ -759,7 +817,7 @@ test('a launched partner starts fresh under its own name, as its own space, on a
 	});
 });
 
-test('a launched partner resumes the session recorded under its own key', () => {
+test('a launched partner resumes the session recorded under its own key', async () => {
 	const launch = resolveSpaceLaunch(
 		'reviewer',
 		undefined,
@@ -768,7 +826,13 @@ test('a launched partner resumes the session recorded under its own key', () => 
 		'r',
 	);
 	if (launch.kind !== 'launch') throw new Error(launch.kind);
-	expect(launch.agent.partner?.command()).toContain('--resume abc-123');
+	const prepared = await prepareAgentLaunch(
+		{repo: 'r', key: 'reviewer'},
+		{...launch.agent, worktreePath: tempDir('wt-')},
+		launchDeps().deps,
+	);
+	if (prepared.kind !== 'prepared') throw new Error(prepared.kind);
+	expect(prepared.launch.command).toContain('--resume abc-123');
 });
 
 test("a launched Codex partner stays off the daemon, whose MCP server would be the main space's", async () => {

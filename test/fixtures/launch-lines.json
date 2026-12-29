@@ -1,0 +1,47 @@
+{
+	"claude": {
+		"fresh": "claude --dangerously-skip-permissions --name test-abc --resume session-1 /address-issue\\ test-abc || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || claude --dangerously-skip-permissions --name test-abc /address-issue\\ test-abc",
+		"reopened": "claude --dangerously-skip-permissions --name test-abc --resume session-1 || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || claude --dangerously-skip-permissions --name test-abc",
+		"tui": "claude --dangerously-skip-permissions --name test-abc --resume session-1 || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || claude --dangerously-skip-permissions --name test-abc"
+	},
+	"opus": {
+		"fresh": "claude --dangerously-skip-permissions --model 'opus[1m]' --effort high --name test-abc --resume session-1 /address-issue\\ test-abc || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || claude --dangerously-skip-permissions --model 'opus[1m]' --effort high --name test-abc /address-issue\\ test-abc",
+		"reopened": "claude --dangerously-skip-permissions --model 'opus[1m]' --effort high --name test-abc --resume session-1 || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || claude --dangerously-skip-permissions --model 'opus[1m]' --effort high --name test-abc",
+		"tui": "claude --dangerously-skip-permissions --model 'opus[1m]' --effort high --name test-abc --resume session-1 || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || claude --dangerously-skip-permissions --model 'opus[1m]' --effort high --name test-abc"
+	},
+	"claude-args": {
+		"fresh": "claude --dangerously-skip-permissions --verbose --name test-abc --resume session-1 --fork-session /address-issue\\ test-abc || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || claude --dangerously-skip-permissions --verbose --name test-abc /address-issue\\ test-abc",
+		"reopened": "claude --dangerously-skip-permissions --verbose --name test-abc --resume session-1 --fork-session || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || claude --dangerously-skip-permissions --verbose --name test-abc",
+		"tui": "claude --dangerously-skip-permissions --verbose --name test-abc --resume session-1 --fork-session || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || claude --dangerously-skip-permissions --verbose --name test-abc"
+	},
+	"wrapper": {
+		"fresh": "claude-wrapped --dangerously-skip-permissions --model opus --name test-abc --resume session-1 /address-issue\\ test-abc || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || claude-wrapped --dangerously-skip-permissions --model opus --name test-abc /address-issue\\ test-abc",
+		"reopened": "claude-wrapped --dangerously-skip-permissions --model opus --name test-abc --resume session-1 || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || claude-wrapped --dangerously-skip-permissions --model opus --name test-abc",
+		"tui": "claude-wrapped --dangerously-skip-permissions --model opus --name test-abc --resume session-1 || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || claude-wrapped --dangerously-skip-permissions --model opus --name test-abc"
+	},
+	"codex": {
+		"fresh": "codex --yolo -m gpt-6.2-sol -c model_reasoning_effort=high resume session-1 \\$address-issue\\ test-abc || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || codex --yolo -m gpt-6.2-sol -c model_reasoning_effort=high \\$address-issue\\ test-abc",
+		"reopened": "codex --yolo -m gpt-6.2-sol -c model_reasoning_effort=high resume session-1 || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || codex --yolo -m gpt-6.2-sol -c model_reasoning_effort=high",
+		"tui": "codex --yolo -m gpt-6.2-sol -c model_reasoning_effort=high resume session-1 || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || codex --yolo -m gpt-6.2-sol -c model_reasoning_effort=high"
+	},
+	"codex-env": {
+		"fresh": "env CODEX_HOME=/x codex -m gpt-6.2-sol -c model_reasoning_effort=high resume session-1 \\$address-issue\\ test-abc || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || env CODEX_HOME=/x codex -m gpt-6.2-sol -c model_reasoning_effort=high \\$address-issue\\ test-abc",
+		"reopened": "env CODEX_HOME=/x codex -m gpt-6.2-sol -c model_reasoning_effort=high resume session-1 || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || env CODEX_HOME=/x codex -m gpt-6.2-sol -c model_reasoning_effort=high",
+		"tui": "env CODEX_HOME=/x codex -m gpt-6.2-sol -c model_reasoning_effort=high resume session-1 || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || env CODEX_HOME=/x codex -m gpt-6.2-sol -c model_reasoning_effort=high"
+	},
+	"agy": {
+		"fresh": "agy --model gemini-4-neon --effort high --mode plan --conversation session-1 -i /address-issue\\ test-abc || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || agy --model gemini-4-neon --effort high --mode plan -i /address-issue\\ test-abc",
+		"reopened": "agy --model gemini-4-neon --effort high --mode plan --conversation session-1 || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || agy --model gemini-4-neon --effort high --mode plan",
+		"tui": "agy --model gemini-4-neon --effort high --mode plan --conversation session-1 || { printf '\\033[A\\033[2K'; [ ! -t 0 ]; } || agy --model gemini-4-neon --effort high --mode plan"
+	},
+	"pi": {
+		"fresh": "pi --verbose /address-issue\\ test-abc",
+		"reopened": "pi --verbose",
+		"tui": "pi --verbose"
+	},
+	"opencode": {
+		"fresh": "opencode --model x /address-issue\\ test-abc",
+		"reopened": "opencode --model x",
+		"tui": "opencode --model x"
+	}
+}

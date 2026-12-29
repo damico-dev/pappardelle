@@ -300,6 +300,7 @@ test('agent_profiles_list maps onto agent-profile list as JSON', async () => {
 	const out: string[] = [];
 	const errors: string[] = [];
 	const code = await runAgentProfileCommand(argv, {
+		loadAgents: async () => [],
 		loadConfig: async () =>
 			({
 				agent_profiles: {codex: {command: 'codex'}},

@@ -330,6 +330,7 @@ async function startRoleBlock(
 					),
 					space.repo,
 					space.key,
+					...(launch.resumable === false ? ['--not-resumable'] : []),
 					'--',
 				]
 			: undefined;
@@ -350,7 +351,7 @@ async function startRoleBlock(
 						},
 			launch,
 			wrapperPrefix,
-			restore: true,
+			restore: launch.resumable !== false,
 		},
 	);
 	if (created.kind !== 'created') {
