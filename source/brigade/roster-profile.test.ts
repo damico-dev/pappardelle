@@ -61,6 +61,20 @@ test('a translated profile keeps its own env and args, without the flags brigade
 	expect(line(config, 'opus-high')).not.toMatch(/--model|claude-opus/);
 });
 
+test('args written over several lines, or with a flag inside a quoted value, still launch whole', async () => {
+	const config = await rosterConfig(`profiles: {}
+agent_args:
+  codex: |
+    --yolo
+agent_profiles:
+  quoted: {command: claude, model: opus, args: "--append-system-prompt 'say --model twice' --model=old --chrome"}
+`);
+	expect(getNamedAgentProfile(config, 'sol').args).toBe('--yolo');
+	expect(getNamedAgentProfile(config, 'quoted').args).toBe(
+		"--append-system-prompt 'say --model twice' --chrome",
+	);
+});
+
 test('a roster agent takes the shared env and the args of its harness', async () => {
 	const config = await rosterConfig(PROFILES);
 	const profile = getNamedAgentProfile(config, 'luna:low');
@@ -127,11 +141,13 @@ test('a space on a roster agent goes on with the account and the settings it sta
 
 test('with brigade off again, a space on a roster agent goes on with the profile it came from', async () => {
 	const {roster: _roster, ...config} = await rosterConfig(PROFILES);
-	const recorded = (from: string | null) =>
+	const recorded = (from: string | null, sharesAccount = true) =>
 		recordedAgentProfile(config, {
 			name: 'opus:high',
-			roster: {account: 'claude', from, sharesAccount: true},
+			roster: {account: 'claude', from, sharesAccount},
 		});
 	expect(recorded('opus-high')?.name).toBe('opus-high');
 	expect(recorded(null)).toBeUndefined();
+	// Its conversation is on an account the profile can't reach.
+	expect(recorded('opus-high', false)).toBeUndefined();
 });

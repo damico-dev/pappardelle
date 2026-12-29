@@ -281,6 +281,7 @@ test('agent_capacity reports the room of each profile as JSON', async () => {
 					project:
 						'version: 1\nprofiles: {}\nbrigade: {enabled: true}\nagent_profiles: {sol: {command: codex, model: gpt-6.2-sol}}\n',
 					brigade: {kind: 'installed', path: fakeBrigade().path},
+					roster: {kind: 'none'},
 				}),
 			),
 		brigade: snapshot => openBrigade(snapshot, process.env),

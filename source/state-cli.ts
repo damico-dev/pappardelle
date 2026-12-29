@@ -22,7 +22,7 @@ import {
 	type ResumeAgentProfile,
 } from './config.ts';
 import {agentStart, launchRecord, storedConversations} from './agent-launch.ts';
-import {launchBrigade, readFirstRoster} from './brigade/launch.ts';
+import {launchBrigade, readNeededRoster} from './brigade/launch.ts';
 import {idowAgentLaunch} from './idow-launch.ts';
 import {readCheckout, type CheckoutLookup} from './space-target.ts';
 import {
@@ -83,11 +83,11 @@ function usage(message: string): number {
 	return 2;
 }
 
-/** idow's config for a launch, with brigade's roster read first where none is kept. */
+/** idow's config for a launch, with brigade's roster read first where the kept one won't do. */
 async function idowLaunchConfig(paths: ConfigPaths) {
 	const repository = await openConfig(fileConfigSource({paths}));
 	const brigade = launchBrigade(repository);
-	await readFirstRoster(repository, brigade);
+	await readNeededRoster(repository, brigade);
 	return {brigade, snapshot: repository.current()};
 }
 

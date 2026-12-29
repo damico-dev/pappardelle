@@ -14,7 +14,8 @@ import {
 	lookUpBrigade,
 	type BrigadeLookup,
 } from './brigade/lookup.ts';
-import {readKeptRoster, rosterPath, type KeptRoster} from './brigade/roster.ts';
+import {readKeptRoster, rosterPath} from './brigade/kept-roster.ts';
+import type {KeptRoster} from './brigade/roster.ts';
 import {
 	buildConfigFromLayers,
 	getDefaultHomeConfigDir,

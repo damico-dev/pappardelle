@@ -5,6 +5,7 @@ import {getDefaultHomeConfigDir} from '../config.ts';
 import type {ConfigRepository, ConfigSnapshot} from '../config-repository.ts';
 import type {ResolvedAgentProfile} from '../resolved-agent-profile.ts';
 import {openBrigade} from './cli.ts';
+import {readRoster, rosterPath, type RosterRead} from './kept-roster.ts';
 import {
 	LAUNCH_READ_TIMEOUT_MS,
 	LAUNCH_REFRESH_TIMEOUT_MS,
@@ -16,17 +17,10 @@ import {
 	onAccount,
 	routesFor,
 	type RosterLaunch,
+	type RosterProfile,
 	type RosterRecord,
 } from './roster-profile.ts';
-import {
-	readRoster,
-	rosterOf,
-	rosterPath,
-	type RosterRead,
-	type RosterRoute,
-} from './roster.ts';
-
-export type RosterProfile = ResolvedAgentProfile & {roster: RosterLaunch};
+import {rosterOf} from './roster.ts';
 
 /** What a launch asks of brigade. */
 export type LaunchBrigade = {
@@ -72,44 +66,80 @@ export const launchBrigade = (
 	};
 };
 
-/** Whether the config turns brigade on and nothing of its roster was kept yet. */
-const hasNoRoster = ({config}: ConfigSnapshot): boolean =>
-	config?.roster?.agents === null;
+/** Whether the kept roster may be what stands in the way of a launch, so it is read again first. */
+const needsRoster = ({roster, load}: ConfigSnapshot): boolean => {
+	switch (roster.kind) {
+		case 'off': {
+			return false;
+		}
 
-/** Reads brigade's roster where none was ever kept, so the first launch has it. */
-export async function readFirstRoster(
+		case 'none':
+		case 'no-open': {
+			return true;
+		}
+
+		// The config may name an agent that brigade has only now.
+		case 'kept': {
+			return load.kind === 'invalid';
+		}
+	}
+};
+
+/** Reads brigade's roster again where the kept one doesn't do, before a launch or a look at a name. */
+export async function readNeededRoster(
 	config: Pick<ConfigRepository, 'current' | 'refresh'>,
 	brigade: Pick<LaunchBrigade, 'read'> = launchBrigade(config),
 ): Promise<void> {
-	if (!hasNoRoster(config.current())) return;
+	if (!needsRoster(config.current())) return;
 	await brigade.read();
 	await config.refresh();
 }
 
-/** Has the kept roster read again, in time for the first launch only when there is none. */
-export async function readRosterAtStart(
+/**
+ * Keeps the roster of a running TUI current: read when brigade is on at the
+ * start or is turned on later, and again when the config can't do with the kept
+ * one. Resolves once the first launch has what it needs.
+ */
+export async function followRoster(
 	config: ConfigRepository,
 	notice: (message: string) => void,
 	brigade: Pick<LaunchBrigade, 'read'> = launchBrigade(config),
 ): Promise<void> {
-	const sayNoOpen = ({roster}: ConfigSnapshot) => {
-		if (roster.kind !== 'no-open') return;
-		stop();
+	let isOn = false;
+	let isSaid = false;
+	let reading: Promise<void> | undefined;
+	const read = async () => {
+		reading ??= brigade
+			.read()
+			.then(async () => {
+				await config.refresh();
+			})
+			.finally(() => {
+				reading = undefined;
+			});
+		return reading;
+	};
+
+	const follow = async (snapshot: ConfigSnapshot) => {
+		const wasOn = isOn;
+		isOn = snapshot.roster.kind !== 'off';
+		if (needsRoster(snapshot)) await read();
+		else if (isOn && !wasOn) void read();
+		if (isSaid || config.current().roster.kind !== 'no-open') return;
+		isSaid = true;
 		notice(
 			'The installed brigade has no "open" command, so spaces launch on the agent profiles of the config. Update brigade to use its roster',
 		);
 	};
 
-	const stop = config.observe(sayNoOpen);
-	sayNoOpen(config.current());
-	const {roster} = config.current();
-	if (roster.kind === 'off') return;
-	if (roster.kind === 'none') await readFirstRoster(config, brigade);
-	// The watch on the kept roster has the config take what this reads.
-	else void brigade.read();
+	config.observe(snapshot => {
+		void follow(snapshot);
+	});
+	await follow(config.current());
 }
 
-type Candidate = {route: RosterRoute; read: BrigadeRoute | undefined};
+/** An account a launch may run on, with what brigade has read of it. */
+type Candidate = {account: string; read: BrigadeRoute | undefined};
 
 const isStale = ({read}: Candidate, now: number): boolean =>
 	read !== undefined &&
@@ -120,30 +150,48 @@ const isStale = ({read}: Candidate, now: number): boolean =>
 const roomAt = ({read}: Candidate): Room =>
 	read ? roomOf(read) : {kind: 'unknown', why: 'unreadable'};
 
-const chooseAccount = (candidates: readonly Candidate[]): string | null =>
-	preferredRoute(
-		candidates.map(candidate => ({
-			account: candidate.route.account,
-			room: roomAt(candidate),
-		})),
-	)?.account ?? null;
+const unsetVariable = ({read}: Candidate): string | undefined =>
+	read?.state.kind === 'unset-var' ? read.state.variable : undefined;
 
-/** The launch with the agent's routes as brigade has them now. */
+/** The route of the agent on `account` as brigade has it now. */
+const routeNow = (
+	outcome: BrigadeOutcome<CapacityReading>,
+	agent: string,
+	account: string,
+): BrigadeRoute | undefined =>
+	outcome.kind === 'read'
+		? outcome.reading.agents
+				.find(({name}) => name === agent)
+				?.routes.find(route => route.account === account)
+		: undefined;
+
+/** The launch with the agent's routes as brigade has them now, or undefined when it has the agent no more. */
 function withRoutesOf(
 	launch: RosterLaunch,
 	outcome: BrigadeOutcome<CapacityReading>,
-): RosterLaunch {
+): RosterLaunch | undefined {
 	if (outcome.kind !== 'read') return launch;
 	const now = rosterOf(outcome.reading.agents).find(
 		({name}) => name === launch.agent.name,
 	);
-	if (!now) return launch;
 	// One in place of an agent profile stays on the harness it had.
 	const harnesses = new Set(launch.agent.routes.map(({harness}) => harness));
-	const routes = launch.from
-		? now.routes.filter(({harness}) => harnesses.has(harness))
-		: now.routes;
-	return routes.length > 0 ? {...launch, agent: {...now, routes}} : launch;
+	const routes = now?.routes.filter(
+		({harness}) => !launch.from || harnesses.has(harness),
+	);
+	return now && routes?.length
+		? {...launch, agent: {...now, routes}}
+		: undefined;
+}
+
+/** The launch at its agent's default where no account takes the effort. */
+function withTakenEffort(launch: RosterLaunch): {
+	launch: RosterLaunch;
+	refused: string | undefined;
+} {
+	return launch.effort !== null && routesFor(launch).length === 0
+		? {launch: {...launch, effort: null}, refused: launch.effort}
+		: {launch, refused: launch.from?.refusedEffort};
 }
 
 /**
@@ -161,6 +209,10 @@ export async function startOnRoster(
 	const {from} = roster;
 	const before = stored.rosterLaunch(name);
 	const {outcome, open} = await brigade.read();
+	const failed = (reason: string) =>
+		({kind: 'failed', reason: `${name} can't start: ${reason}`}) as const;
+	// Undefined where the conversation is on another account than the profile's.
+	const old = before === undefined || before.sharesAccount ? from : undefined;
 	const why =
 		outcome.kind === 'unreadable' && outcome.timedOut
 			? undefined
@@ -168,47 +220,46 @@ export async function startOnRoster(
 				? 'the installed brigade has no "open" command; update it'
 				: unreadable(outcome);
 	if (why !== undefined) {
-		if (from && (before === undefined || before.sharesAccount))
-			return withoutBrigade(name, from, stored, why);
-		if (open === 'no' || roster.agent.routes.length === 0)
-			return {kind: 'failed', reason: `${name} can't start: ${why}`};
+		if (old) return withoutBrigade(name, old, stored, why);
+		if (open === 'no' || roster.agent.routes.length === 0) return failed(why);
 	}
 
-	const launch = withRoutesOf(roster, outcome);
-	if (launch.agent.routes.length === 0)
-		return {
-			kind: 'failed',
-			reason: `${name} can't start: brigade took too long to answer`,
-		};
-	const routes = routesFor(launch);
-	const warnings: string[] = [];
-	if (from?.refusedEffort)
-		warnings.push(
-			`${launch.agent.name} takes no effort "${from.refusedEffort}", which agent profile "${from.profile.name}" names, so it runs at its default`,
-		);
-	const has = (account: string | null | undefined): account is string =>
-		routes.some(route => route.account === account);
+	const current = withRoutesOf(roster, outcome);
+	if (!current) {
+		const gone = `brigade's roster has no agent "${roster.agent.name}"`;
+		return old ? withoutBrigade(name, old, stored, gone) : failed(gone);
+	}
+
+	if (current.agent.routes.length === 0)
+		return failed('brigade took too long to answer');
+	const {launch, refused} = withTakenEffort(current);
 	const known = roster.account ?? before?.account;
-	if (known !== undefined && !has(known))
-		warnings.push(
-			`${name} ran on brigade's account ${known}, which it no longer has, so its conversation won't resume`,
+	const chosen = await accountOf(launch, {
+		known,
+		carried:
+			from && stored.sessionId(from.profile.name) !== undefined
+				? from.account
+				: null,
+		outcome,
+		brigade,
+	});
+	if (chosen.kind === 'unset-var')
+		return failed(
+			`brigade's account ${chosen.account} reads the variable ${chosen.variable}, which isn't set`,
 		);
-	const carried =
-		known === undefined &&
-		from &&
-		stored.sessionId(from.profile.name) !== undefined
-			? from.account
-			: undefined;
-	const account = has(known)
-		? known
-		: has(carried)
-			? carried
-			: await freshAccount(launch, outcome, brigade);
-	if (account === null)
-		return {
-			kind: 'failed',
-			reason: `${name} can't start: brigade's roster reads a variable that isn't set for its account`,
-		};
+	const {account} = chosen;
+	const warnings = [
+		...(refused === undefined
+			? []
+			: [
+					`${launch.agent.name} takes no effort "${refused}", so it runs at its default`,
+				]),
+		...(known === undefined || known === account
+			? []
+			: [
+					`${name} ran on brigade's account ${known}, which it no longer has, so its conversation won't resume`,
+				]),
+	];
 	const sharesAccount = from !== undefined && account === from.account;
 	return {
 		kind: 'start',
@@ -265,31 +316,84 @@ function withoutBrigade(
 			};
 }
 
-async function freshAccount(
-	launch: RosterLaunch,
-	outcome: BrigadeOutcome<CapacityReading>,
-	brigade: LaunchBrigade,
-): Promise<string | null> {
-	const candidatesIn = (from: BrigadeOutcome<CapacityReading>): Candidate[] => {
-		const read =
-			from.kind === 'read'
-				? from.reading.agents.find(({name}) => name === launch.agent.name)
-				: undefined;
-		return routesFor(launch).map(route => ({
-			route,
-			read: read?.routes.find(({account}) => account === route.account),
-		}));
-	};
+type ChosenAccount =
+	| {kind: 'account'; account: string}
+	/** Its login is read from a variable that isn't set. */
+	| {kind: 'unset-var'; account: string; variable: string};
 
-	const candidates = candidatesIn(outcome);
+/**
+ * The account a launch runs on: the one it ran on before, else the one that
+ * has the conversation it carries on, else the first with room.
+ */
+async function accountOf(
+	launch: RosterLaunch,
+	{
+		known,
+		carried,
+		outcome,
+		brigade,
+	}: {
+		known: string | undefined;
+		carried: string | null;
+		outcome: BrigadeOutcome<CapacityReading>;
+		brigade: LaunchBrigade;
+	},
+): Promise<ChosenAccount> {
+	const candidates = routesFor(launch).map(({account}) => ({
+		account,
+		read: routeNow(outcome, launch.agent.name, account),
+	}));
+	const usable = candidates.filter(
+		candidate => unsetVariable(candidate) === undefined,
+	);
+	const only =
+		candidates.find(({account}) => account === known) ??
+		(usable.length === 0 ? candidates[0] : undefined);
+	if (only) {
+		const {account} = only;
+		const variable = unsetVariable(only);
+		return variable === undefined
+			? {kind: 'account', account}
+			: {kind: 'unset-var', account, variable};
+	}
+
+	const account =
+		known === undefined && usable.some(({account}) => account === carried)
+			? carried
+			: null;
+	return {
+		kind: 'account',
+		account:
+			account ?? (await freshAccount(launch.agent.name, usable, brigade)),
+	};
+}
+
+/** The first account with room, by quotas read again where there is a choice and they are old. */
+async function freshAccount(
+	agent: string,
+	candidates: readonly Candidate[],
+	brigade: LaunchBrigade,
+): Promise<string> {
 	const now = brigade.now();
+	let latest = candidates;
 	if (
-		candidates.length < 2 ||
-		!candidates.some(candidate => isStale(candidate, now))
-	)
-		return chooseAccount(candidates);
-	const refreshed = await brigade.refresh();
-	return chooseAccount(
-		refreshed.kind === 'read' ? candidatesIn(refreshed) : candidates,
+		candidates.length > 1 &&
+		candidates.some(candidate => isStale(candidate, now))
+	) {
+		const refreshed = await brigade.refresh();
+		if (refreshed.kind === 'read')
+			latest = candidates.map(({account}) => ({
+				account,
+				read: routeNow(refreshed, agent, account),
+			}));
+	}
+
+	return (
+		preferredRoute(
+			latest.map(candidate => ({
+				account: candidate.account,
+				room: roomAt(candidate),
+			})),
+		)?.account ?? candidates[0]!.account
 	);
 }

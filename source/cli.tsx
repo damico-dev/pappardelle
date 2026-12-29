@@ -8,7 +8,11 @@ import path from 'node:path';
 import {getWorktreePath, getMainWorktreeInfo} from './tmux.ts';
 import {pathExists} from './path-exists.ts';
 import {chosenBackendName, invalidBackendMessage} from './backend.ts';
-import {launchBrigade, readRosterAtStart} from './brigade/launch.ts';
+import {
+	followRoster,
+	launchBrigade,
+	readNeededRoster,
+} from './brigade/launch.ts';
 import {CliExit, cliExitCode} from './cli-exit.ts';
 import {
 	pressAgentKeys,
@@ -348,7 +352,11 @@ async function main(): Promise<number> {
 	if (process.argv[2] === 'config') {
 		const {runConfigCommand} = await import('./config-check-command.ts');
 		return runConfigCommand(process.argv.slice(3), {
-			snapshot: async () => currentConfig(repoConfig),
+			async snapshot() {
+				const repository = await repoConfig();
+				await readNeededRoster(repository);
+				return repository.current();
+			},
 			out: text => console.log(text),
 			err: text => console.error(text),
 		});
@@ -951,7 +959,9 @@ async function main(): Promise<number> {
 		const prompt = cli.input.join(' ');
 
 		// Normalize issue identifiers (supports bare numbers like '400')
-		const {load} = await currentConfig(repoConfig);
+		const repository = await repoConfig();
+		await readNeededRoster(repository);
+		const {load} = repository.current();
 		if (load.kind === 'invalid') {
 			console.error(formatConfigErrors(load.errors));
 			return 1;
@@ -995,7 +1005,7 @@ async function main(): Promise<number> {
 			} = await import('./agent-launch.ts');
 			const {runtime} = await terminalBackend({settings, daos});
 			const space = {repo: repoName, key: partner.name};
-			const brigade = launchBrigade(await repoConfig());
+			const brigade = launchBrigade(repository);
 			return runOpenPartnerCommand(
 				partner,
 				{resume: cli.flags.resume, wait: cli.flags.wait ?? false},
@@ -1491,7 +1501,7 @@ async function main(): Promise<number> {
 	const {planConfigMigrations} = await import('./config-migration.ts');
 	const tuiConfig = await repoConfig();
 	tuiConfig.watch();
-	await readRosterAtStart(tuiConfig, message => {
+	await followRoster(tuiConfig, message => {
 		createLogger('brigade').notice(message);
 	});
 	const startupMigrationPlan = planConfigMigrations(tuiConfig.current().layers);
@@ -1554,6 +1564,7 @@ async function main(): Promise<number> {
 		services: {
 			store,
 			config: tuiConfig,
+			brigade: launchBrigade(tuiConfig),
 			checkout,
 			providers,
 			issues,

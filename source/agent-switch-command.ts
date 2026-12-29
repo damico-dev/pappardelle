@@ -26,7 +26,11 @@ import {
 import {submitPrompt} from './agent-send.ts';
 import type {AgentStateRead} from './agent-state.ts';
 import type {SpaceRef, TerminalBackend} from './backend-port.ts';
-import {startOnRoster, type LaunchBrigade} from './brigade/launch.ts';
+import {
+	readNeededRoster,
+	startOnRoster,
+	type LaunchBrigade,
+} from './brigade/launch.ts';
 import {onAccount, onOtherLogin} from './brigade/roster-profile.ts';
 import {codexControlSocket, endThread} from './codex-app-server.ts';
 import type {ConfigRepository} from './config-repository.ts';
@@ -106,7 +110,7 @@ export type SwitchCommandDeps = {
 		| 'spaceState'
 		| 'dbPath'
 	>;
-	config: Pick<ConfigRepository, 'current'>;
+	config: Pick<ConfigRepository, 'current' | 'refresh'>;
 	definitions: LaunchDefinitions;
 	brigade: LaunchBrigade;
 	tracker: Pick<IssueTrackerProvider, 'name' | 'buildIssueUrl'>;
@@ -163,7 +167,7 @@ async function runningOn(
 	const {name} = lastRun;
 	const found = definitions.recorded(key, name);
 	if (found.kind === 'defined') return found;
-	const sessionId = daos.agentSessions.read(key, name);
+	const sessionId = storedConversations(key, daos).sessionId(name);
 	if (sessionId !== undefined)
 		for (const cli of HANDOFF_CLIS) {
 			const profile = bareAgentProfile(name, cli);
@@ -235,6 +239,7 @@ export async function requestSwitch(
 		return refused(
 			`${key} is a partner agent; change its agent_profile under agents:`,
 		);
+	await readNeededRoster(deps.config, deps.brigade);
 	const {load} = deps.config.current();
 	if (load.kind !== 'valid')
 		return refused(
@@ -297,7 +302,7 @@ export async function requestSwitch(
 		return refused(
 			`${key} is in the middle of a turn. Wait until it is idle, or pass --interrupt to end it as it is`,
 		);
-	const sessionId = daos.agentSessions.read(key, from) ?? null;
+	const sessionId = storedConversations(key, daos).sessionId(from) ?? null;
 	if (reopen && sessionId === null)
 		return refused(`no conversation of ${from} is on record`);
 	const chosen = await switchTarget(key, wanted.profile, deps);
@@ -499,6 +504,7 @@ async function runDeps(
 	const recorded = {
 		agentProfile: state?.agentProfile,
 		sessions: daos.agentSessions.records(key),
+		launches: daos.spaceState.rosterLaunches(key),
 	};
 	let running: {agentProfile: string; cli: HandoffCli} = row.from;
 	let startedAt = deps.now().toISOString();
@@ -685,7 +691,9 @@ async function runDeps(
 				!ownHome(running)
 			)
 				return ended;
-			const threadId = daos.agentSessions.read(key, running.agentProfile);
+			const threadId = storedConversations(key, daos).sessionId(
+				running.agentProfile,
+			);
 			if (!threadId) return ended;
 			// Codex's daemon goes on with a turn its TUI left.
 			const home = homeOf(running.agentProfile, 'codex');
@@ -713,12 +721,15 @@ async function runDeps(
 		async restoreRecords() {
 			await daos.agentSessions.restore(key, recorded.sessions);
 			await daos.spaceState.write(key, {agentProfile: recorded.agentProfile});
+			await daos.spaceState.restoreRosterLaunches(key, recorded.launches);
 		},
 		markWorktree,
 		async didWork(mark) {
 			const {agentProfile, cli} = running;
 			return !(await sameWork(mark, markWorktree, async () => {
-				const sessionId = daos.agentSessions.read(key, agentProfile);
+				const sessionId = storedConversations(key, daos).sessionId(
+					agentProfile,
+				);
 				if (!sessionId) return null;
 				const home = homeOf(agentProfile, cli);
 				const transcript = await transcriptOf(home, sessionId);

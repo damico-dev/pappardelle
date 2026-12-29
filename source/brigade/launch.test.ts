@@ -11,18 +11,19 @@ import {
 	rosterAgents,
 	rosterConfig,
 } from '../../test/helpers/roster.ts';
+import {until} from '../../test/helpers/wait.ts';
 import {getNamedAgentProfile, recordedAgentProfile} from '../config.ts';
 import {openConfig} from '../config-repository.ts';
 import {conversationNames, latestSession} from '../shared-conversation.ts';
 import {
-	readRosterAtStart,
+	followRoster,
+	readNeededRoster,
 	startOnRoster,
 	type LaunchBrigade,
-	type RosterProfile,
 	type StoredConversations,
 } from './launch.ts';
 import type {BrigadeOutcome, CapacityReading} from './port.ts';
-import type {RosterRecord} from './roster-profile.ts';
+import type {RosterProfile, RosterRecord} from './roster-profile.ts';
 
 const PROFILES = `profiles: {}
 agent_profiles:
@@ -221,8 +222,52 @@ test('a roster agent picked by name launches on the kept roster when brigade ans
 	});
 });
 
-test('an account whose variable is unset is never chosen', async () => {
+test('an agent brigade has no more launches as its old profile, or says so', async () => {
+	const gone = answeringBrigade(
+		brigadeAgents().filter(({name}) => name !== 'opus'),
+	);
+	expect(await start('mine', {brigade: gone})).toMatchObject({
+		kind: 'start',
+		profile: {name: 'opus', command: 'claude', model: 'opus'},
+		warnings: [expect.stringContaining('has no agent "opus"')],
+	});
+	expect(await start('opus', {brigade: gone})).toStrictEqual({
+		kind: 'failed',
+		reason: `opus can't start: brigade's roster has no agent "opus"`,
+	});
+});
+
+test('an effort brigade takes no more gives way to the default', async () => {
+	const started = await start('opus:high', {
+		brigade: answeringBrigade(brigadeAgents({opus: {efforts: ['low']}})),
+	});
+	expect(started).toMatchObject({
+		profile: {roster: {effort: null}},
+		warnings: [expect.stringContaining('takes no effort "high"')],
+	});
+});
+
+test('an account whose variable is unset is never opened, not even the one a space ran on', async () => {
 	const unset = {state: 'unset_var', var: 'CLAUDE_TOKEN'};
+	const both = {agents: rosterAgents(...TWO)};
+	const brigade = answeringBrigade(brigadeAgents({opus: unset}, TWO[1]));
+	expect(await start('opus', {...both, brigade})).toMatchObject({
+		record: {account: 'claude-2'},
+	});
+	// There is one account to choose, so old quotas don't matter.
+	expect(brigade.refreshes).toBe(0);
+	const record = {account: 'claude', from: null, sharesAccount: false};
+	expect(
+		await start('opus', {
+			...both,
+			brigade,
+			recorded: record,
+			stores: stored({opus: record}, {opus: 'session'}),
+		}),
+	).toMatchObject({
+		kind: 'failed',
+		reason: expect.stringContaining('claude reads the variable CLAUDE_TOKEN'),
+	});
 	expect(
 		await start('opus', {
 			brigade: answeringBrigade(brigadeAgents({opus: unset})),
@@ -233,13 +278,16 @@ test('an account whose variable is unset is never chosen', async () => {
 	});
 });
 
-const opened = async (roster: 'none' | 'kept' | 'no-open') => {
-	const project = `version: 1\nbrigade: {enabled: true}\n${PROFILES}`;
+const opened = async (
+	roster: 'none' | 'kept' | 'no-open',
+	{agentProfile = 'mine', agents = rosterAgents()} = {},
+) => {
+	const project = `version: 1\nbrigade: {enabled: true}\nagent_profile: ${agentProfile}\n${PROFILES}`;
 	const files = {project, brigade: {kind: 'installed', path: '/b'}} as const;
 	const kept = {kind: 'kept', agents: rosterAgents()} as const;
 	const source = memoryConfigSource({
 		...files,
-		roster: roster === 'kept' ? kept : {kind: roster},
+		roster: roster === 'kept' ? {kind: 'kept', agents} : {kind: roster},
 	});
 	const config = await openConfig(source);
 	config.watch();
@@ -256,6 +304,8 @@ const opened = async (roster: 'none' | 'kept' | 'no-open') => {
 
 	return {
 		config,
+		source,
+		files,
 		reads,
 		read,
 		answer() {
@@ -267,7 +317,7 @@ const opened = async (roster: 'none' | 'kept' | 'no-open') => {
 test('the TUI waits for the first roster, and later ones are read behind it', async () => {
 	const first = await opened('none');
 	let isReady = false;
-	const ready = readRosterAtStart(first.config, () => {}, first).then(() => {
+	const ready = followRoster(first.config, () => {}, first).then(() => {
 		isReady = true;
 	});
 	await Bun.sleep(0);
@@ -277,16 +327,60 @@ test('the TUI waits for the first roster, and later ones are read behind it', as
 	expect(first.config.current().config?.roster?.agents).not.toBeNull();
 
 	const later = await opened('kept');
-	await readRosterAtStart(later.config, () => {}, later);
+	await followRoster(later.config, () => {}, later);
 	expect(later.reads.count).toBe(1);
 	later.answer();
 });
 
-test('a brigade without open is said once', async () => {
+test('a config that names an agent newer than the kept roster loads once brigade was read', async () => {
+	const older = rosterAgents().filter(({name}) => name !== 'sol');
+	const stale = await opened('kept', {agentProfile: 'sol:high', agents: older});
+	expect(stale.config.current().load.kind).toBe('invalid');
+	const read = readNeededRoster(stale.config, stale);
+	stale.answer();
+	await read;
+	expect(stale.config.current().load.kind).toBe('valid');
+	// Nothing stands in the way now, so a launch reads no more than its own.
+	await readNeededRoster(stale.config, stale);
+	expect(stale.reads.count).toBe(1);
+});
+
+test('turning brigade on in a running TUI reads its roster', async () => {
+	const later = await opened('none');
+	later.source.set({project: `version: 1\n${PROFILES}`, roster: {kind: 'off'}});
+	await later.config.refresh();
+	await followRoster(later.config, () => {}, later);
+	expect(later.reads.count).toBe(0);
+	later.source.set({...later.files, roster: {kind: 'none'}});
+	await later.config.refresh();
+	expect(later.reads.count).toBe(1);
+	later.answer();
+	await until(() => later.config.current().roster.kind === 'kept');
+});
+
+test('a brigade without open is said once, and not when it was updated since', async () => {
 	const said: string[] = [];
+	const updated = await opened('no-open');
+	const ready = followRoster(
+		updated.config,
+		message => said.push(message),
+		updated,
+	);
+	updated.answer();
+	await ready;
+	expect(said).toStrictEqual([]);
+
 	const old = await opened('no-open');
-	await readRosterAtStart(old.config, message => said.push(message), old);
-	old.answer();
+	const read: LaunchBrigade['read'] = async () => ({
+		...(await answeringBrigade().read()),
+		open: 'no',
+	});
+	await followRoster(old.config, message => said.push(message), {read});
+	old.source.set({
+		...old.files,
+		project: `${old.files.project}# edited\n`,
+		roster: {kind: 'no-open'},
+	});
 	await old.config.refresh();
 	expect(said).toStrictEqual([expect.stringContaining('Update brigade')]);
 });

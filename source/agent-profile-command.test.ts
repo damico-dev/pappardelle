@@ -184,7 +184,9 @@ test('flags exits 1 for a name that is no partner agent', async () => {
 });
 
 test("flags gives the model of a roster agent's first account, and the effort in its name", async () => {
+	// What `agent_args` adds is for brigade's own launches.
 	const onRoster = await rosterConfig(`profiles: {}
+agent_args: {codex: --yolo}
 agents:
   bot: {attach: {socket: b, session: b}, agent_profile: 'sol:high'}
 `);

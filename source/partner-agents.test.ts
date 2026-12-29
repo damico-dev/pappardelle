@@ -17,6 +17,7 @@ import {
 import type {PappardelleConfig, ResolvedAgentProfile} from './config.ts';
 import type {Stations} from './station.ts';
 import {testConfig} from '../test/helpers/config-fixtures.ts';
+import {rosterConfig} from '../test/helpers/roster.ts';
 import {testState} from '../test/helpers/state.ts';
 
 test('no agents key lists nothing (off by default)', () => {
@@ -347,6 +348,21 @@ test("a partner restarts when its profile's env changes", () => {
 			}),
 		);
 	expect(envy('a')).not.toBe(envy('b'));
+});
+
+test("a partner on brigade's roster restarts when the flags its harness gets change", async () => {
+	const onRoster = async (extra = '') =>
+		keyOf(
+			await rosterConfig(
+				`profiles: {}\nagents: {bot: {agent_profile: opus}}\n${extra}`,
+			),
+		);
+	const base = await onRoster();
+	expect(
+		await onRoster('claude: {dangerously_skip_permissions: true}'),
+	).not.toBe(base);
+	expect(await onRoster('workspace_aware_agents: true')).not.toBe(base);
+	expect(await onRoster('watchlist: {}')).toBe(base);
 });
 
 test('an emoji or first-launch prompt edit does not restart a partner', () => {

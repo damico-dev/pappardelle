@@ -73,14 +73,19 @@ export function openingEfforts({
 	selected,
 	profileDefault,
 }: AgentProfileRequest): PickedEfforts {
-	return Object.fromEntries(
+	const efforts = new Map(
 		[profileDefault, selected].flatMap(name => {
 			const parsed = parseRosterName(name);
-			return parsed?.effort &&
+			return parsed &&
 				options.some(option => option.roster && option.name === parsed.agent)
-				? [[parsed.agent, parsed.effort]]
+				? [[parsed.agent, parsed.effort] as const]
 				: [];
 		}),
+	);
+	return Object.fromEntries(
+		[...efforts].flatMap(([agent, effort]) =>
+			effort === null ? [] : [[agent, effort]],
+		),
 	);
 }
 

@@ -62,7 +62,6 @@ import {
 	rosterChoices,
 	withAgentProfilePick,
 } from '../agent-profile-picker.ts';
-import {launchBrigade} from '../brigade/launch.ts';
 import {offeredAgents} from '../brigade/offered.ts';
 import {effortsOf} from '../brigade/roster-name.ts';
 import {useTuiServices} from '../tui-services.tsx';
@@ -424,12 +423,13 @@ export default function PromptDialog({
 				),
 				...listAgentProfiles(loadedConfig, agentProfileSources(openedWith)),
 			];
+			// The read also keeps the roster, so the next picker has what is new.
 			const rooms =
-				agents.length > 0
-					? launchBrigade(services.config)
+				openedWith.roster.kind === 'off'
+					? undefined
+					: services.brigade
 							.read()
-							.then(({outcome}) => roomLabels(offeredAgents(agents, outcome)))
-					: undefined;
+							.then(({outcome}) => roomLabels(offeredAgents(agents, outcome)));
 			name = await pickAgentProfileInPopup(
 				services,
 				agentProfileRequest(

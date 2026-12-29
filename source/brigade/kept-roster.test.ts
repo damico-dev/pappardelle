@@ -7,7 +7,7 @@ import {
 } from '../../test/helpers/fake-brigade.ts';
 import {tempDir} from '../../test/helpers/temp-dir.ts';
 import {brigadeCli} from './cli.ts';
-import {readKeptRoster, readRoster, rosterPath} from './roster.ts';
+import {readKeptRoster, readRoster, rosterPath} from './kept-roster.ts';
 
 const read = async (brigade: FakeBrigade, file: string) =>
 	readRoster(

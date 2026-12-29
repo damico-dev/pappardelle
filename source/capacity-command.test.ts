@@ -31,6 +31,7 @@ async function capacity(
 				memoryConfigSource({
 					project: given.project ?? CONFIG,
 					brigade: {kind: 'installed', path: fake.path},
+					roster: {kind: given.project ? 'off' : 'none'},
 				}),
 			),
 		brigade: snapshot => openBrigade(snapshot, process.env),

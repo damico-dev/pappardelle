@@ -45,6 +45,9 @@ export type RosterLaunch = {
 	from?: TranslatedProfile;
 };
 
+/** An agent profile that brigade starts. */
+export type RosterProfile = ResolvedAgentProfile & {roster: RosterLaunch};
+
 /** What is recorded of a launch through brigade, under the name of its agent profile. */
 export type RosterRecord = {
 	account: string;
@@ -78,27 +81,31 @@ export function onOtherLogin({
 	return route !== undefined && !isOwnLogin(route);
 }
 
-/** An argument as it stands in a command line, quotes and all. */
-const WORD = String.raw`(?:[^\s'"]|'[^']*'|"[^"]*")+`;
-const MODEL_AND_EFFORT_FLAGS = new RegExp(
-	String.raw`(?:^|\s+)(?:--model|--effort|-m)(?:\s+|=)${WORD}`,
-	'g',
-);
-const CODEX_CONFIG_FLAG = new RegExp(
-	String.raw`(?:^|\s+)(?:-c|--config)(?:\s+|=)${WORD}`,
-	'g',
-);
+/** An argument as it stands in a command line, quotes and all, with the space before it. */
+const ARGUMENT = /\s*(?:[^\s'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+/gs;
+const MODEL_OR_EFFORT = /^(?:--model|--effort|-m)(?:=|$)/;
+const CODEX_CONFIG = /^(?:-c|--config)(?:=|$)/;
 
 /** A profile's args without the flags brigade passes itself, which codex refuses twice. */
 function argsWithoutModel(command: string, args: string): string {
-	const rest = args.replaceAll(MODEL_AND_EFFORT_FLAGS, '');
-	return (
-		isCodexCommand(command)
-			? rest.replaceAll(CODEX_CONFIG_FLAG, flag =>
-					flag.includes('model_reasoning_effort') ? '' : flag,
-				)
-			: rest
-	).trim();
+	const given = args.match(ARGUMENT) ?? [];
+	// One the shell can't read either is its to refuse.
+	if (given.join('') !== args.trimEnd()) return args;
+	const kept: string[] = [];
+	for (let at = 0; at < given.length; at++) {
+		const flag = given[at]!.trim();
+		const takesNext = !flag.includes('=');
+		const value = takesNext ? (given[at + 1] ?? '') : flag;
+		const passed =
+			MODEL_OR_EFFORT.test(flag) ||
+			(isCodexCommand(command) &&
+				CODEX_CONFIG.test(flag) &&
+				value.includes('model_reasoning_effort'));
+		if (!passed) kept.push(given[at]!);
+		else if (takesNext) at++;
+	}
+
+	return kept.join('').trim();
 }
 
 /** The profile a roster agent launches with, on the route its account names. */
@@ -107,15 +114,16 @@ export function rosterProfile(
 	roster: RosterLaunch,
 ): ResolvedAgentProfile {
 	const {settings, from} = roster;
-	// Before a first read nothing says which harness the agent runs on.
-	const command = routeOf(roster)?.harness ?? roster.agent.name;
+	const harness = routeOf(roster)?.harness;
 	const {definition} = from ?? {};
 	const own = definition
 		? argsWithoutModel(definition.command, definition.args ?? '')
 		: '';
 	const profile = resolveAgentProfile(name, {
-		command,
-		args: own || settings.args[command as RosterHarness],
+		// Before a first read nothing says which harness the agent runs on.
+		command: harness ?? roster.agent.name,
+		// A YAML block scalar ends in a newline, which would end the launch line.
+		args: own || (harness && settings.args[harness]?.trim()),
 		env: from?.profile.env ?? settings.env,
 		resume_args: definition?.resume_args,
 		mode: definition?.mode,
@@ -132,9 +140,9 @@ export function rosterProfile(
 
 /** `profile` on another account, which may be on another harness. */
 export const onAccount = (
-	profile: ResolvedAgentProfile & {roster: RosterLaunch},
+	profile: RosterProfile,
 	account: string,
-): ResolvedAgentProfile & {roster: RosterLaunch} => {
+): RosterProfile => {
 	const roster = {...profile.roster, account};
 	return {...rosterProfile(profile.name, roster), roster};
 };

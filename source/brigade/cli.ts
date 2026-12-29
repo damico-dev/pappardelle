@@ -12,7 +12,7 @@ import {
 	type ProcessOutcome,
 } from '../subprocess.ts';
 import {READ_TIMEOUT_MS, REFRESH_TIMEOUT_MS} from './limits.ts';
-import {OPEN_PROBE} from './open.ts';
+import {OPEN_PROBE, UNKNOWN_COMMAND_EXIT} from './open.ts';
 import type {Brigade, BrigadeOutcome} from './port.ts';
 import {agentsReport, capacityReport, runsReport} from './schema.ts';
 
@@ -21,15 +21,16 @@ const log = createLogger('brigade');
 type BrigadeTimeouts = {readTimeoutMs?: number; refreshTimeoutMs?: number};
 
 /**
- * What a config has of brigade. With the switch off, or no brigade found when
- * the config was read, nothing is ever started.
+ * What a config has of brigade, valid or not: a roster newer than the kept one
+ * may be what makes it valid. With the switch off, or no brigade found when the
+ * config was read, nothing is ever started.
  */
 export function openBrigade(
-	{config, brigade}: Pick<ConfigSnapshot, 'config' | 'brigade'>,
+	{roster, brigade}: Pick<ConfigSnapshot, 'roster' | 'brigade'>,
 	env: NodeJS.ProcessEnv,
 	timeouts?: BrigadeTimeouts,
 ): Brigade {
-	if (config?.brigade?.enabled !== true) return answering({kind: 'off'});
+	if (roster.kind === 'off') return answering({kind: 'off'});
 	if (brigade.kind !== 'installed') return answering({kind: 'not-installed'});
 	return brigadeCli(brigade.path, env, timeouts);
 }
@@ -82,6 +83,7 @@ export function brigadeCli(
 
 	return {
 		async capacity({refresh = false} = {}) {
+			const until = Date.now() + refreshTimeoutMs;
 			const capacityRead = read(
 				['capacity', ...(refresh ? ['--refresh'] : []), '--json'],
 				capacityReport,
@@ -95,7 +97,13 @@ export function brigadeCli(
 			// Only the agents say which harness runs on an account.
 			const [capacityOutcome, agentsOutcome] = await Promise.all([
 				capacityRead,
-				read(['agents', '--json'], agentsReport),
+				read(
+					['agents', '--json'],
+					agentsReport,
+					refresh
+						? Math.max(1, Math.min(readTimeoutMs, until - Date.now()))
+						: undefined,
+				),
 			]);
 			if (capacityOutcome.kind !== 'read') return capacityOutcome;
 			if (agentsOutcome.kind !== 'read') return agentsOutcome;
@@ -108,9 +116,10 @@ export function brigadeCli(
 		async canOpen() {
 			const outcome = await run(OPEN_PROBE, readTimeoutMs);
 			if (succeeded(outcome)) return 'yes';
-			// How it refuses a command it doesn't know. Any other failure is of a
-			// brigade that can't answer now.
-			return outcome.kind === 'exited' && outcome.code === 2 ? 'no' : 'unknown';
+			// Any other failure is of a brigade that can't answer now.
+			return outcome.kind === 'exited' && outcome.code === UNKNOWN_COMMAND_EXIT
+				? 'no'
+				: 'unknown';
 		},
 	};
 }

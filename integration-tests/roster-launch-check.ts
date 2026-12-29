@@ -1,7 +1,8 @@
 // Spaces launched on brigade's roster end to end, with a fake brigade and stub
 // agents: a space opened before brigade was turned on, an old agent profile's
 // name, a name of the roster, a profile no agent stands for, a brigade that
-// fails, and a switch between two agents of the roster.
+// fails, one that refuses to open, a second account, a partner agent on a
+// wrapper of its own, and a switch between two agents of the roster.
 //
 //   bun scripts/integration-tests.ts roster-launch [--backend=rex]
 //
@@ -29,15 +30,22 @@ import {
 	processBackendDeps,
 	readSettings,
 } from '../source/backends.ts';
-import {launchBrigade, readFirstRoster} from '../source/brigade/launch.ts';
+import {launchBrigade, readNeededRoster} from '../source/brigade/launch.ts';
 import {configPathsOf} from '../source/config.ts';
 import {fileConfigSource, openConfig} from '../source/config-repository.ts';
 import {isPidAlive} from '../source/file-lock.ts';
+import {recordPartnerIdentities} from '../source/partner-agents.ts';
 import {newSpaceIdentity} from '../source/space-identity.ts';
 import {readCheckout, requireCheckout} from '../source/space-target.ts';
 import {createStateDaos} from '../source/state-daos.ts';
 import {runProcess, succeeded} from '../source/subprocess.ts';
 import {prepareStateDb} from '../source/state-prepare.ts';
+import {
+	agentsReport,
+	READ_AT,
+	secondClaudeAccount,
+	WEEK_RESET,
+} from '../test/helpers/brigade-reports.ts';
 import {fakeBrigadeIn} from '../test/helpers/fake-brigade.ts';
 import {
 	StatusHarness,
@@ -71,6 +79,7 @@ try {
 			cli,
 			`exec '${process.execPath}' '${path.join(projectRoot, 'integration-tests/switch-agent-stub.ts')}' ${cli} "$@"`,
 		);
+	script('claude-local', 'exec claude --model local "$@"');
 	script(
 		'pappardelle',
 		`[ "$1" = --internal-runtime ] || exit 2
@@ -123,8 +132,19 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 						model: 'mythos',
 						env: {STUB_PROFILE: 'mythos'},
 					},
+					'local-claude': {
+						command: 'claude-local',
+						is_claude: true,
+						env: {STUB_PROFILE: 'mine'},
+					},
 				},
 				agent_profile: 'mine',
+				agents: {
+					bot: {
+						agent_profile: 'local-claude',
+						initialization_command: 'Read the queue',
+					},
+				},
 			}),
 		);
 	};
@@ -161,9 +181,11 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 			: [];
 	};
 
-	/** What starting the space's agent as the TUI does runs. */
-	const start = async (key: string, prompt?: string): Promise<StubRun> => {
-		const count = runs().length;
+	const worktreeOf = (key: string) =>
+		key === 'bot' ? main : path.join(harness.root, key);
+
+	/** Starts the space's agent as the TUI does. */
+	const launchAgent = async (key: string, prompt?: string) => {
 		const launch = resolveSpaceLaunch(
 			key,
 			undefined,
@@ -185,7 +207,7 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 					{
 						backend: backendName,
 						mainRepoRoot: () => main,
-						worktreePath: async () => path.join(harness.root, key),
+						worktreePath: async () => worktreeOf(key),
 						stateDb: daos.dbPath,
 						states: daos.spaceState,
 						brigade: launchBrigade(config),
@@ -193,6 +215,12 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 				),
 		});
 		assert.ok(ensuredRunning(started), JSON.stringify(started));
+	};
+
+	/** What starting the space's agent runs. */
+	const start = async (key: string, prompt?: string): Promise<StubRun> => {
+		const count = runs().length;
+		await launchAgent(key, prompt);
 		const seen = await untilSeen(
 			runs,
 			all => all.length > count,
@@ -202,8 +230,8 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 		return seen.at(-1)!;
 	};
 
-	const open = async (key: string, profile = 'fixture') => {
-		const worktree = path.join(harness.root, key);
+	const createSpace = async (key: string, profile = 'fixture') => {
+		const worktree = worktreeOf(key);
 		git(main, 'worktree', 'add', '--quiet', '-b', key, worktree);
 		await daos.spaceIdentities.record(
 			newSpaceIdentity({
@@ -215,6 +243,10 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 		);
 		await daos.registry.add(key);
 		await daos.spaceState.write(key, {profile});
+	};
+
+	const open = async (key: string, profile?: string) => {
+		await createSpace(key, profile);
 		return start(key, 'Paint the shed red');
 	};
 
@@ -237,9 +269,18 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 	assert.equal(before.account, undefined);
 	assert.ok(before.hasResumeToken);
 
+	await recordPartnerIdentities(daos.spaceIdentities, config.current().config, {
+		repo,
+		mainRoot: main,
+		socket: harness.socket,
+	});
+	const partner = await start('bot');
+	assert.deepEqual(partner.args.slice(0, 2), ['--model', 'local']);
+	assert.equal(partner.account, undefined);
+
 	configure(true);
 	await config.refresh();
-	await readFirstRoster(config);
+	await readNeededRoster(config);
 	assert.ok(config.current().config?.roster?.agents);
 
 	const still = await reopen('demo-1', before);
@@ -266,9 +307,35 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 	assert.equal(oldAgain.account, 'claude');
 	assert.equal(oldAgain.sessionId, old.sessionId);
 	assert.ok(!oldAgain.args.includes('--from-record'));
-	if (backendName === 'rex') assert.ok(!old.hasResumeToken);
+	assert.ok(!old.hasResumeToken);
 	console.log(
 		"PASS an old agent profile's name starts on its roster agent, and resumes there",
+	);
+
+	const partnerAgain = await reopen('bot', partner);
+	assert.equal(partnerAgain.account, 'local');
+	assert.equal(partnerAgain.sessionId, partner.sessionId);
+	assert.equal(recorded('bot')?.name, 'claude-local');
+	console.log(
+		"PASS a partner agent on a wrapper's profile goes on with its conversation on brigade's account for it",
+	);
+
+	const limited = {
+		state: 'limited',
+		limit: {since: READ_AT, message: 'quota reached', until: WEEK_RESET},
+	};
+	const twoAccounts = (first = {}) =>
+		agentsReport({opus: first}, {opus: [secondClaudeAccount]});
+	fakeBrigadeIn(bin, {agents: twoAccounts(limited)});
+	const second = await open('demo-6');
+	assert.equal(second.account, 'claude-2');
+	fakeBrigadeIn(bin, {agents: twoAccounts()});
+	const secondAgain = await reopen('demo-6', second);
+	assert.equal(secondAgain.account, 'claude-2');
+	assert.equal(secondAgain.sessionId, second.sessionId);
+	fakeBrigadeIn(bin);
+	console.log(
+		'PASS a space starts on the account with room, and resumes there once the other has room again',
 	);
 
 	const named = await open('demo-3', 'roster');
@@ -288,6 +355,23 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 	assert.deepEqual(unmatched.args.slice(0, 2), ['--model', 'mythos']);
 	assert.equal(recorded('demo-4')?.name, 'mythos');
 	console.log('PASS a profile no roster agent stands for launches as before');
+
+	fakeBrigadeIn(bin, {
+		body: `if [ "$1 $2" = 'open sol' ]; then echo 'brigade: codex is logged out' >&2; exit 1; fi
+[ "$1" = open ] || cat "$(dirname "$0")/brigade-$1.json"`,
+	});
+	await createSpace('demo-7', 'roster');
+	await launchAgent('demo-7');
+	const screen = await untilSeen(
+		async () => {
+			const seen = await runtime.capture({repo, key: 'demo-7'}, 40);
+			return seen.kind === 'screen' ? seen.text : '';
+		},
+		text => text.includes('codex is logged out'),
+		"the space's pane says why brigade refused",
+	);
+	assert.ok(!screen.includes('command not found'));
+	console.log("PASS a launch brigade refuses says why in the space's pane");
 
 	fakeBrigadeIn(bin, {body: 'echo "brigade: bad roster" >&2; exit 1'});
 	const without = await open('demo-5');
@@ -331,7 +415,16 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 		'PASS a space switches between agents of the roster, each on its own account and conversation',
 	);
 
-	for (const key of ['demo-1', 'demo-2', 'demo-3', 'demo-4', 'demo-5'])
+	for (const key of [
+		'demo-1',
+		'demo-2',
+		'demo-3',
+		'demo-4',
+		'demo-5',
+		'demo-6',
+		'demo-7',
+		'bot',
+	])
 		await runtime.kill({repo, key});
 	daos.disconnectStatusDaemon();
 } finally {

@@ -140,6 +140,10 @@ storeTest(
 		await spaceState.write('STA-1', {agentProfile: opus});
 		expect(spaceState.read('STA-1')?.agentProfile).toStrictEqual(opus);
 		expect(spaceState.rosterLaunches('STA-1').has('opus')).toBe(false);
+
+		const before = new Map([['opus', roster]]);
+		await spaceState.restoreRosterLaunches('STA-1', before);
+		expect(spaceState.rosterLaunches('STA-1')).toStrictEqual(before);
 	},
 );
 

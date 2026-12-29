@@ -132,7 +132,7 @@ export function resumeMonitorCommand(args: {
 			resumePaneId(args.launch.pane),
 		]),
 		"'#{pane_pid}' '#{pane_id}' '#{socket_path}'",
-		words([args.launch.monitorTokenFile, args.dbPath]),
+		words([args.launch.monitorTokenFile ?? '', args.dbPath]),
 	].join(' ');
 }
 

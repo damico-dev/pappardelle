@@ -7,6 +7,7 @@ import {expect, test} from 'bun:test';
 import {handoffFacts, told} from '../test/helpers/handoff-facts.ts';
 import {fixedConfig} from '../test/helpers/memory-config-source.ts';
 import {reportOf} from '../test/helpers/relay-screens.ts';
+import {rosterConfig} from '../test/helpers/roster.ts';
 import {recordAgentSessions, testState} from '../test/helpers/state.ts';
 import {teardown} from '../test/helpers/teardown.ts';
 import {tempDir} from '../test/helpers/temp-dir.ts';
@@ -47,6 +48,7 @@ async function space({
 	state: agentState = 'idle' as AgentState,
 	spaces = ['STA-1', 'STA-2'],
 	isPartnerAgent = false,
+	on = config,
 } = {}) {
 	const home = tempDir('switch-');
 	const now = () => new Date('2026-01-01T10:00:00.000Z');
@@ -55,7 +57,7 @@ async function space({
 	for (const key of spaces)
 		mkdirSync(worktreePathFor(home, state.repo, key), {recursive: true});
 	const started: string[] = [];
-	const repository = fixedConfig(config);
+	const repository = fixedConfig(on);
 	const deps: SwitchCommandDeps = {
 		repo: state.repo,
 		mainRoot: home,
@@ -192,6 +194,30 @@ test('a space whose agent profile is gone is switched by the CLI its conversatio
 	expect(daos.agentSwitches.get(started[0]!)?.from).toEqual({
 		agentProfile: 'renamed',
 		cli: 'codex',
+		sessionId,
+	});
+});
+
+test('a switch hands over the conversation a roster agent shares with the profile it is in place of', async () => {
+	const {ask, daos, deps, started} = await space({
+		on: await rosterConfig(
+			'profiles: {}\nagent_profiles: {mine: {command: claude, model: opus}, plain: {command: codex}}',
+		),
+	});
+	const sessionId = 'c0ffee00-0000-4000-8000-000000000001';
+	recordAgentSessions(deps.daos.dbPath, 'repo', 'STA-1', {
+		mine: {sessionId, pid: 1, started: 'then'},
+	});
+	await daos.spaceState.write('STA-1', {
+		agentProfile: {
+			name: 'opus',
+			isClaude: true,
+			roster: {account: 'claude', from: 'mine', sharesAccount: true},
+		},
+	});
+	expect(await ask({agentProfile: 'plain'})).toMatchObject({kind: 'started'});
+	expect(daos.agentSwitches.get(started[0]!)?.from).toMatchObject({
+		agentProfile: 'opus',
 		sessionId,
 	});
 });

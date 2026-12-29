@@ -46,7 +46,7 @@ function usage(deps: AgentProfileCommandDeps, message?: string): number {
 	return 2;
 }
 
-/** brigade starts no attach partner, so one on its roster gets the route's model as a flag. */
+/** brigade starts no attach partner, so one on its roster gets the route's model as a flag, and none of `agent_args`. */
 function attachedProfile(
 	config: PappardelleConfig,
 	name: string,
@@ -58,6 +58,7 @@ function attachedProfile(
 	return route
 		? {
 				...profile,
+				args: '',
 				model: route.model,
 				effort: profile.roster?.effort ?? route.effort ?? '',
 			}
@@ -190,7 +191,7 @@ export function defaultAgentProfileCommandDeps(
 	return {
 		async loadAgents() {
 			const repository = await openConfig();
-			if (!repository.current().config?.roster) return [];
+			if (repository.current().roster.kind === 'off') return [];
 			const {outcome} = await launchBrigade(repository).read();
 			const {config} = await repository.refresh();
 			return config ? offeredAgents(listRosterAgents(config), outcome) : [];

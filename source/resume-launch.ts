@@ -24,10 +24,10 @@ const log = createLogger('resume-launch');
 export type PaneLaunch = {
 	pane: ResumePane;
 	token: string;
-	/** Read and deleted by the pane's first process. */
-	tokenFile: string;
+	/** Read and deleted by the pane's first process. Without one its program reports no record. */
+	tokenFile?: string;
 	/** Read and deleted by the pane's monitor. */
-	monitorTokenFile: string;
+	monitorTokenFile?: string;
 	/** The record's directory and argv, read and deleted by the pane. */
 	restoreFile?: string;
 };
@@ -97,6 +97,13 @@ export async function readOneShot(file: string): Promise<string | undefined> {
  */
 export type RestoreLaunch = {pane: ResumePane; restoreFile?: string};
 
+/** How a pane starts: on its record unless `restore` is false. */
+export type PaneStart = {
+	restore?: boolean;
+	/** False for a program whose own record can't bring it back: it gets no token, and the pane's older records go. */
+	resumable?: boolean;
+};
+
 type LaunchPlace = {uid: number; dir: string; id: string};
 
 async function launchPlace(
@@ -163,14 +170,15 @@ export async function preparePaneLaunch(
 	key: string,
 	pane: ResumePane,
 	startDir: string,
-	options: {restore?: boolean} = {},
+	{restore = true, resumable = true}: PaneStart = {},
 ): Promise<PaneLaunch | undefined> {
 	const place = await launchPlace(deps, key, pane);
 	if (!place) return undefined;
 	const token = crypto
 		.getRandomValues(new Uint8Array(32))
 		.toBase64({alphabet: 'base64url', omitPadding: true});
-	const launch: PaneLaunch = {
+	if (!resumable) return {pane, token};
+	const launch = {
 		pane,
 		token,
 		tokenFile: path.join(place.dir, `${place.id}.token`),
@@ -178,10 +186,9 @@ export async function preparePaneLaunch(
 	};
 	await writePrivate(launch.tokenFile, token);
 	await writePrivate(launch.monitorTokenFile, token);
-	if (options.restore === false) return launch;
-	const restoreFile = await writeRestoreFile(deps, key, pane, startDir, place);
-	if (restoreFile) launch.restoreFile = restoreFile;
-	return launch;
+	const restoreFile =
+		restore && (await writeRestoreFile(deps, key, pane, startDir, place));
+	return restoreFile ? {...launch, restoreFile} : launch;
 }
 
 /** `preparePaneLaunch` for a terminal that gives the token itself. */

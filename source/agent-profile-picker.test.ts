@@ -140,6 +140,7 @@ test("the list opens on the picked agent at its effort, else on the profile's ow
 		openingEfforts(agentProfileRequest(ROSTER, 'opus:high', picked));
 	expect(opened()).toStrictEqual({opus: 'high'});
 	expect(opened('opus:low')).toStrictEqual({opus: 'low'});
+	expect(opened('opus')).toStrictEqual({});
 });
 
 test("a roster agent's row says its room once brigade has answered", () => {

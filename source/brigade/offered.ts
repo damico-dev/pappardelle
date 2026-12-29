@@ -27,15 +27,21 @@ export const offeredAgents = (
 		bestFor: agent.bestFor,
 		effort: agent.routes[0]?.effort ?? null,
 		efforts: effortsOf(agent),
-		room: roomNow(agent.name, outcome),
+		room: roomNow(agent, outcome),
 	}));
 
-function roomNow(name: string, outcome: BrigadeOutcome<CapacityReading>): Room {
+function roomNow(
+	{name, routes}: RosterAgent,
+	outcome: BrigadeOutcome<CapacityReading>,
+): Room {
 	if (outcome.kind !== 'read') return {kind: 'unknown', why: outcome.kind};
 	const agent = outcome.reading.agents.find(agent => agent.name === name);
 	if (!agent) return {kind: 'unknown', why: 'no-match'};
+	const accounts = new Set(routes.map(({account}) => account));
 	const route = preferredRoute(
-		agent.routes.map(route => ({room: roomOf(route)})),
+		agent.routes
+			.filter(({account}) => accounts.has(account))
+			.map(route => ({room: roomOf(route)})),
 	);
 	return route?.room ?? {kind: 'unknown', why: 'unset-var'};
 }

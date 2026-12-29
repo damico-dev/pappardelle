@@ -751,6 +751,59 @@ test('an agent of the roster is started and resumed by brigade, and only its own
 	expect(daemon()).toBe(calls);
 });
 
+test('an old profile takes no conversation its name left on another account', async () => {
+	const sessionOf = async (sharesAccount: boolean) => {
+		const {deps} = launchDeps();
+		const prepared = await prepareAgentLaunch(
+			SPACE,
+			{
+				worktreePath: tempDir('wt-'),
+				skipPermissions: false,
+				profile: DEFAULT_RESOLVED_AGENT_PROFILE,
+				sessionId: 'abc',
+				stored: {
+					rosterLaunch: () => ({
+						account: 'claude-2',
+						from: null,
+						sharesAccount,
+					}),
+					sessionId: () => 'abc',
+				},
+			},
+			deps,
+		);
+		if (prepared.kind !== 'prepared') throw new Error(prepared.kind);
+		return prepared.launch.command.includes('abc');
+	};
+
+	expect(await sessionOf(true)).toBe(true);
+	expect(await sessionOf(false)).toBe(false);
+});
+
+test('a role opens on the prompt of the harness brigade starts', async () => {
+	stubCodexOnPath(1);
+	const {deps} = launchDeps();
+	// The kept roster has the agent in claude, and brigade moved it to codex.
+	const config = await rosterConfig('profiles: {}');
+	const moved = brigadeAgents()
+		.filter(({name}) => name === 'sol')
+		.map(agent => ({...agent, name: 'opus'}));
+	const prepared = await prepareAgentLaunch(
+		SPACE,
+		{
+			worktreePath: tempDir('wt-'),
+			skipPermissions: false,
+			profile: getNamedAgentProfile(config, 'opus'),
+			launch: {rules: false, prompt: 'for claude'},
+			rolePrompt: ({command}) => `for ${command}`,
+		},
+		{...deps, brigade: answeringBrigade(moved)},
+	);
+	if (prepared.kind !== 'prepared') throw new Error(prepared.kind);
+	expect(prepared.launch.command).toContain('for codex');
+	expect(prepared.launch.command).not.toContain('for claude');
+});
+
 const WITH_PARTNERS = {
 	kind: 'valid',
 	config: testConfig({

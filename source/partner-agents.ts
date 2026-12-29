@@ -273,7 +273,14 @@ export function partnerLaunchKey(
 function launchKeyProfile(
 	config: PappardelleConfig,
 	agent: PartnerAgent,
-): {profile: ResolvedAgentProfile; extra?: {args: AgentArgs | undefined}} {
+): {
+	profile: ResolvedAgentProfile;
+	extra?: {
+		args: AgentArgs | undefined;
+		skipPermissions: boolean;
+		rules: boolean;
+	};
+} {
 	const profile = partnerAgentProfile(config, agent);
 	const {roster} = profile;
 	if (!roster) return {profile};
@@ -283,7 +290,11 @@ function launchKeyProfile(
 			...bareAgentProfile(profile.name, profile.name),
 			env: profile.env,
 		},
-		extra: {args: config.agent_args},
+		extra: {
+			args: config.agent_args,
+			skipPermissions: getDangerouslySkipPermissions(config),
+			rules: workspaceAwareAgents(config),
+		},
 	};
 }
 

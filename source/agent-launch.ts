@@ -136,6 +136,8 @@ export type AgentLaunchInputs = {
 	/** What a launch through brigade chooses its account and conversation by. */
 	stored?: StoredConversations;
 	launch?: AgentLaunch;
+	/** The prompt its role opens on, where brigade starts another harness than `profile` names. */
+	rolePrompt?: (profile: ResolvedAgentProfile) => string | undefined;
 	/** How an agent switch starts the agent, in place of a resume or a fresh launch. */
 	conversation?: SwitchedConversation;
 	/** A partner agent's launch line, in place of the one built from the profile. */
@@ -625,6 +627,7 @@ export function spaceAgentLaunch(
 		profile,
 		sessionId: stored.sessionId(profile.name),
 		stored,
+		rolePrompt: on => stationLaunch(key, stored, config, on).prompt,
 		launch: {
 			rules: workspaceAwareAgents(config),
 			...stationLaunch(key, stored, config, profile),
@@ -778,8 +781,19 @@ export async function agentStart(
 	{brigade}: Pick<AgentLaunchDeps, 'brigade'>,
 ): Promise<RosterStart> {
 	const {roster} = profile;
-	if (!roster)
-		return {kind: 'start', profile, record: undefined, sessionId, warnings: []};
+	if (!roster) {
+		// The roster agent of the same name may have left its conversation on
+		// another account.
+		const before = stored?.rosterLaunch(profile.name);
+		return {
+			kind: 'start',
+			profile,
+			record: undefined,
+			sessionId: before && !before.sharesAccount ? undefined : sessionId,
+			warnings: [],
+		};
+	}
+
 	const start = await startOnRoster(
 		{...profile, roster},
 		stored ?? {rosterLaunch: () => undefined, sessionId: () => sessionId},
@@ -825,6 +839,10 @@ export async function prepareAgentLaunch(
 	const start = await agentStart(space.key, inputs, deps);
 	if (start.kind === 'failed') return start;
 	const {profile, record: roster, sessionId} = start;
+	const prompt =
+		inputs.conversation || profile.command === inputs.profile.command
+			? launch?.prompt
+			: inputs.rolePrompt?.(profile);
 
 	// Without it Claude or agy stops on a folder-trust prompt on first launch.
 	if (profile.isClaude) {
@@ -909,7 +927,7 @@ export async function prepareAgentLaunch(
 					inputs.skipPermissions,
 					launched,
 					sessionId,
-					launch,
+					launch && {...launch, prompt},
 					inputs.conversation,
 				),
 			reportExit: true,

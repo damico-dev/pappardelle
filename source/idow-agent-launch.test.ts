@@ -925,6 +925,7 @@ test("idow opens a space on the agent of brigade's roster its profile stands for
 			start: after('--agent-start'),
 			flags: after('--agent-launch-flags'),
 			env: after('--agent-env'),
+			resume: after('--agent-resume-args'),
 			isResumable: !args.includes('--not-resumable'),
 		};
 	};
@@ -935,6 +936,8 @@ test("idow opens a space on the agent of brigade's roster its profile stands for
 		start: `'${brigade.path}' open opus --account claude --effort high --`,
 		flags: '',
 		env: 'SHARED=1',
+		// With no conversation recorded, the directory's last one isn't its own.
+		resume: '',
 		isResumable: false,
 	});
 

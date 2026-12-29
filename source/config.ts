@@ -68,6 +68,7 @@ import {
 	translate,
 	type AgentArgs,
 	type RosterLaunch,
+	type RosterProfile,
 	type RosterRecord,
 } from './brigade/roster-profile.ts';
 import type {RosterAgent} from './brigade/roster.ts';
@@ -1973,11 +1974,12 @@ function resolveClaudeExtraArgs(
 	issueTitle?: string,
 	profileName?: string,
 ): string[] {
-	return (
+	const args =
 		selectProfile(config, issueTitle, profileName)?.claude?.extra_args ??
 		config.claude?.extra_args ??
-		[]
-	);
+		[];
+	// One written as a YAML block scalar ends in a newline.
+	return args.map(arg => arg.trimEnd());
 }
 
 /**
@@ -2108,14 +2110,12 @@ export const definesAgentProfile = (
 	name: string,
 ): boolean => name === 'claude' || config.agent_profiles?.[name] !== undefined;
 
-type RosterAgentProfile = ResolvedAgentProfile & {roster: RosterLaunch};
-
 /** The agent of brigade's roster that `name` is or stands for, or undefined when it is neither. */
 function rosterAgentProfile(
 	config: PappardelleConfig,
 	name: string,
 	space: LaunchFor = {},
-): RosterAgentProfile | undefined {
+): RosterProfile | undefined {
 	return definesAgentProfile(config, name)
 		? translatedAgentProfile(config, name, space)
 		: rosterAgentNamed(config, name, space);
@@ -2127,7 +2127,7 @@ function onRoster(
 	name: string,
 	found: Pick<RosterLaunch, 'agent' | 'effort' | 'from'>,
 	space: LaunchFor = {},
-): RosterAgentProfile {
+): RosterProfile {
 	const {issueTitle, profile} = space;
 	const roster: RosterLaunch = {
 		brigade,
@@ -2148,7 +2148,7 @@ function translatedAgentProfile(
 	from: string,
 	space: LaunchFor = {},
 	name?: string,
-): RosterAgentProfile | undefined {
+): RosterProfile | undefined {
 	const {roster} = config;
 	const translated =
 		roster?.agents &&
@@ -2182,7 +2182,7 @@ function rosterAgentNamed(
 	config: PappardelleConfig,
 	name: string,
 	space: LaunchFor = {},
-): RosterAgentProfile | undefined {
+): RosterProfile | undefined {
 	const {roster} = config;
 	const parsed = parseRosterName(name);
 	if (!roster || !parsed) return undefined;
@@ -2238,9 +2238,10 @@ export function recordedAgentProfile(
 			: onAccount(launched, recorded.account);
 	}
 
-	return from === undefined
-		? undefined
-		: getConfigAgentProfile(config, from, space);
+	// On another account the profile has none of its conversation.
+	return from !== undefined && recorded.sharesAccount
+		? getConfigAgentProfile(config, from, space)
+		: undefined;
 }
 
 /** What is stored of a space that decides the agent profile config gives it. */
@@ -2376,9 +2377,15 @@ export function listAgentProfiles(
 		}));
 }
 
-/** The agents of brigade's roster a session can launch on; none with brigade off. */
+/**
+ * The agents of brigade's roster a session can launch on by name, none with
+ * brigade off. One is left out when its name launches a profile of the config
+ * that isn't in its place.
+ */
 export const listRosterAgents = (config: PappardelleConfig): RosterAgent[] =>
-	config.roster?.agents ?? [];
+	(config.roster?.agents ?? []).filter(
+		({name}) => rosterAgentProfile(config, name)?.roster.agent.name === name,
+	);
 
 /** Every agent profile the config defines, the built-in claude first. */
 export function agentProfileNames(config: PappardelleConfig): string[] {

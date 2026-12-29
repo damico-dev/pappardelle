@@ -113,6 +113,11 @@ export interface SpaceStateDao {
 	 * A launch without brigade under the same name takes the entry out.
 	 */
 	rosterLaunches(key: string): ReadonlyMap<string, RosterRecord>;
+	/** Puts back what was recorded before a launch that didn't hold. */
+	restoreRosterLaunches(
+		key: string,
+		launches: ReadonlyMap<string, RosterRecord>,
+	): Promise<void>;
 }
 
 /** The agent profile a space's agent was last launched with, if any. */

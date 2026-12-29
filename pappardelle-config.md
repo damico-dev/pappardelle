@@ -856,7 +856,7 @@ Claude, Codex and agy are built in: a profile for one of them needs only `comman
 | `codex`  | `-m {model}`      | `-c model_reasoning_effort={effort}` | —               | bare prompt   | `resume {session_id}`         | `$`            |
 | `agy`    | `--model {model}` | `--effort {effort}`                  | `--mode {mode}` | `-i {prompt}` | `--conversation {session_id}` | `/`            |
 
-The claude entry follows Claude gating (below) rather than the basename. A wrapper around codex or agy (`codex-local`, `env FOO=1 agy`) doesn't match an entry, so it sets these fields itself.
+The claude entry follows Claude gating (below) rather than the basename. `env FOO=1 agy` matches the `agy` entry. A wrapper with a name of its own (`codex-local`) matches none, so it sets these fields itself.
 
 agy's model ids can already name an effort (`gemini-4-hydrogen-medium`, ending in `-low`, `-medium`, `-high`, `-xhigh` or `-max`). Combining an effort-suffixed agy model id with `effort` causes agy to warn and silently switch to another model, so config validation rejects that combination. To set `effort` on an agy profile, use the base model name (`model: gemini-4-hydrogen`, `effort: high`).
 
@@ -1004,10 +1004,10 @@ You can turn the switch on before you change anything else. A name in `agent_pro
 
 What brigade changes for a space:
 
-- A space opened before the switch stays on its agent profile until you [switch it](docs/agents-and-mcp.md#switching-a-space-to-another-agent). The main space and [partner agents](#partner-agents) follow the config at their next start, and keep their conversation when the roster agent runs on the same account
+- A space opened before the switch stays on its agent profile until you [switch it](docs/agents-and-mcp.md#switching-a-space-to-another-agent). The main space and [partner agents](#partner-agents) follow the config at their next start, and keep their conversation when the config still gives them the old profile's name and its roster agent runs on the same account. Give them another name, a roster agent's too, and they start fresh
 - A new space starts on the agent's first account with room, in the roster's order, and stays on it: its conversation is there. When there is a choice and a reading is over 10 minutes old, brigade is asked for a fresh one first, for up to 10 seconds
 - `agent_args` gives the arguments for every agent brigade runs in `claude`, `codex` or `agy`; the `args` of a profile go in their place. Don't repeat a flag the roster's own `args` in brigade set: Codex refuses to start on some flags given twice
-- When brigade fails or takes too long, a profile that stands for an agent launches as itself, with a warning, unless its conversation is on another account. An agent named directly launches on the roster as last read
+- When brigade fails, or no longer has the agent, a profile that stands for an agent launches as itself, with a warning, unless its conversation is on another account. An agent named directly launches on the roster as last read, and so does any agent when brigade only takes too long
 - A pane doesn't bring such an agent back from its own [resume record](#session-resume), which doesn't name the account. Pappardelle resumes the conversation through brigade
 - On an account with a home of its own (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) only brigade knows where that is. Claude asks to trust a new worktree there, and the recap, a handoff made from its transcript and messages through Codex's daemon aren't available
 

@@ -18,6 +18,7 @@ import {MAIN_WORKTREE_KEY} from './space-utils.ts';
 import {
 	getSpaceAgentProfile,
 	mainSessionName,
+	recordedAgentProfile,
 	SOUS_CHEF_NAME,
 	type PappardelleConfig,
 } from './config.ts';
@@ -385,7 +386,7 @@ export async function defaultSuperviseDeps(
 		| 'stateDir'
 		| 'dbPath'
 	>,
-	repository: Pick<ConfigRepository, 'current' | 'observe' | 'watch' | 'close'>,
+	repository: ConfigRepository,
 	checkout: Pick<Checkout, 'repoName' | 'mainRoot'>,
 	tracker: Pick<
 		IssueTrackerProvider,
@@ -486,8 +487,17 @@ export async function defaultSuperviseDeps(
 	};
 	const profileOf = (config: PappardelleConfig, key: string) => {
 		const partner = partnerIn(config, key);
-		if (partner.kind === 'configured')
-			return partnerAgentProfile(config, partner.agent);
+		if (partner.kind === 'configured') {
+			// Until it starts again it runs on what it was launched on.
+			const last = partner.agent.attach
+				? undefined
+				: spaceState.read(key)?.agentProfile;
+			const running = last && recordedAgentProfile(config, last);
+			return running
+				? launchedPartnerProfile(running)
+				: partnerAgentProfile(config, partner.agent);
+		}
+
 		const profile = getSpaceAgentProfile(config, key, spaceState.read(key));
 		return partner.kind === 'held' ? launchedPartnerProfile(profile) : profile;
 	};

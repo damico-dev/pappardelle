@@ -229,6 +229,19 @@ export class SqliteSpaceStateDao implements SpaceStateDao {
 		return this.reads.or(new Map(), () => this.storedRosterLaunches(key));
 	}
 
+	async restoreRosterLaunches(
+		key: string,
+		launches: ReadonlyMap<string, RosterRecord>,
+	): Promise<void> {
+		await this.openDb().write(() => {
+			this.openDb()
+				.db.query('DELETE FROM roster_launches WHERE repo = ? AND key = ?')
+				.run(this.repo, key);
+			for (const [name, roster] of launches)
+				this.putRosterLaunch(key, {name, roster});
+		});
+	}
+
 	/**
 	 * Replace a space's record with `state`, keeping its `updatedAt`, or remove
 	 * it when `state` is null. For a caller inside a write transaction.
@@ -306,7 +319,7 @@ export class SqliteSpaceStateDao implements SpaceStateDao {
 
 	private putRosterLaunch(
 		key: string,
-		{name, roster}: LaunchedAgentProfile,
+		{name, roster}: Pick<LaunchedAgentProfile, 'name' | 'roster'>,
 	): void {
 		const {db} = this.openDb();
 		if (!roster) {

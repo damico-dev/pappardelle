@@ -1,7 +1,7 @@
 // `--internal-status-monitor prepare|commit`: a resumable pane's launch for
 // start-agent-session.sh, which starts the panes idow opens.
 //
-//   prepare <repo> <key> <pane> <dir> <report-exit 0|1> <restore 0|1> <command>
+//   prepare <repo> <key> <pane> <dir> <report-exit 0|1> <resumable 0|1> <command>
 //     prints, NUL-separated: the monitor's token file, the token's hash, a
 //     companion pane's pipe-pane command (empty for the agent), then the
 //     pane's argv
@@ -34,14 +34,14 @@ export async function runLaunchVerb(
 		await daos.resumeRecords.commitLaunch(key, pane, hash);
 		return 0;
 	}
-	const [dir, reportExit, restore, command] = rest;
+	const [dir, reportExit, resumable, command] = rest;
 	if (!dir || command === undefined) return 1;
 	const launch = await preparePaneLaunch(
 		{dao: daos.resumeRecords, repo, stateDir: daos.stateDir},
 		key,
 		pane,
 		dir,
-		{restore: restore === '1'},
+		{resumable: resumable === '1'},
 	);
 	const pipe =
 		launch && pane.kind !== 'agent'

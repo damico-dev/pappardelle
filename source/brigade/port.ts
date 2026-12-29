@@ -22,8 +22,10 @@ export type Brigade = {
 	}): Promise<BrigadeOutcome<CapacityReading>>;
 	activeRuns(): Promise<BrigadeOutcome<BrigadeRun[]>>;
 	/** Whether this brigade can start a session of an agent in a terminal; `unknown` when it couldn't be asked. */
-	canOpen(): Promise<'yes' | 'no' | 'unknown'>;
+	canOpen(): Promise<CanOpen>;
 };
+
+export type CanOpen = 'yes' | 'no' | 'unknown';
 
 export type CapacityReading = {
 	accounts: BrigadeAccount[];

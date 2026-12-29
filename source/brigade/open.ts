@@ -4,8 +4,10 @@
 import {quoteLaunchValue} from '../config-launch-flags.ts';
 import type {ResolvedAgentProfile} from '../resolved-agent-profile.ts';
 
-/** Exits 0 where brigade has the command, and 2 where it doesn't. */
+/** Exits 0 where brigade has the command. */
 export const OPEN_PROBE = ['open', '--help'];
+/** How brigade ends on a command it doesn't know. */
+export const UNKNOWN_COMMAND_EXIT = 2;
 
 type OpenRequest = {
 	agent: string;
