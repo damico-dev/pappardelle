@@ -1,7 +1,7 @@
 import {expect, test} from 'bun:test';
 import type {LayoutSession, ShowOutcome, ShowRequest} from './backend-port.ts';
 import {unreachable} from '../test/helpers/unreachable.ts';
-import {EXISTING_ONLY} from './agent-launch.ts';
+import {EXISTING_ONLY, SWITCHING} from './agent-launch.ts';
 import {getRecentErrors} from './logger.ts';
 import {showSpace} from './show-space.ts';
 
@@ -55,6 +55,36 @@ test('a space is not explained when its reason could not be put in the viewer', 
 		{start},
 	);
 	expect(shown).toMatchObject({kind: 'failed', explained: false});
+});
+
+test('a space held back by an agent switch says so, and is no error', async () => {
+	const held = {
+		kind: 'failed',
+		reason: 'SS-3 has no agent running',
+	} as const;
+	const {layout, messages} = layoutThatShows(held);
+	const shown = await showSpace(
+		{
+			...layout,
+			async show(_space, request) {
+				await request.start();
+				return held;
+			},
+		},
+		{repo: 'repo', key: 'SS-3'},
+		{
+			start: async () => ({
+				agent: SWITCHING,
+				companion: null,
+				title: () => 'SS-3',
+			}),
+		},
+	);
+	expect(shown).toMatchObject({kind: 'failed', explained: true});
+	expect(messages[0]).toBe('SS-3 is switching to another agent…');
+	expect(getRecentErrors().some(entry => entry.message.includes('SS-3'))).toBe(
+		false,
+	);
 });
 
 test('a show the TUI cancelled reports nothing', async () => {

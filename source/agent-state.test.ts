@@ -422,6 +422,17 @@ test('a shell foreground with no prior agent status source does not classify as 
 	);
 	expect(staleHook.state).toBe('idle');
 
+	// Nor is the question the agent before this one ended on asked by this one.
+	const staleBlock = await state(
+		'',
+		{
+			status: 'waiting_for_approval',
+			lastUpdate: sessionCreatedSeconds * 1000 - 1000,
+		},
+		{paneListing: createdListing},
+	);
+	expect(staleBlock.state).toBe('idle');
+
 	// Once Claude has reported in this session (lastUpdate >= session_created),
 	// returning to the shell classifies as exited.
 	const freshHook = await state(

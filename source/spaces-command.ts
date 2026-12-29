@@ -33,6 +33,7 @@ import {
 	type SpaceStateDao,
 } from './space-state.ts';
 import type {AgentSessionsDao} from './agent-sessions.ts';
+import type {AgentSwitchDao} from './agent-switch.ts';
 import type {SpaceIdentity, SpaceIdentityDao} from './space-identity.ts';
 import {isRecord} from './is-record.ts';
 import {readJsonFile} from './json-file.ts';
@@ -76,6 +77,14 @@ export type SpaceEntry = {
 	tmuxSession: string | null;
 	/** The space it was opened under, while that space is open. */
 	parent: string | null;
+	/** The agent switch that is not over. Absent when there is none. */
+	switching?: {
+		id: string;
+		from: string;
+		to: string;
+		/** The process that carried it out is gone, so nothing finishes it. */
+		cutOff?: true;
+	};
 	title: string | null;
 	prUrl: string | null;
 	git: GitSummary | null;
@@ -100,6 +109,7 @@ export interface SpacesDeps {
 	repoName: string;
 	registry: Pick<SpaceRegistryDao, 'openSpaces' | 'protectedSpaces' | 'phase'>;
 	spaceParents: Pick<SpaceParentDao, 'list'>;
+	agentSwitches: Pick<AgentSwitchDao, 'underWay' | 'cutOff'>;
 	spaceIdentities: Pick<SpaceIdentityDao, 'get'>;
 	claudeStatus: Pick<ClaudeStatusDao, 'readableKey' | 'readState'>;
 	runtime: Pick<TerminalRuntime, 'agents'>;
@@ -480,6 +490,15 @@ export async function gatherSpaces(deps: SpacesDeps): Promise<SpacesReport> {
 				deps.tmuxDetails?.sessions({repo: repoName, key: name})?.agentSession ??
 				null;
 			entry.parent = parentOf(stations, name);
+			const underWay = await deps.agentSwitches.underWay(name);
+			const change = underWay ?? (await deps.agentSwitches.cutOff(name));
+			if (change)
+				entry.switching = {
+					id: change.id,
+					from: change.from.agentProfile,
+					to: change.to.agentProfile,
+					...(underWay ? {} : {cutOff: true}),
+				};
 			entry.prUrl = prUrl;
 			// A child's branch started from its parent's, so against the default
 			// branch the parent's commits would count as the child's.
@@ -598,6 +617,16 @@ function describeAutomation(automation: AutomationEntry): string {
 	return `${automation.name} (${facts.join(', ')})`;
 }
 
+function switchingText({
+	from,
+	to,
+	cutOff,
+}: NonNullable<SpaceEntry['switching']>): string {
+	return cutOff
+		? `the switch from ${from} to ${to} was cut off: ${to} can still take the handoff up, or switch it again`
+		: `switching from ${from} to ${to}`;
+}
+
 function age(minutes: number | undefined): string {
 	if (minutes === undefined) return '-';
 	if (minutes < 1) return 'just now';
@@ -636,6 +665,7 @@ export function formatSpaces(report: SpacesReport): string {
 			space.title ??
 			(typeof recap['customTitle'] === 'string' ? recap['customTitle'] : '');
 		const flags = [
+			space.switching ? `[${switchingText(space.switching)}]` : '',
 			space.git && space.git.ahead > 0 ? `+${space.git.ahead} commits` : '',
 			space.git && space.git.untracked > 0
 				? `+${space.git.untracked} new files`

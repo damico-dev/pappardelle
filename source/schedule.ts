@@ -117,6 +117,8 @@ export type FireDeps = {
 	now: Date;
 	readState: (key: string) => Promise<AgentStateRead>;
 	send: (key: string, text: string) => Promise<SendOutcome>;
+	/** Whether the space is switching to another agent. */
+	switching: (key: string) => Promise<boolean>;
 	/**
 	 * Escape on a dismissable dialog (Codex's model-switch offer or agy's
 	 * Models & Quota panel) before sending a scheduled wake-up.
@@ -192,6 +194,16 @@ async function fireOneShot(
 	deps: FireDeps,
 ): Promise<FireResult> {
 	const {now} = deps;
+	// The old agent's end is no reason to drop the message: it is for whoever
+	// does the space's work.
+	const heldBySwitch = async () => {
+		if (!(await deps.switching(job.key))) return false;
+		await rearm(job, new Date(now.getTime() + RETRY_MS), deps, 'switching');
+		return true;
+	};
+
+	if (await heldBySwitch()) return 'waiting';
+
 	const read = await deps.readState(job.key);
 	if (read.kind === 'unavailable') {
 		await rearm(job, new Date(now.getTime() + RETRY_MS), deps);
@@ -200,6 +212,8 @@ async function fireOneShot(
 
 	const {report} = read;
 	if (isEndedAgentState(report.state)) {
+		// Asked again: a switch may have ended the agent since.
+		if (await heldBySwitch()) return 'waiting';
 		await finish(job, deps);
 		return report.state;
 	}
@@ -222,14 +236,10 @@ async function fireOneShot(
 		return outcome;
 	}
 
-	if (outcome === 'no-session') {
+	if (outcome === 'no-session' || outcome === 'exited') {
+		if (await heldBySwitch()) return 'waiting';
 		await finish(job, deps);
-		return 'no_session';
-	}
-
-	if (outcome === 'exited') {
-		await finish(job, deps);
-		return 'exited';
+		return outcome === 'exited' ? 'exited' : 'no_session';
 	}
 
 	await rearm(job, new Date(now.getTime() + RETRY_MS), deps, outcome);

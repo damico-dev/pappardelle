@@ -24,6 +24,15 @@ The lifecycle check covers pinned agent panes across window/split selection, eve
 
 `source/program-status-launch.test.ts` adds ten account-free checks through the production TUI and shell launchers. Real hook processes verify primary-session recording and nested-agent rejection for Claude and Codex profiles. Restricted pane PATHs verify agent startup, initial status capture, input, and shell return without Python, plus monitoring with the selected Node executable when PATH has no Node or a stale Node. With Python installed, both launchers also verify Pi's forced reporting environment and normal SIGPIPE behavior in shell pipelines. Build first; these checks run with the unit tests when tmux is installed.
 
+## Agent switch
+
+```bash
+bun run test:integration agent-switch
+bun run test:integration agent-switch --backend=rex
+```
+
+Switches a space between stub `claude`, `codex` and `agy` agents through the real commands and hooks: a switch that is taken up, a switch back that resumes the first agent, a profile of the same CLI that goes on with a copy of the conversation, a new agent that can't start, one that never takes the handoff up, one that did work without recording it, one that asks for permission first, which wakes the sous-chef, a switch whose process died, and a closed space opened on another agent. With `--backend=rex` it starts a Rex server of its own. CI runs it on tmux.
+
 ## Rail boxes
 
 ```bash
@@ -38,7 +47,7 @@ Mounts the real `App` with fixture issues and checks the rail's two boxes: the w
 bun run test:integration rail-tap
 ```
 
-Mounts the real `App` with the Rex layout over an in-memory Rex server, clicks rail rows and checks which pane has the focus: the rail with only a desktop app attached, the tapped space's agent with a phone attached, and the rail when a newer tap, a dialog, a search or a space that can't be shown came between. Runs in CI.
+Mounts the real `App` with the Rex layout over an in-memory Rex server, clicks rail rows and checks which pane has the focus: the rail with only a desktop app attached, the tapped space's agent with a phone attached, and the rail when a newer tap, a dialog, a search or a space that can't be shown came between. A space tapped during an agent switch gets no agent from the rail. Runs in CI.
 
 ## Unreadable state database
 

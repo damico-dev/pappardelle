@@ -218,6 +218,7 @@ test('an agent cannot approve its own hold', async () => {
 		'pappardelle holds approve h1',
 		'pappardelle answer STA-1 --option 1',
 		'pappardelle send STA-1 --keys 1',
+		'pappardelle switch-agent STA-1 --agent-profile sol',
 		'echo x >> ~/.pappardelle/repos/r/holds/h1.json',
 		'cat > $HOME/.pappardelle/state.db',
 		'tmux send-keys -t main y Enter',

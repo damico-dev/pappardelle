@@ -618,6 +618,50 @@ test('text output puts one space per line with its flags', () => {
 	);
 });
 
+test('a space switching to another agent says so until the switch is over', async () => {
+	const home = await tempHome();
+	await openSpaces(home, ['STA-1', 'STA-2']);
+	const {agentSwitches} = stores(home);
+	await agentSwitches.begin({
+		id: 'one',
+		key: 'STA-1',
+		from: {agentProfile: 'opus', cli: 'claude', sessionId: null},
+		to: {agentProfile: 'sol', cli: 'codex'},
+		requestedBy: null,
+		note: null,
+		interrupt: false,
+		reopen: false,
+		startedAt: new Date().toISOString(),
+		runner: null,
+		phase: 'ending',
+		outcome: null,
+		takeUp: null,
+	});
+	const switching = async () => {
+		const spaces = await gather(home);
+		return spaces.map(space => [space.name, space.switching]);
+	};
+
+	expect(await switching()).toEqual(
+		expect.arrayContaining([
+			['STA-1', {id: 'one', from: 'opus', to: 'sol'}],
+			['STA-2', undefined],
+		]),
+	);
+	await agentSwitches.update('one', {
+		runner: {pid: process.pid, started: 'another process with this pid'},
+	});
+	expect(await switching()).toEqual(
+		expect.arrayContaining([
+			['STA-1', {id: 'one', from: 'opus', to: 'sol', cutOff: true}],
+		]),
+	);
+	await agentSwitches.finish('one', {kind: 'stopped', reason: 'closed'});
+	expect(await switching()).toEqual(
+		expect.arrayContaining([['STA-1', undefined]]),
+	);
+});
+
 test('an agent still reporting under the bare status name is read until it reports under the qualified one', async () => {
 	const home = await tempHome();
 	await openSpaces(home, ['STA-1']);

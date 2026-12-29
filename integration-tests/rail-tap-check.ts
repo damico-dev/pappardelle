@@ -20,6 +20,7 @@ import type {LayoutSession} from '../source/backend-port.ts';
 import type {RexClient} from '../source/rex/client.ts';
 import type {TrackerIssue} from '../source/providers/types.ts';
 import {getRecentErrors} from '../source/logger.ts';
+import {processStarted} from '../source/process-tree.ts';
 import {newSpaceIdentity} from '../source/space-identity.ts';
 import {readCheckout, requireCheckout} from '../source/space-target.ts';
 import {createStateDaos} from '../source/state-daos.ts';
@@ -331,6 +332,38 @@ try {
 	viewers.open();
 	await staysOnRail('a search started since the tap keeps the focus');
 	await stdin.write('\u001B');
+
+	const moving = {repo, key: 'tap-1'};
+	await daos.agentSwitches.begin({
+		id: 'move',
+		key: moving.key,
+		from: {agentProfile: 'stub', cli: 'claude', sessionId: null},
+		to: {agentProfile: 'other', cli: 'codex'},
+		requestedBy: null,
+		note: null,
+		interrupt: false,
+		reopen: false,
+		startedAt: new Date().toISOString(),
+		runner: {
+			pid: process.pid,
+			started: (await processStarted(process.pid)) ?? '',
+		},
+		phase: 'starting',
+		outcome: null,
+		takeUp: null,
+	});
+	const ended = await backend.runtime.endAgent!(moving);
+	assert.equal(ended.kind, 'killed');
+	await focusRail();
+	await tap('tap-1');
+	await untilFocused('agent');
+	await Bun.sleep(500);
+	assert.deepEqual(agentBlocks('tap-1'), []);
+	await daos.agentSwitches.finish('move', {kind: 'stopped', reason: 'fixture'});
+	await untilShown('tap-1');
+	console.log(
+		'PASS rail tap: a space that switches to another agent is shown, and only the switch starts its agent',
+	);
 
 	// Closed by another process, its row stays until the next refresh.
 	await daos.registry.remove('tap-3');

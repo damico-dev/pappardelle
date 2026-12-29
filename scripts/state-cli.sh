@@ -18,6 +18,8 @@ _pappardelle_internal() {
     elif [[ -x "$_STATE_CLI_DIR/../dist/pappardelle" ]]; then
         "$_STATE_CLI_DIR/../dist/pappardelle" "$entry" "$@"
     elif [[ -x "$bun" && -f "$_STATE_CLI_DIR/../source/$source_file" ]]; then
+        # An entry flag names the source file; a verb is cli.tsx's to read.
+        [[ "$entry" == --* ]] || set -- "$entry" "$@"
         "$bun" --no-env-file --config=/dev/null "$_STATE_CLI_DIR/../source/$source_file" "$@"
     else
         echo "pappardelle: no binary or Bun found to run pappardelle $entry $1" >&2
@@ -28,6 +30,11 @@ _pappardelle_internal() {
 # pappardelle_state <verb> [args...]
 pappardelle_state() {
     _pappardelle_internal --internal-state state-cli.ts "$@"
+}
+
+# pappardelle_switch_agent <key> [args...]: moves a space to another agent.
+pappardelle_switch_agent() {
+    _pappardelle_internal switch-agent cli.tsx "$@"
 }
 
 # pappardelle_runtime <verb> [args...]: asks the backend that runs a space's

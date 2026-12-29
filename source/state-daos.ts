@@ -2,6 +2,8 @@
 // two status signals the status daemon.
 
 import {SqliteAgentSessionsDao} from './agent-sessions-sqlite.ts';
+import type {AgentSwitchDao} from './agent-switch.ts';
+import {SqliteAgentSwitchDao} from './agent-switch-sqlite.ts';
 import type {AutomationRecordsDao} from './automation-records.ts';
 import {SqliteAutomationRecordsDao} from './automation-records-sqlite.ts';
 import type {ClaudeStatusDao} from './claude-status.ts';
@@ -63,6 +65,7 @@ export type StateDaos = {
 	highlight: HighlightDao;
 	stateColors: StateColorDao;
 	agentSessions: AgentSessionsDao;
+	agentSwitches: AgentSwitchDao;
 	companionWidths: CompanionWidthDao;
 	companionRequests: CompanionRequestDao;
 	schedules: ScheduleDao;
@@ -139,6 +142,7 @@ export function createStateDaos(options: StateDaoOptions): StateDaos {
 		highlight: new SqliteHighlightDao(openDb, dbPath, repo, clock),
 		stateColors: new SqliteStateColorDao(openDb, repo),
 		agentSessions: new SqliteAgentSessionsDao(openDb, repo),
+		agentSwitches: new SqliteAgentSwitchDao(openDb, dbPath, repo, clock),
 		companionWidths: new SqliteCompanionWidthDao(openDb, repo),
 		companionRequests: new SqliteCompanionRequestDao(openDb, dbPath, repo),
 		schedules: new SqliteScheduleDao(openDb, repo),

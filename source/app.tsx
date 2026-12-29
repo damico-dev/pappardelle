@@ -5,6 +5,7 @@ import {flushSync, useKeyboard, useRenderer} from '@opentui/react';
 import {quitOnCtrlC, quitOnSignals} from './render-tui.ts';
 import {quitTui} from './tui-quit.ts';
 import {showSpace} from './show-space.ts';
+import {holdStart} from './agent-switch-hold.ts';
 import type {KeyEvent} from '@opentui/core';
 import {typedText} from './key-press.ts';
 import {terminalColor, dimText} from './tui-style.ts';
@@ -1278,6 +1279,14 @@ export default function App({
 			wasInvalid = load.kind === 'invalid';
 		});
 	}, [repository, reshowSelected]);
+	// An agent switch starts the space's next agent from a process of its own.
+	useEffect(
+		() =>
+			daos.agentSwitches.watchStarted(key => {
+				if (key === selectedSpaceNameRef.current) reshowSelected();
+			}),
+		[daos, reshowSelected],
+	);
 	selectedSpaceNameRef.current = selectedSpaceName;
 	const selectedWorktreePath = selectedSpace?.isMainWorktree
 		? (selectedSpace.worktreePath ?? undefined)
@@ -1428,25 +1437,31 @@ export default function App({
 							title: () => viewerTitle(load),
 						};
 
+					const policies = spaceStartPolicies(
+						{repo: repoName, key: target.key},
+						resolveSpaceLaunch(
+							target.key,
+							target.issueTitle,
+							load,
+							stored(),
+							repoName,
+						),
+						target.worktreePath,
+						{
+							backend: backend.name,
+							mainRepoRoot: () => mainRoot,
+							worktreePath: async key =>
+								getWorktreePath(daos.spaceIdentities, key),
+							stateDb: daos.dbPath,
+							states: spaceState,
+						},
+					);
 					return {
-						...spaceStartPolicies(
-							{repo: repoName, key: target.key},
-							resolveSpaceLaunch(
-								target.key,
-								target.issueTitle,
-								load,
-								stored(),
-								repoName,
-							),
-							target.worktreePath,
-							{
-								backend: backend.name,
-								mainRepoRoot: () => mainRoot,
-								worktreePath: async key =>
-									getWorktreePath(daos.spaceIdentities, key),
-								stateDb: daos.dbPath,
-								states: spaceState,
-							},
+						...policies,
+						agent: await holdStart(
+							target.key,
+							policies.agent,
+							daos.agentSwitches,
 						),
 						// After the launch, which records the profile it started.
 						title: () => viewerTitle(load),
@@ -4245,6 +4260,10 @@ function sendResultMessage(
 	switch (result) {
 		case 'sent': {
 			return `Agent: ${text}`;
+		}
+
+		case 'switching': {
+			return `✗ Not sent: ${targetSpace} is switching to another agent`;
 		}
 
 		case 'busy': {

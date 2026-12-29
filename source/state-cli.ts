@@ -184,6 +184,7 @@ const verbs: Record<string, Verb> = {
 
 		if (values.fresh) {
 			await daos.agentSessions.clear(key);
+			await daos.agentSwitches.clear(key);
 			await daos.spaceState.write(key, {agentProfile: undefined});
 		}
 		if (values['created-issue']) await daos.issueMeta.markCreated(key);
@@ -219,6 +220,13 @@ const verbs: Record<string, Verb> = {
 				'launch-agent needs --repo <name>, --agent-profile <name> and one space key',
 			);
 		const daos = await preparedDaos(repo);
+		if (await daos.agentSwitches.underWay(key)) {
+			console.error(
+				`${key} is switching to another agent; open it again once it has`,
+			);
+			return 1;
+		}
+
 		await daos.spaceState.write(key, {
 			agentProfile: {name, isClaude: values.claude === true},
 		});

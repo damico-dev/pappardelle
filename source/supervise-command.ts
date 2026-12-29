@@ -79,6 +79,7 @@ import {
 } from './question-relays.ts';
 import {watchRelayGroup, type RelayWatchDeps} from './question-relay-watch.ts';
 import {isNotAsked, notAskedMessage, type NotAsked} from './not-asked.ts';
+import type {CallerSpace} from './space-target.ts';
 import {
 	parseWatchAck,
 	wakeSupervisor,
@@ -153,6 +154,19 @@ import {
 	type MoveOutcome,
 	type MoveResult,
 } from './move.ts';
+import {
+	acceptHandoff,
+	carryOutSwitch,
+	followSwitch,
+	readHandoff,
+	requestSwitch,
+	type SwitchCommandDeps,
+} from './agent-switch-command.ts';
+import {
+	describeCutOff,
+	describeOutcome,
+	type AgentSwitch,
+} from './agent-switch.ts';
 import {
 	mayRelay,
 	mayResolveHold,
@@ -256,8 +270,12 @@ export type SuperviseDeps = {
 		task: () => Promise<T>,
 	) => Promise<T | 'busy'>;
 	caller: Caller;
+	/** The space this process runs in, by its environment or else its directory. */
+	here: () => Promise<CallerSpace>;
 	/** What a move reads and writes. */
 	moves: () => MoveDeps;
+	/** What an agent switch reads and writes. */
+	switching: () => SwitchCommandDeps;
 	/** Whether main is the sous-chef. */
 	sousChefMode: () => boolean;
 	/** The sentence telling `key`'s agent to report to the sous-chef. */
@@ -295,6 +313,8 @@ export type SuperviseDeps = {
 const SCREEN_POLL_MS = 2000;
 // What a note from Pappardelle itself is signed as on an agent's own channel.
 const PAPPARDELLE_SENDER = 'pappardelle';
+/** What `switch-agent --reopen` exits with when idow is to launch the space itself. */
+const NO_HANDOFF = 3;
 // A timer set for a moment already gone wouldn't fire.
 const SOONEST_WAKE_MS = 60_000;
 
@@ -2555,6 +2575,81 @@ async function execute(
 			return moved.outcomes.some(outcome => outcome.kind === 'failed') ? 1 : 0;
 		}
 
+		case 'switch-agent': {
+			const key = await deps.resolveKey(command.key);
+			const {agentProfile, interrupt, note, mode} = command;
+			const reopen = mode === 'reopen';
+			const requested = await requestSwitch(
+				{key, agentProfile, interrupt, note, caller: deps.caller, reopen},
+				deps.switching(),
+			);
+			if (requested.kind === 'no-handoff') {
+				if (requested.reason !== null) deps.out(requested.reason);
+				return NO_HANDOFF;
+			}
+
+			if (requested.kind === 'refused') {
+				deps.err(`Not switched: ${requested.reason}`);
+				return 1;
+			}
+
+			await log({
+				action: 'switch',
+				key,
+				detail: `${requested.id} to ${agentProfile}`,
+			});
+			deps.out(
+				`Switch ${requested.id} of ${key} to ${agentProfile} started. It is over once the new agent has read its handoff, which takes a few minutes${mode === 'wait' ? '' : ". The space's supervisor is told how it went, and spaces_list shows it until then"}`,
+			);
+			if (mode === 'no-wait') return 0;
+			const {kind, row} = await followSwitch(
+				requested.id,
+				reopen ? 'awaiting' : 'over',
+				deps.switching(),
+			);
+			if (kind === 'cut-off') {
+				deps.err(describeCutOff(row));
+				return 1;
+			}
+
+			const {outcome} = row;
+			// The new agent runs, which is all idow waits for.
+			if (!outcome) return 0;
+			(outcome.kind === 'taken-up' ? deps.out : deps.err)(
+				describeOutcome(row, outcome),
+			);
+			return outcome.kind === 'taken-up' ? 0 : 1;
+		}
+
+		case 'switch-run': {
+			const {row, text} = await carryOutSwitch(command.id, deps.switching());
+			await log({action: 'switch', key: row.key, detail: `${row.id}: ${text}`});
+			await tellOfSwitch(row, text, deps);
+			return row.outcome?.kind === 'taken-up' ? 0 : 1;
+		}
+
+		case 'handoff-read':
+		case 'handoff-accept': {
+			const key = await ownSpace(command.key, deps);
+			const answer =
+				command.verb === 'handoff-read'
+					? await readHandoff(key, command, deps.switching())
+					: await acceptHandoff(key, command.takeUp, deps.switching());
+			if (answer.kind === 'refused') {
+				deps.err(answer.reason);
+				return 1;
+			}
+
+			if (command.verb === 'handoff-accept')
+				await log({
+					action: 'switch',
+					key,
+					detail: `taken up: ${command.takeUp.task}; next: ${command.takeUp.nextStep}`,
+				});
+			deps.out(answer.text);
+			return 0;
+		}
+
 		case 'schedule': {
 			const key = await deps.resolveKey(command.key);
 			const job = await newJob(key, command.request, deps);
@@ -2587,6 +2682,8 @@ async function execute(
 			const result: FireResult = await fireJob(job, {
 				store: deps.store(),
 				now: deps.now(),
+				switching: async key =>
+					(await deps.runtime.switching?.({repo: deps.repo(), key})) ?? false,
 				async readState(key) {
 					const read = await readState(key, deps, {
 						quota: job.kind === 'after_limit' ? 'always' : 'on_notice',
@@ -2793,10 +2890,113 @@ async function notifySpace(
 ): Promise<SpaceMessageOutcome | NotAsked> {
 	const read = await readState(key, deps, {quota: 'never'});
 	if (read.kind === 'unavailable') return notAsked(key, read);
+	if (await deps.runtime.switching?.({repo: deps.repo(), key}))
+		return {kind: 'refused', reason: 'switching', fallback: null};
 	return deliverSpaceMessage(read.report, body, {
 		channel: await deps.messageChannel(key, sender),
 		send: async typed => deps.send(key, typed),
 	});
+}
+
+/**
+ * The space whose handoff is asked for. Only its own agent, or the chef, may
+ * read or accept it: another's word would not show that it was taken up. A
+ * Codex agent's commands have the environment of its daemon, which names no
+ * space or another one, so there the directory names it.
+ */
+async function ownSpace(
+	named: string | null,
+	{here, resolveKey}: SuperviseDeps,
+): Promise<string> {
+	const own = await here();
+	if (named === null) {
+		if (own.kind !== 'none') return own.key;
+		throw new SuperviseUsageError(
+			'handoff works on the space it runs in; pass --space KEY from elsewhere',
+		);
+	}
+
+	const key = await resolveKey(named);
+	if (own.kind === 'env' && key !== own.key)
+		throw new SuperviseUsageError(
+			`A handoff of ${key} is its own agent's to take up`,
+		);
+	return key;
+}
+
+/** How long the outcome of a switch is kept for an agent that can't take it now. */
+const SWITCH_NOTE_MS = 30 * 60_000;
+const SWITCH_NOTE_RETRY_MS = 15_000;
+
+/** Tells the supervisor how a switch went, and whoever else asked for it. */
+async function tellOfSwitch(
+	{key, requestedBy}: AgentSwitch,
+	text: string,
+	deps: SuperviseDeps,
+): Promise<void> {
+	const lookup = deps.stations();
+	const told = new Set(
+		[
+			lookup.kind === 'stations'
+				? supervisorOf(lookup.stations, key)
+				: MAIN_WORKTREE_KEY,
+			requestedBy ?? key,
+		].filter(
+			space =>
+				space !== key &&
+				// Without sous-chef mode main's agent watches nobody.
+				(space !== MAIN_WORKTREE_KEY ||
+					requestedBy === space ||
+					deps.sousChefMode()),
+		),
+	);
+	await Promise.all(
+		[...told].map(async space => {
+			const deadline = deps.now().getTime() + SWITCH_NOTE_MS;
+			for (;;) {
+				const outcome = await notifySpace(
+					space,
+					`[from pappardelle] ${text}`,
+					PAPPARDELLE_SENDER,
+					deps,
+				);
+				const problem = isNotAsked(outcome)
+					? notAskedMessage(outcome)
+					: messageProblem(outcome, space);
+				if (!problem) return;
+				if (!mayPassLater(outcome) || deps.now().getTime() >= deadline) {
+					deps.logger.warn(`${problem}. The note: ${text}`);
+					return;
+				}
+
+				await deps.sleep(SWITCH_NOTE_RETRY_MS);
+			}
+		}),
+	);
+}
+
+/** Whether what kept a message out can end by itself, and none of it went in. */
+function mayPassLater(outcome: SpaceMessageOutcome | NotAsked): boolean {
+	if (isNotAsked(outcome)) return true;
+	if (outcome.kind !== 'refused') return false;
+	switch (outcome.reason) {
+		case 'draft':
+		case 'prompt':
+		case 'busy':
+		case 'switching':
+		case 'no-composer':
+		case 'unavailable': {
+			return true;
+		}
+
+		case 'no-session':
+		case 'exited':
+		case 'unsubmitted':
+		case 'unconfirmed':
+		case 'failed': {
+			return false;
+		}
+	}
 }
 
 /**
@@ -2945,6 +3145,10 @@ function messageProblem(
 
 				case 'prompt': {
 					return `Not sent: ${key} is showing a permission prompt, a question or a dialog. ${retry}`;
+				}
+
+				case 'switching': {
+					return `Not sent: ${key} is switching to another agent, which has to read its handoff first. Carry on, and retry in a few minutes`;
 				}
 
 				case 'busy': {

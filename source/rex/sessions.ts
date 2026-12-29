@@ -16,6 +16,7 @@ import type {
 	Unavailable,
 } from '../backend-port.ts';
 import {createLogger} from '../logger.ts';
+import {endTreeLeft, processTree} from '../process-tree.ts';
 import {internalEntryCommand} from '../runtime.ts';
 import {MAIN_WORKTREE_KEY} from '../space-utils.ts';
 import {
@@ -381,6 +382,36 @@ export async function ensureRexCompanionSession(
 	options: Pick<RoleBlockOptions, 'resume' | 'signal'> = {},
 ): Promise<EnsureOutcome> {
 	return ensureRoleBlock(space, 'companion', policy, place, client, options);
+}
+
+/**
+ * Ends a space's agent for good: its block, then the commands it ran in
+ * sessions of their own. Its resume record goes too, or the next start would
+ * bring it back.
+ */
+export async function endRexAgent(
+	space: SpaceRef,
+	place: RexPlace,
+	client: RexClient,
+	resume: ResumePanes | undefined,
+): Promise<KillOutcome> {
+	const pane: ResumePane = {kind: 'agent'};
+	return withPaneLock(place, client, space.repo, space.key, pane, async () => {
+		const lookup = await lookupSpaceBlock(space, 'agent', place, client);
+		if (lookup.kind === 'unavailable') return lookup;
+		if (lookup.kind !== 'absent') {
+			const leader = lookup.process.child?.pid;
+			const tree = leader ? await processTree(leader, process.pid) : new Map();
+			const blockId = lookup.block.block_id;
+			const closed = await closeBlock(lookup.sessionId, blockId, client);
+			if (closed.kind !== 'killed') return closed;
+			if (leader) await endTreeLeft(leader, tree, process.pid);
+			await deleteBlockMeta(place, client, blockId);
+		}
+
+		await resume?.drop(space.key, pane);
+		return {kind: 'killed'};
+	});
 }
 
 /** Close a space's blocks in order: splits first, then companion, then agent. */

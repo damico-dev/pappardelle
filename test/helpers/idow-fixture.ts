@@ -105,7 +105,8 @@ export function setup(
 	// or sources beside them, so the fixture runs this checkout's state CLI.
 	// The runtime verbs are stubbed: each call's argv is kept under
 	// runtimeCalls by verb, agent-live answers IDOW_TEST_AGENT_LIVE (1, none
-	// runs, by default) and start-space says it started both programs.
+	// runs, by default) and start-space says it started both programs. A switch
+	// exits with IDOW_TEST_SWITCH (3, nothing to hand over, by default).
 	const stateCli = path.join(bin, 'pappardelle-state');
 	writeScript(
 		stateCli,
@@ -122,6 +123,11 @@ export function setup(
     esac
     ;;
 --internal-status-monitor) ;;
+switch-agent)
+    printf '%s\\n' "$@" > "$IDOW_TEST_RUNTIME_CALLS/switch-agent"
+    echo 'stub switch'
+    exit "\${IDOW_TEST_SWITCH:-3}"
+    ;;
 *) exit 2 ;;
 esac`,
 	);

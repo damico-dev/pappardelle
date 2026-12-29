@@ -46,6 +46,8 @@ export type AgentSendResult =
 	/** The agent ended and its pane is back at the shell, whatever its last frame shows. */
 	| 'exited'
 	| 'busy'
+	/** An agent switch is under way: the agent is about to end, or just started. */
+	| 'switching'
 	/**
 	 * The agent's input box isn't on screen, so what shows instead, such as
 	 * Claude's `/model` picker, would take the keys.
@@ -471,6 +473,8 @@ export type PromptOptions = {
 	lock?: Omit<SendLockOptions, 'leaseMs'>;
 	sleep?: (ms: number) => Promise<void>;
 	now?: () => Date;
+	/** The agent switch's own send, while it holds back every other. */
+	forSwitch?: true;
 };
 
 /**
@@ -490,6 +494,8 @@ export async function submitPrompt(
 		now: options.now ?? (() => new Date()),
 	};
 	try {
+		if (!options.forSwitch && (await runtime.switching?.(space)))
+			return 'switching';
 		return await withSendLock(
 			space,
 			async () => {

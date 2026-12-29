@@ -346,6 +346,33 @@ const MIGRATIONS: string[] = [
 		started TEXT NOT NULL,
 		PRIMARY KEY (repo, pid)
 	) STRICT`,
+	// Agent switches: a row each, kept, since a later handoff is built from all
+	// of a space's. The sides, runner, outcome and take-up are JSON.
+	`CREATE TABLE agent_switches (
+		repo TEXT NOT NULL,
+		id TEXT NOT NULL,
+		key TEXT NOT NULL,
+		from_side TEXT NOT NULL,
+		to_side TEXT NOT NULL,
+		requested_by TEXT,
+		note TEXT,
+		interrupt INTEGER NOT NULL,
+		reopen INTEGER NOT NULL,
+		started_at TEXT NOT NULL,
+		runner TEXT,
+		phase TEXT NOT NULL,
+		outcome TEXT,
+		take_up TEXT,
+		PRIMARY KEY (repo, id)
+	) STRICT;
+	CREATE INDEX agent_switches_by_key ON agent_switches (repo, key);
+	CREATE TABLE handoff_reads (
+		repo TEXT NOT NULL,
+		switch_id TEXT NOT NULL,
+		part TEXT NOT NULL,
+		page INTEGER NOT NULL,
+		PRIMARY KEY (repo, switch_id, part, page)
+	) STRICT`,
 ];
 
 let defaultPathForTests: string | undefined;

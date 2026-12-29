@@ -14,12 +14,14 @@ export const BUILTIN_AGENT_PROFILE_FIELDS = [
  * What pappardelle knows about an agent without the profile saying so. The
  * profile fields are defaults a profile's own value always wins over.
  * `rules_args` isn't a profile field: it is how the agent takes the companion
- * rules at launch, as argv words with `{rules}` standing in for them.
+ * rules at launch, as argv words with `{rules}` standing in for them. Nor is
+ * `fork_args`: how the agent continues a copy of a conversation, which leaves
+ * the conversation as it was. agy has no copy, so it continues the same one.
  */
 export type BuiltinAgentDefaults = Pick<
 	AgentProfileConfig,
 	(typeof BUILTIN_AGENT_PROFILE_FIELDS)[number]
-> & {rules_args?: string[]};
+> & {rules_args?: string[]; fork_args?: string};
 
 /**
  * Defaults per agent, keyed by the command's basename. Lives in scripts/ so

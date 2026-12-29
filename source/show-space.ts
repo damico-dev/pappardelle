@@ -29,6 +29,10 @@ export function notShownMessage(key: string, reason: string): string {
 	return `${notShownLine(key, reason)}\n\ne in the rail shows why`;
 }
 
+export function switchingMessage(key: string): string {
+	return `${key} is switching to another agent…`;
+}
+
 export function startingMessage(key: string): string {
 	return `Starting ${key}…`;
 }
@@ -49,7 +53,8 @@ async function showMessages(
  * shown before, where typing would reach the wrong agent. So a space whose
  * programs are slow to start has the viewers say it is starting meanwhile,
  * and one that fails has them say why, with the reason they point to in the
- * rail's error list.
+ * rail's error list. One held back by an agent switch is no error: the rail
+ * shows it again once its new agent runs.
  */
 export async function showSpace(
 	layout: Viewers,
@@ -59,6 +64,7 @@ export async function showSpace(
 ): Promise<ShowSpaceOutcome> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let starting: Promise<unknown> | undefined;
+	let switching = false;
 	const started = async () => {
 		clearTimeout(timer);
 		await starting;
@@ -72,17 +78,23 @@ export async function showSpace(
 				const message = startingMessage(space.key);
 				starting = showMessages(layout, message, message);
 			}, startingAfterMs);
-			return request.start();
+			const start = await request.start();
+			switching =
+				start.agent.kind === 'existing-only' &&
+				start.agent.because === 'switching';
+			return start;
 		},
 		started,
 	});
 	await started();
 	if (shown.kind !== 'failed' && shown.kind !== 'unavailable') return shown;
 	if (request.signal?.aborted) return {...shown, explained: false};
-	log.warn(notShownLine(space.key, shown.reason));
+	if (!switching) log.warn(notShownLine(space.key, shown.reason));
 	const {agentShown} = await showMessages(
 		layout,
-		notShownMessage(space.key, shown.reason),
+		switching
+			? switchingMessage(space.key)
+			: notShownMessage(space.key, shown.reason),
 		'',
 	);
 	return {...shown, explained: agentShown};

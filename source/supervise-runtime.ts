@@ -6,10 +6,11 @@ import {realpath} from 'node:fs/promises';
 import {homedir, tmpdir, userInfo} from 'node:os';
 import path from 'node:path';
 import {inferAgyModel, parseAgyQuota} from './agent-screen.ts';
-import type {AgentStateReport} from './agent-state.ts';
+import {readAgentState, type AgentStateReport} from './agent-state.ts';
 import {classifyWithConfig} from './approve-classifier.ts';
 import type {ApprovalPolicy} from './approve-policy.ts';
 import {newHoldId} from './holds.ts';
+import {configLaunchDefinitions} from './launch-definitions.ts';
 import {readPipedStdin} from './piped-stdin.ts';
 import {newRelayGroupId} from './question-relays.ts';
 import {MAIN_WORKTREE_KEY} from './space-utils.ts';
@@ -23,7 +24,12 @@ import {reportToRules, sousChefContact} from './companion-rules.ts';
 import {runGit} from './open-space-command.ts';
 import type {IssueTrackerProvider} from './providers/types.ts';
 import {resolveBase} from './spaces-command.ts';
-import type {Checkout} from './space-target.ts';
+import {
+	callerSpace,
+	dropOthersEnv,
+	readCheckout,
+	type Checkout,
+} from './space-target.ts';
 import type {ConfigRepository} from './config-repository.ts';
 import {isAgyCommand, isCodexCommand} from './config-launch-flags.ts';
 import {profileSideCommand, sideCommandSpawn} from './side-command.ts';
@@ -47,6 +53,7 @@ import {
 	runProcess,
 	runProcessSync,
 	startDetached,
+	processFailure,
 	succeeded,
 } from './subprocess.ts';
 import {rearmMissingTimers, type ScheduleDao} from './schedule.ts';
@@ -340,6 +347,7 @@ export async function defaultSuperviseDeps(
 	backendName: TerminalBackendName,
 	{
 		agentSessions,
+		agentSwitches,
 		claudeStatus,
 		schedules,
 		holds,
@@ -357,6 +365,7 @@ export async function defaultSuperviseDeps(
 	}: Pick<
 		StateDaos,
 		| 'agentSessions'
+		| 'agentSwitches'
 		| 'claudeStatus'
 		| 'schedules'
 		| 'holds'
@@ -374,7 +383,10 @@ export async function defaultSuperviseDeps(
 	>,
 	repository: Pick<ConfigRepository, 'current' | 'observe' | 'watch' | 'close'>,
 	checkout: Pick<Checkout, 'repoName' | 'mainRoot'>,
-	tracker: Pick<IssueTrackerProvider, 'getIssueLineage' | 'setIssueParent'>,
+	tracker: Pick<
+		IssueTrackerProvider,
+		'name' | 'buildIssueUrl' | 'getIssueLineage' | 'setIssueParent'
+	>,
 	settings: Settings,
 ): Promise<SuperviseDeps> {
 	const {repoName, mainRoot} = checkout;
@@ -383,22 +395,25 @@ export async function defaultSuperviseDeps(
 	const worktreeOf = async (key: string) =>
 		key === MAIN_WORKTREE_KEY ? null : getWorktreePath(spaceIdentities, key);
 	const now = () => new Date();
-	const backend = createBackend(
-		backendName,
-		await processBackendDeps(
-			{
-				registry,
-				spaceState,
-				spaceIdentities,
-				tuiMarker,
-				programStatus,
-				resumeRecords,
-				stateDir,
-				dbPath,
-			},
-			{supervised: true, settings, config: repository, checkout},
-		),
-	);
+	const connect = async (supervised: boolean) =>
+		createBackend(
+			backendName,
+			await processBackendDeps(
+				{
+					agentSwitches,
+					registry,
+					spaceState,
+					spaceIdentities,
+					tuiMarker,
+					programStatus,
+					resumeRecords,
+					stateDir,
+					dbPath,
+				},
+				{supervised, settings, config: repository, checkout},
+			),
+		);
+	const backend = await connect(true);
 	const {runtime} = backend;
 	const space = (key: string) => ({repo: repoName, key});
 	const agentFactsOf = async (key: string) => {
@@ -472,6 +487,30 @@ export async function defaultSuperviseDeps(
 		const profile = getSpaceAgentProfile(config, key, spaceState.read(key));
 		return partner.kind === 'held' ? launchedPartnerProfile(profile) : profile;
 	};
+	/**
+	 * This process's environment without the homes that the profile of the agent
+	 * it runs in sets: they are not where another profile keeps its files. HOME
+	 * is the user's own again, which git and the tracker's CLI need.
+	 */
+	const withoutOwnHomes = (): NodeJS.ProcessEnv => {
+		const caller = callerFromEnv(process.env);
+		const config = lastGood();
+		if (caller.kind !== 'space' || config === null) return process.env;
+		const profile = profileOf(config, caller.key);
+		const own = (profileSideCommand(profile) ?? profile).env ?? {};
+		const homes = new Set(['CLAUDE_CONFIG_DIR', 'CODEX_HOME']);
+		return {
+			...Object.fromEntries(
+				Object.entries(process.env).filter(
+					([name]) => !(homes.has(name) && Object.hasOwn(own, name)),
+				),
+			),
+			...(Object.hasOwn(own, 'HOME') && {
+				HOME: process.env['PAPPARDELLE_USER_HOME'] ?? userInfo().homedir,
+			}),
+		};
+	};
+
 	const sousChefMode = () => lastGood()?.sous_chef?.enabled === true;
 	const besideOpencodePartner = (config: PappardelleConfig) => {
 		const stations = stationsOrWarn();
@@ -510,6 +549,17 @@ export async function defaultSuperviseDeps(
 		});
 	};
 	const pendingCalls = fileCallsDao();
+	const promptsOf = async (key: string) => {
+		const config = lastGood();
+		if (!config)
+			return screenOnly(`the config is invalid, so ${key}'s agent isn't known`);
+		return promptsFor(await endpointOf(config, key), {
+			statusKey: await claudeStatus.readableKey(repoName, key),
+			calls: pendingCalls,
+			claudeTranscript: async () => claudeTranscriptOf(key),
+		});
+	};
+
 	const statusChanges = changeWaits(listener => {
 		const stopHooks = claudeStatus.watch(listener);
 		const stopReports = runtime.watchReports(repoName, listener);
@@ -529,18 +579,7 @@ export async function defaultSuperviseDeps(
 		resolveKey,
 		hookKey: async key => claudeStatus.readableKey(repoName, key),
 		readHook: async hookKey => claudeStatus.read(hookKey),
-		async prompts(key) {
-			const config = lastGood();
-			if (!config)
-				return screenOnly(
-					`the config is invalid, so ${key}'s agent isn't known`,
-				);
-			return promptsFor(await endpointOf(config, key), {
-				statusKey: await claudeStatus.readableKey(repoName, key),
-				calls: pendingCalls,
-				claudeTranscript: async () => claudeTranscriptOf(key),
-			});
-		},
+		prompts: promptsOf,
 		async readAgyQuota(key, report) {
 			const target = await agyQuotaTargetForSpace(
 				key,
@@ -631,6 +670,16 @@ export async function defaultSuperviseDeps(
 				leaseMs: answerLockLeaseMs(runtime.sendLeaseMs),
 			}),
 		caller: callerFromEnv(process.env),
+		async here() {
+			const from = {
+				env: {...process.env},
+				cwd: process.cwd(),
+				checkout: readCheckout({}),
+				identities: () => spaceIdentities,
+			};
+			await dropOthersEnv(from);
+			return callerSpace(from);
+		},
 		moves: () => ({
 			daos: {registry, spaceIdentities, spaceState, spaceParents},
 			tracker,
@@ -638,6 +687,45 @@ export async function defaultSuperviseDeps(
 			liveSpaces: async () => runtime.liveSpaces(repoName),
 			isPartnerAgent,
 			defaultBase: async cwd => resolveBase(cwd),
+		}),
+		switching: () => ({
+			repo: repoName,
+			mainRoot,
+			daos: {
+				agentSessions,
+				agentSwitches,
+				questionRelays,
+				registry,
+				schedules,
+				spaceIdentities,
+				spaceParents,
+				spaceState,
+				dbPath,
+			},
+			config: repository,
+			definitions: configLaunchDefinitions(repository, spaceState),
+			tracker,
+			backend: async () => connect(false),
+			isPartnerAgent,
+			readState: async key =>
+				readAgentState(key, {
+					repo: repoName,
+					runtime,
+					now,
+					hookKey: await claudeStatus.readableKey(repoName, key),
+					readHook: async hookKey => claudeStatus.read(hookKey),
+					prompts: await promptsOf(key),
+				}),
+			spawnRunner(id) {
+				const started = startDetached(
+					process.execPath,
+					[...selfLaunchArgs(), 'switch-agent', '--run', id],
+					{env: {...withoutOwnHomes(), ...runtime.detachedEnv()}},
+				);
+				return started.kind === 'started' ? null : processFailure(started);
+			},
+			removeTimer: async job => timerBackend(backend, checkout).remove(job),
+			now,
 		}),
 		sousChefMode,
 		async reportToSousChef(key) {

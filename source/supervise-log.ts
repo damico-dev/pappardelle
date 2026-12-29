@@ -17,6 +17,7 @@ export type SuperviseAction =
 	| 'queue'
 	| 'relay'
 	| 'reparent'
+	| 'switch'
 	| 'schedule'
 	| 'unschedule'
 	| 'fire';

@@ -88,6 +88,24 @@ export class SqliteAgentSessionsDao implements AgentSessionsDao {
 		}
 	}
 
+	records(key: string): ReadonlyMap<string, AgentSession> {
+		return new Map(
+			this.guardedRows(key).map(row => [
+				row.agent_profile,
+				{sessionId: row.session_id, pid: row.pid, started: row.started},
+			]),
+		);
+	}
+
+	async restore(
+		key: string,
+		sessions: ReadonlyMap<string, AgentSession>,
+	): Promise<void> {
+		await this.openDb().write(() => {
+			this.replace(key, sessions);
+		});
+	}
+
 	async clear(key: string): Promise<void> {
 		await this.openDb().write(() => {
 			this.delete(key);

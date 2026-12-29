@@ -33,6 +33,8 @@ import {newSpaceIdentity} from './space-identity.ts';
 import {claudeProjectDir} from './space-state.ts';
 
 const NO_TRACKER = {
+	name: 'beads' as const,
+	buildIssueUrl: () => unreachable('the tracker is not stubbed'),
 	getIssueLineage: async () => unreachable('the tracker is not stubbed'),
 	setIssueParent: async () => unreachable('the tracker is not stubbed'),
 };

@@ -214,6 +214,16 @@ tmux -L "$PAPPARDELLE_TMUX_SOCKET" kill-session -t "$COMPANION_SESSION2" 2>/dev/
 
 # ==========================================================================
 
+section "--companion-only starts no agent"
+ISSUE_KEY_SWITCHED="${TEST_PREFIX}-210"
+start_session --issue-key "$ISSUE_KEY_SWITCHED" --repo-name "$TEST_REPO" --worktree "$WORKTREE_PATH2" --companion-only --companion-command '' 2>/dev/null
+assert_eq "exits 0 with no agent session" "0" "$?"
+assert_no_session "no agent session is created" "agent-${TEST_REPO}-${ISSUE_KEY_SWITCHED}"
+assert_session "the companion session is created" "companion-${TEST_REPO}-${ISSUE_KEY_SWITCHED}"
+tmux -L "$PAPPARDELLE_TMUX_SOCKET" kill-session -t "companion-${TEST_REPO}-${ISSUE_KEY_SWITCHED}" 2>/dev/null || true
+
+# ==========================================================================
+
 section "a session name that prefixes an existing one is distinct"
 # tmux -t resolves by prefix when no exact match exists, so STA-1 would find a
 # live STA-12 and skip creating its own sessions, leaving the workspace

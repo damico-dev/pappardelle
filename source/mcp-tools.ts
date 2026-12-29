@@ -8,6 +8,7 @@
 import {z} from 'zod';
 import {KEY_NAMES_HINT, parseAgentKeys} from './agent-keys.ts';
 import {PANE_NAME_PATTERN, PANE_NAME_RULE} from './companion-splits.ts';
+import {HANDOFF_PARTS} from './handoff.ts';
 import {AGENT_CLASSES} from './brigade/agent-class.ts';
 import {LOW_SHARE} from './brigade/limits.ts';
 import {MAX_WAIT_SECONDS} from './supervise-args.ts';
@@ -139,6 +140,8 @@ export const AUTO_APPROVED_TOOLS = [
 	'space_station_chef',
 	'space_reparent',
 	'space_promote',
+	'space_handoff_read',
+	'space_handoff_accept',
 	'agent_profiles_list',
 	'agent_capacity',
 	'config_check',
@@ -812,6 +815,74 @@ export const MCP_TOOLS: readonly McpTool[] = [
 			"Promote a space to a station chef: its issue is made an epic in the tracker (Linear has no epic type, so there only the space is marked), then the space is marked as space_station_chef marks it. Promotes your own space unless key names another, which only the sous-chef may. A child space can't be promoted until space_reparent detaches it. Message a promoted space other than your own to run /station-chef",
 		inputSchema: {key: key.optional()},
 		toCli: ({key}) => ({args: ['promote', ...(key ? [key] : [])]}),
+	}),
+	defineTool({
+		name: 'space_switch_agent',
+		description:
+			"End a space's agent and start it on another agent profile, in the same worktree and branch, with its companion left alone. Only on the chef's word: never switch a space on your own judgment. The new agent goes on with a copy of the conversation where both profiles share one, and otherwise reads a handoff made from the old transcript, git, the issue and Pappardelle's records, so what was said in the space is sent to the new agent's vendor. Returns once the switch has started, with its id: the space's supervisor gets a [from pappardelle] note with the outcome, and spaces_list shows the switch until then. If the new agent never takes the work up, the old one comes back, unless the new one had already changed something. Refused in the middle of a turn without interrupt. Claude, Codex and agy only",
+		destructive: true,
+		inputSchema: {
+			key,
+			agent_profile: z
+				.string()
+				.min(1)
+				.describe(
+					'The agent profile to switch it to, from agent_profiles_list',
+				),
+			interrupt: z
+				.boolean()
+				.optional()
+				.describe('End the agent in the middle of a turn'),
+			note: z
+				.string()
+				.optional()
+				.describe('What the new agent should know besides, put in its handoff'),
+		},
+		toCli: ({key, agent_profile, interrupt, note}) => ({
+			args: [
+				'switch-agent',
+				key,
+				`--agent-profile=${agent_profile}`,
+				...(interrupt ? ['--interrupt'] : []),
+				...flags({note}),
+				'--no-wait',
+			],
+		}),
+	}),
+	defineTool({
+		name: 'space_handoff_read',
+		description:
+			"Read one page of your own space's handoff, when Pappardelle switched the space to you from another agent. Read every page of the handoff part, then call space_handoff_accept. The other parts hold what it points to: conversation (the earlier exchanges in full), patch (the uncommitted changes when you took over) and skill (the text of a skill you don't have)",
+		inputSchema: {
+			part: z.enum(HANDOFF_PARTS).optional().describe('Defaults to handoff'),
+			page: z.number().int().positive().optional().describe('Defaults to 1'),
+		},
+		toCli: ({part, page}, context) => ({
+			args: ['handoff', 'read', ...flags({space: context?.sender, part, page})],
+		}),
+	}),
+	defineTool({
+		name: 'space_handoff_accept',
+		description:
+			"Record that you took up your space's work, after reading every page of its handoff and before changing anything. Refused while a page is unread",
+		inputSchema: {
+			task: z.string().min(1).describe('What the space is to deliver'),
+			next_step: z.string().min(1).describe('What you do next'),
+			decisions: z
+				.array(z.string().min(1))
+				.optional()
+				.describe(
+					'What the chef and the supervisor decided that still holds, one each',
+				),
+		},
+		toCli: ({task, next_step, decisions = []}, context) => ({
+			args: [
+				'handoff',
+				'accept',
+				...flags({space: context?.sender, task, 'next-step': next_step}),
+				...decisions.map(decision => `--decision=${decision}`),
+			],
+		}),
 	}),
 	defineTool({
 		name: 'agent_profiles_list',
