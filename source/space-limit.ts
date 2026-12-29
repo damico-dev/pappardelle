@@ -56,10 +56,34 @@ export async function spaceLimit(
 	return limitBehind(failure, await roomSince(failure.at), now);
 }
 
-/** How long a status waits for brigade's last reading. The next one has it. */
-const ROOM_WAIT_MS = 250;
+/** How long a status waits for a look at a screen or at brigade. */
+const LOOK_WAIT_MS = 250;
 /** An agent may report that its turn ended before it draws why. */
 const DRAWN_AFTER_MS = 5000;
+
+/** What was last seen of each space, for while a new look fails or is late. */
+class LastSeen<T> {
+	private readonly seen = new Map<string, {about: string; value: T}>();
+
+	/** `about` names what was looked at: a sight of another turn tells nothing. */
+	get(key: string, about: string): T | null {
+		const last = this.seen.get(key);
+		return last?.about === about ? last.value : null;
+	}
+
+	/** `read` gives null when it could not tell. */
+	async look(
+		key: string,
+		about: string,
+		read: () => Promise<T | null>,
+	): Promise<T | null> {
+		const looked = read().then(value => {
+			if (value !== null) this.seen.set(key, {about, value});
+		});
+		await withTimeout(looked, LOOK_WAIT_MS, undefined);
+		return this.get(key, about);
+	}
+}
 
 export type SpaceLimitReader = (
 	key: string,
@@ -83,29 +107,48 @@ export function railLimits({
 	env?: NodeJS.ProcessEnv;
 	now?: () => Date;
 }): SpaceLimitReader {
+	// Unasked, the rail leaves an agent's terminal at its size.
+	const asIs: Pick<TerminalRuntime, 'capture'> = {
+		capture: async (space, lines) =>
+			runtime.capture(space, lines, {asIs: true}),
+	};
 	const rooms = stoppedRooms(() => now());
-	/** The report each space was at when its screen was last seen to show no limit. */
-	const clear = new Map<string, string>();
+	const seenRooms = new LastSeen<Room>();
+	const seenScreens = new LastSeen<{
+		limit: UsageLimit | null;
+		/** Whether only another report can bring a limit. */
+		isSettled: boolean;
+	}>();
+	const isAhead = ({resetAt}: UsageLimit) =>
+		resetAt === null || resetAt > now();
+
 	const readScreen = async (
 		key: string,
 		{startedAtMs, reported}: AgentFacts,
 	) => {
-		const {generation, updatedAt = 0} = reported ?? {};
-		const report = JSON.stringify([startedAtMs, generation, updatedAt]);
-		if (clear.get(key) === report) return null;
-		const at = now();
-		const limit = await limitOnScreen(
-			{repo: repoName, key},
-			{
-				// Unasked, the rail leaves an agent's terminal at its size.
-				capture: async (space, lines) =>
-					runtime.capture(space, lines, {asIs: true}),
-			},
-			at,
-		);
-		if (!limit && at.getTime() - updatedAt >= DRAWN_AFTER_MS)
-			clear.set(key, report);
-		return limit;
+		const about = JSON.stringify([
+			startedAtMs,
+			reported?.generation,
+			reported?.updatedAt,
+		]);
+		if (seenScreens.get(key, about)?.isSettled) return null;
+		const seen = await seenScreens.look(key, about, async () => {
+			const at = now();
+			// A notice that says only `4:28 PM` means the first one after the turn.
+			const drawnAt = reported ? new Date(reported.updatedAt) : at;
+			const read = await readAgentScreen(
+				{repo: repoName, key},
+				LIMIT_SCREEN_LINES,
+				asIs,
+				drawnAt,
+			);
+			if (read.kind !== 'screen') return null;
+			const limit = read.screen.usageLimit;
+			const isDrawn =
+				!reported || at.getTime() - reported.updatedAt >= DRAWN_AFTER_MS;
+			return {limit, isSettled: isDrawn && !(limit && isAhead(limit))};
+		});
+		return seen?.limit && isAhead(seen.limit) ? seen.limit : null;
 	};
 
 	return async (key, hook, facts) => {
@@ -122,10 +165,15 @@ export function railLimits({
 					const profile = getSpaceAgentProfile(snapshot.config, key, state);
 					// The capacity box says why brigade can't be read.
 					const brigade = openBrigade(snapshot, env, {onUnreadable() {}});
-					return withTimeout(
-						rooms({key, since, profile}, brigade, 'none'),
-						ROOM_WAIT_MS,
-						null,
+					return seenRooms.look(
+						key,
+						JSON.stringify([since, profile.name]),
+						async () => {
+							const room = await rooms({key, since, profile}, brigade, 'none');
+							return room.kind === 'unknown' && room.why === 'unreadable'
+								? null
+								: room;
+						},
 					);
 				},
 			},

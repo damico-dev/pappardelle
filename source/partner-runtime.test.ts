@@ -25,8 +25,12 @@ function setup(
 			backend.push(`${name} ${target.key}`);
 		};
 	const base = {
-		async capture(target: SpaceRef) {
-			await note('capture')(target);
+		async capture(
+			target: SpaceRef,
+			_lines: number,
+			options?: {asIs?: boolean},
+		) {
+			await note(options?.asIs ? 'capture as it is' : 'capture')(target);
 			return {kind: 'screen', text: 'backend screen', styled: false};
 		},
 		async agentFacts(target: SpaceRef) {
@@ -100,12 +104,14 @@ test("an attach partner's screen is read from its own session, and never resized
 test('any other space is read and typed into through the backend, unchanged', async () => {
 	const {runtime, backend, bot} = setup();
 	await runtime.capture(space('STA-1'), 50);
+	await runtime.capture(space('STA-1'), 50, {asIs: true});
 	await runtime.submitText(space('STA-1'), 'hi');
 	await runtime.press(space('STA-1'), [named('Enter')]);
 	if (runtime.textEntry.mode === 'paste')
 		await runtime.textEntry.paste(space('STA-1'), 'hi');
 	expect(backend).toEqual([
 		'capture STA-1',
+		'capture as it is STA-1',
 		'submitText STA-1',
 		'press STA-1',
 		'paste STA-1',

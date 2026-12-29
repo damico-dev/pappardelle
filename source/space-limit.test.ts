@@ -1,7 +1,12 @@
 import {expect, test} from 'bun:test';
-import {capacityReport} from '../test/helpers/brigade-reports.ts';
-import {fakeBrigade, type FakeBrigade} from '../test/helpers/fake-brigade.ts';
+import {agentsReport} from '../test/helpers/brigade-reports.ts';
+import {
+	fakeBrigade,
+	fakeBrigadeIn,
+	type FakeBrigade,
+} from '../test/helpers/fake-brigade.ts';
 import {memoryConfigSource} from '../test/helpers/memory-config-source.ts';
+import {untilValue} from '../test/helpers/wait.ts';
 import type {AgentFacts} from './backend-port.ts';
 import type {ClaudeStatusInfo} from './claude-status.ts';
 import {openConfig} from './config-repository.ts';
@@ -16,6 +21,14 @@ const CLAUDE_LIMIT: ClaudeStatusInfo = {
 	error: 'rate_limit',
 	errorMessage: "You've hit your session limit · resets 3:45pm",
 	lastUpdate: NOW - 1000,
+};
+
+/** A brigade whose routes on the claude account were read since the stop. */
+const claudeRoutes = (route: Record<string, unknown>) => {
+	const read = {...route, quotas_read_at: Math.floor(NOW / 1000)};
+	return fakeBrigade({
+		agents: agentsReport({fable: read, opus: read, haiku: read}),
+	});
 };
 
 const factsAt = (updatedAt: number): AgentFacts => ({
@@ -39,7 +52,7 @@ async function rail({
 	brigade,
 	isOn = true,
 }: {agent?: string; brigade?: FakeBrigade; isOn?: boolean} = {}) {
-	let screen = READY;
+	let screen: string | null | Promise<string> = READY;
 	let captures = 0;
 	let at = NOW;
 	const config = await openConfig(
@@ -58,7 +71,10 @@ async function rail({
 		runtime: {
 			async capture() {
 				captures++;
-				return {kind: 'screen', text: screen, styled: false};
+				const text = await screen;
+				return text === null
+					? {kind: 'unavailable', reason: 'busy'}
+					: {kind: 'screen', text, styled: false};
 			},
 		},
 		spaceState: {
@@ -72,8 +88,14 @@ async function rail({
 	return {
 		limits,
 		captures: () => captures,
-		show(text: string) {
+		show(text: string | Promise<string>) {
 			screen = text;
+		},
+		failToShow() {
+			screen = null;
+		},
+		stall() {
+			screen = new Promise<never>(() => {});
 		},
 		pass(ms: number) {
 			at += ms;
@@ -112,6 +134,69 @@ test('a limit drawn after the agent reported idle is found, and followed until i
 	expect(captures()).toBe(3);
 });
 
+test('a look at a screen that fails or stalls keeps what the last one found', async () => {
+	const {limits, show, failToShow, stall, pass} = await rail();
+	const read = async () => limits('demo-1', NO_HOOK, factsAt(NOW));
+	failToShow();
+	pass(10_000);
+	expect(await read()).toBeNull();
+	show(LIMIT);
+	pass(10_000);
+	const limit = await read();
+	expect(limit).not.toBeNull();
+	for (const fail of [failToShow, stall]) {
+		fail();
+		pass(10_000);
+		expect(await read()).toEqual(limit);
+	}
+});
+
+test('what a slow look found is there for the next status', async () => {
+	const {limits, show, stall, pass} = await rail();
+	const read = async () => limits('demo-1', NO_HOOK, factsAt(NOW));
+	const {promise, resolve} = Promise.withResolvers<string>();
+	show(promise);
+	expect(await read()).toBeNull();
+	resolve(LIMIT);
+	stall();
+	pass(10_000);
+	expect(await read()).not.toBeNull();
+});
+
+test("a limit ends at its reset, and its notice is not taken for the next day's", async () => {
+	const {limits, show, pass} = await rail();
+	const read = async () => limits('demo-1', NO_HOOK, factsAt(NOW));
+	show(LIMIT);
+	expect(await read()).not.toBeNull();
+	pass(5 * 60 * 60_000);
+	expect(await read()).toBeNull();
+	const later = await rail();
+	later.show(LIMIT);
+	later.pass(11 * 60 * 60_000);
+	expect(await later.limits('demo-1', NO_HOOK, factsAt(NOW))).toBeNull();
+});
+
+test('a limit only brigade knows stays while brigade fails', async () => {
+	const until = Math.floor(NOW / 1000) + 3600;
+	const brigade = claudeRoutes({
+		state: 'limited',
+		limit: {since: Math.floor(NOW / 1000), until},
+	});
+	const {limits, pass} = await rail({agent: 'claude', brigade});
+	const read = async () =>
+		limits(
+			'demo-1',
+			{...CLAUDE_LIMIT, errorMessage: 'Too many requests'},
+			factsAt(NOW),
+		);
+	// A slow machine's brigade may answer after the wait; a later read has it.
+	const limit = await untilValue(read, found => found !== null);
+	expect(limit?.resetAt).toEqual(new Date(until * 1000));
+	fakeBrigadeIn(brigade.bin, {body: 'exit 1'});
+	pass(10_000);
+	expect(await read()).toEqual(limit);
+});
+
 test("Claude's limit comes from its hook, without a look at its screen", async () => {
 	const {limits, captures} = await rail({agent: 'claude'});
 	const limit = await limits('demo-1', CLAUDE_LIMIT, factsAt(NOW));
@@ -129,12 +214,13 @@ test('a brigade that hangs holds a status up for a moment only', async () => {
 });
 
 test('room on the account says a rate limit was no usage limit', async () => {
-	const readAt = Math.floor(NOW / 1000);
-	const brigade = fakeBrigade({
-		capacity: capacityReport({claude: {quotas_read_at: readAt}}),
-	});
+	const brigade = claudeRoutes({state: 'free'});
 	const {limits} = await rail({agent: 'claude', brigade});
-	expect(await limits('demo-1', CLAUDE_LIMIT, factsAt(NOW))).toBeNull();
+	const limit = await untilValue(
+		async () => limits('demo-1', CLAUDE_LIMIT, factsAt(NOW)),
+		found => found === null,
+	);
+	expect(limit).toBeNull();
 });
 
 test('with brigade off nothing is read', async () => {
