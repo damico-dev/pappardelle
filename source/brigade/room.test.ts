@@ -64,7 +64,8 @@ test('a class brigade or its roster does not give, or one unknown here, is null'
 		agentsReport.parse({
 			agents: [{name: 'opus', class: given, free: true, routes: []}],
 		}).agents[0]!.agentClass;
-	expect(classes('light')).toBe('light');
+	for (const known of ['deep', 'standard', 'light', 'fast'] as const)
+		expect(classes(known)).toBe(known);
 	expect(classes(undefined)).toBeNull();
 	expect(classes('heavy')).toBeNull();
 });
