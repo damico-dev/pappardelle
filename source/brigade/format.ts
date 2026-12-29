@@ -168,17 +168,21 @@ function formatLimit({model, cause, lifts}: Limit): string {
 			: [cause.name, windowLabel(cause.windowMinutes)]
 					.filter(Boolean)
 					.join(' ');
-	return `limited${model === null ? '' : ` on ${model}`}, ${formatLifts(lifts)}: ${what}`;
+	return `limited${model === null ? '' : ` on ${model}`}, ${formatLifts(lifts, formatReset)}: ${what}`;
 }
 
-function formatLifts(lifts: Limit['lifts']): string {
+/** When a limit ends, with its times as `formatTime` gives them. */
+export function formatLifts(
+	lifts: Limit['lifts'],
+	formatTime: (at: number) => string,
+): string {
 	switch (lifts.kind) {
 		case 'at': {
-			return `until ${formatReset(lifts.at)}`;
+			return `until ${formatTime(lifts.at)}`;
 		}
 
 		case 'retry': {
-			return `no reset time, brigade tries again ${formatReset(lifts.at)}`;
+			return `no reset time, brigade tries again ${formatTime(lifts.at)}`;
 		}
 
 		case 'probe': {

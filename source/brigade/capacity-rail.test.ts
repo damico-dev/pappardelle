@@ -6,7 +6,7 @@ import {shortReset} from './format.ts';
 
 const NOW = READ_AT * 1000 + 60_000;
 /** The rail at 13% and at 18% of a window 200 columns wide, inside its frame. */
-const NARROW = 22;
+const NARROW = 21;
 const WIDE = 32;
 
 const railOf = (report: unknown, width: number) =>
@@ -41,8 +41,12 @@ test('a row shows only the windows its account reports, and counts those that do
 });
 
 test('a low window is kept over those with more left', () => {
-	expect(drawn(REPORTS.low, NARROW)[0]).toBe('claude fable 7d 91% +1');
+	expect(drawn(REPORTS.low, NARROW + 1)[0]).toBe('claude fable 7d 91% +1');
 	expect(tonesOf(REPORTS.low, NARROW, 'low')).toStrictEqual(['91%', '', '']);
+});
+
+test('a row too narrow for all of it gives up the window of a share before the count', () => {
+	expect(drawn(REPORTS.low, NARROW)[0]).toBe('claude fable 91% +1');
 });
 
 test('a limited account says when it is back, and a limited model group too where that fits', () => {
@@ -51,6 +55,9 @@ test('a limited account says when it is back, and a limited model group too wher
 		`agy     gemini back ${WEEK}`,
 	]);
 	expect(drawn(REPORTS.limited, NARROW)[2]).toBe('agy    gemini limited');
+	expect(drawn(REPORTS.limited, NARROW + 3)[2]).toBe(
+		'agy    gemini limited +2',
+	);
 	expect(tonesOf(REPORTS.limited, NARROW, 'limited').slice(1)).toStrictEqual([
 		`back ${SESSION}`,
 		'limited',
@@ -106,9 +113,12 @@ test('a limit shows as current beside an old reading', () => {
 
 for (const [name, report] of Object.entries(REPORTS))
 	test(`${name}: rows line up and fit every width from the narrowest that holds a window`, () => {
-		for (let width = 21; width <= 60; width++)
+		for (let width = 21; width <= 60; width++) {
+			const {rows} = railOf(report, width);
+			expect(new Set(rows.map(([name]) => name!.text.length)).size).toBe(1);
 			for (const row of drawn(report, width))
 				expect(row.length, `${width}: ${row}`).toBeLessThanOrEqual(width);
+		}
 	});
 
 test('the narrowest rail shows a whole share rather than part of one', () => {
@@ -117,6 +127,46 @@ test('the narrowest rail shows a whole share rather than part of one', () => {
 		'codex  6%',
 		'agy    7%',
 	]);
+	expect(drawn(REPORTS.low, 16)[0]).toBe('claude fable 91%');
+	expect(drawn(REPORTS.low, 14)[0]).toBe('claude fa… 91%');
+});
+
+test('a limit is said whole, whatever its model is called', () => {
+	const report = capacityReport({
+		codex: {
+			agents: [
+				{
+					name: 'astra',
+					state: 'limited',
+					limit: {model: 'gpt-6.3-astra', since: READ_AT, message: 'slow'},
+				},
+			],
+		},
+	});
+	const row = (width: number) => drawn(report, width)[1];
+	expect(row(24)).toBe('codex  gpt-6.3-… limited');
+	expect(row(18)).toBe('codex  gp… limited');
+});
+
+test('accounts whose long names differ at the end are told apart', () => {
+	const {accounts} = capacityOf(REPORTS.free);
+	const [claude] = accounts!;
+	const named = ['claude-personal-account', 'claude-personal-work'].map(
+		name => ({...claude!, name}),
+	);
+	const rows = capacityRail(
+		{...capacityOf(REPORTS.free), accounts: named},
+		WIDE,
+		NOW,
+	)!.rows.map(([name]) => name!.text.trim());
+	expect(rows).toStrictEqual(['claude…count', 'claude…-work']);
+});
+
+test('a quota with no window is shown by its name', () => {
+	const report = capacityReport({
+		codex: {quotas: [{name: 'Credits', used: 0.12}]},
+	});
+	expect(drawn(report, WIDE)[1]).toBe('codex   credits 12%');
 });
 
 test('there is no box before the first reading, unless brigade cannot be read', () => {
@@ -128,5 +178,5 @@ test('there is no box before the first reading, unless brigade cannot be read', 
 		WIDE,
 		NOW,
 	)!;
-	expect(rows.flat()[0]!.text).toBe("can't be read, see b");
+	expect(rows.flat()[0]!.text).toBe("can't be read");
 });

@@ -162,8 +162,8 @@ test("a pick of the profile's own agent keeps the env and args the config gives 
 
 test("a roster agent's row says its room once brigade has answered", () => {
 	const [opus, fast] = ROSTER as [AgentProfileChoice, AgentProfileChoice];
-	expect(choiceDetail(opus, new Map([['opus', 'low']]))).toEndWith(
-		' · standard · code',
+	expect(choiceDetail(opus, new Map([['opus', 'low']]))).toMatch(
+		/^low +· standard · code$/,
 	);
 	expect(choiceDetail(fast, new Map())).toBe('room unknown');
 });

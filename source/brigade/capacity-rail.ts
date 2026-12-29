@@ -37,7 +37,7 @@ export function capacityRail(
 		return problems.accounts === undefined
 			? null
 			: {
-					rows: [[{text: "can't be read, see b", tone: 'dim'}]],
+					rows: [[{text: "can't be read", tone: 'dim'}]],
 					age: undefined,
 				};
 	const shown = accounts
@@ -55,7 +55,7 @@ export function capacityRail(
 	return {
 		rows: shown.map(({account, groups}) => [
 			{
-				text: account.name.slice(0, nameWidth).padEnd(nameWidth) + gap,
+				text: clipMiddle(account.name, nameWidth).padEnd(nameWidth) + gap,
 				tone: isOld(account, now) ? 'dim' : 'name',
 			},
 			...windowTexts(groups, {
@@ -103,8 +103,8 @@ function windowTexts(
 	const fits = (texts: readonly CapacityText[]) =>
 		texts.reduce((sum, {text}) => sum + text.length, 0) <= width;
 
-	for (const says of ['when', 'that'] as const) {
-		const cells = shown.flatMap(group => cellsOf(group, says, now));
+	for (const hasTime of [true, false]) {
+		const cells = shown.flatMap(group => cellsOf(group, {hasTime, now}));
 		for (let count = cells.length; count > 0; count--) {
 			const kept = mostUsed(cells, count);
 			const more = cells.length - count;
@@ -116,25 +116,58 @@ function windowTexts(
 				kept.every(({group, level}) => group === first && level !== 'limited');
 			const unnamed = draw(kept, false, more);
 			if (more > 0 && isFirstOnly && fits(unnamed)) return unnamed;
+			if (count > 1) continue;
+			// That a window is hidden matters more than which one is shown.
+			const windowless = draw([{...kept[0]!, window: ''}], true, more);
+			if (fits(windowless)) return windowless;
 			const alone = draw(kept, true, 0);
-			if (count === 1 && fits(alone)) return alone;
+			if (fits(alone)) return alone;
 		}
 	}
 
 	const [least] = mostUsed(
-		shown.flatMap(group => cellsOf(group, 'that', now)),
+		shown.flatMap(group => cellsOf(group, {hasTime: false, now})),
 		1,
 	);
-	// Cut short, a share would read as another one.
-	return least!.group === first && least!.level !== 'limited'
-		? draw([{...least!, window: ''}], false, 0)
-		: draw([least!], true, 0);
+	// Cut short, a share would read as another one, and a limit as none.
+	const {group, text} = least!;
+	const isUnnamed = group === first && least!.level !== 'limited';
+	const nameWidth = width - text.length - 1;
+	return draw(
+		[
+			{
+				...least!,
+				window: '',
+				group: {
+					...group,
+					models:
+						group.models && nameWidth > 1
+							? {
+									...group.models,
+									short: clipEnd(group.models.short, nameWidth),
+								}
+							: null,
+				},
+			},
+		],
+		!isUnnamed,
+		0,
+	);
+}
+
+const clipEnd = (text: string, width: number): string =>
+	text.length <= width ? text : `${text.slice(0, width - 1)}…`;
+
+/** Two accounts of one harness often differ only at the end. */
+function clipMiddle(text: string, width: number): string {
+	if (text.length <= width) return text;
+	const end = Math.floor((width - 1) / 2);
+	return `${text.slice(0, width - 1 - end)}…${text.slice(text.length - end)}`;
 }
 
 function cellsOf(
 	group: AccountGroup,
-	says: 'when' | 'that',
-	now: number,
+	{hasTime, now}: {hasTime: boolean; now: number},
 ): Cell[] {
 	if (group.limits.length > 0) {
 		const at = backAt(group.limits);
@@ -143,9 +176,7 @@ function cellsOf(
 				group,
 				window: '',
 				text:
-					at === null || says === 'that'
-						? 'limited'
-						: `back ${shortReset(at, now)}`,
+					at === null || !hasTime ? 'limited' : `back ${shortReset(at, now)}`,
 				level: 'limited',
 				used: Number.POSITIVE_INFINITY,
 			},
@@ -154,7 +185,9 @@ function cellsOf(
 
 	return group.quotas.map(quota => ({
 		group,
-		window: windowLabel(quota.windowMinutes) ?? '',
+		window:
+			windowLabel(quota.windowMinutes) ??
+			(group.models === null ? quota.name.toLowerCase() : ''),
 		text: formatShare(quota.used),
 		level: levelOf(quota),
 		used: quota.used,

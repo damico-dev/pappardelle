@@ -18,6 +18,7 @@ const drawn = (capacity: OnCapacity, width = 74) =>
 		width,
 		now: NOW,
 		spaceName: key => (key === 'main' ? 'sous-chef' : key),
+		home: '/home/me',
 	}).map(line => line.map(({text}) => text).join(''));
 
 const run = (over: Partial<PlacedRun>): PlacedRun => ({
@@ -54,6 +55,24 @@ test('every window of every account has its share and reset, and each account th
 	expect(lines).toContain('  serving muse-glimmer-1.5-30b');
 });
 
+test('the bars of all accounts start in one column', () => {
+	const bars = drawn(capacityOf(REPORTS.free))
+		.map(line => line.search(/[█░]/))
+		.filter(at => at >= 0);
+	expect(bars).toHaveLength(8);
+	expect(new Set(bars).size).toBe(1);
+});
+
+test('a quota with no window is shown by its name', () => {
+	const report = capacityReport({
+		codex: {quotas: [{name: 'Credits', used: 0.12}]},
+	});
+	for (const width of [74, 42])
+		expect(
+			drawn(capacityOf(report), width).some(line => /credits .*12%/.test(line)),
+		).toBe(true);
+});
+
 test('a limit says its cause and end once, however many models it is on', () => {
 	const lines = drawn(capacityOf(REPORTS.limited));
 	expect(
@@ -77,7 +96,7 @@ test('a limit from a message shows the message, and what ends it without a reset
 		`  limited, no reset time, brigade tries again ${SESSION}: slow down`,
 	);
 	expect(limited({probe: 'sol-000009'})).toBe(
-		'  limited, sol-000009 is trying it: slow down',
+		'  limited, brigade run sol-000009 is trying it: slow down',
 	);
 });
 
@@ -87,7 +106,7 @@ test('a run is named by its space, or by its directory when no space holds it', 
 			runs: [
 				run({space: 'demo-1', startedIn: '/worktrees/demo-1'}),
 				run({id: 'neon-000002', state: 'waiting', space: 'main'}),
-				run({id: 'opus-000003', startedIn: '/elsewhere'}),
+				run({id: 'opus-000003', startedIn: '/home/me/elsewhere'}),
 				run({id: 'opus-000004'}),
 			],
 		}),
@@ -98,7 +117,7 @@ test('a run is named by its space, or by its directory when no space holds it', 
 	).toStrictEqual([
 		'sol-000001 codex running 4m demo-1',
 		'neon-000002 codex waiting 4m sous-chef',
-		'opus-000003 codex running 4m /elsewhere',
+		'opus-000003 codex running 4m ~/elsewhere',
 		'opus-000004 codex running 4m /brigade/worktrees/sol-000001',
 	]);
 });
@@ -128,6 +147,19 @@ test('lines fit a narrow view, where the bars go before the numbers', () => {
 					width,
 				);
 	}
+
+	// A phone's popup.
+	const phone = drawn(
+		capacityOf(REPORTS.free, {
+			runs: [run({cwd: `/home/${'x'.repeat(40)}/end`})],
+		}),
+		36,
+	);
+	expect(phone.find(line => line.includes('claude and gpt 7d'))).toEndWith(
+		`  0%  ${WEEK}`,
+	);
+	expect(phone.at(-1)).toEndWith('/end');
+	expect(Math.max(...phone.map(({length}) => length))).toBeLessThanOrEqual(36);
 
 	const narrow = drawn(capacityOf(REPORTS.free), 42);
 	expect(narrow.find(line => line.includes('claude and gpt 5h'))).toBe(

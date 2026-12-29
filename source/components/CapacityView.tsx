@@ -1,3 +1,4 @@
+import {homedir} from 'node:os';
 import {useKeyboard} from '@opentui/react';
 import {useCallback, useEffect, useState} from 'react';
 import {capacityViewLines} from '../brigade/capacity-view.ts';
@@ -38,6 +39,7 @@ export default function CapacityView({width, height, onClose}: Props) {
 								sousChefLaunch(config.current().config)
 									? SOUS_CHEF_NAME
 									: key,
+							home: homedir(),
 						}),
 			[inner, config],
 		),

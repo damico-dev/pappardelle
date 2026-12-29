@@ -73,11 +73,9 @@ function groupOfLimit(
 ): GroupName | null {
 	if (model === null) return null;
 	if (cause.kind === 'message') return {short: model, full: model};
-	const quota = quotas.find(
-		({name, windowMinutes}) =>
-			name === cause.name && windowMinutes === cause.windowMinutes,
-	);
-	// brigade leaves out the quota once its window has reset.
+	// The windows of one name cover the same models. brigade leaves out the
+	// one that is used up once it has reset.
+	const quota = quotas.find(({name}) => name === cause.name);
 	return quota && !quota.models ? null : groupName(cause.name);
 }
 

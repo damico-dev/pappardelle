@@ -11,6 +11,7 @@ import {
 import type {Capacity, PlacedRun} from './capacity-feed.ts';
 import type {CapacityText} from './capacity-rail.ts';
 import {
+	formatLifts,
 	formatShare,
 	formatSpan,
 	oneLine,
@@ -18,6 +19,7 @@ import {
 	table,
 	windowLabel,
 } from './format.ts';
+import {collapseHome} from '../expand-home.ts';
 import {OLD_READING_MS} from './limits.ts';
 import type {BrigadeAccount, Limit, Quota} from './port.ts';
 
@@ -29,6 +31,7 @@ type On = Extract<Capacity, {kind: 'on'}>;
 const WIDE = 60;
 const MAX_BAR = 20;
 const MIN_BAR = 6;
+const BEFORE_BAR = '  ';
 
 const BLANK: CapacityLine = [];
 
@@ -38,13 +41,25 @@ export function capacityViewLines(
 		width,
 		now,
 		spaceName,
+		home,
 	}: {
 		width: number;
 		now: number;
 		/** What the rail calls the space with this key. */
 		spaceName: (key: string) => string;
+		home: string;
 	},
 ): CapacityLine[] {
+	// Narrow, an account's rows need no room for the names of another's.
+	const shared =
+		width >= WIDE
+			? windowColumns(
+					(accounts ?? []).flatMap(account =>
+						windowRows(accountGroups(account), {width, now}),
+					),
+					width,
+				)
+			: undefined;
 	const said = (text: string, tone: CapacityText['tone'], indent = 0) =>
 		wrapped(text, tone, {indent, width});
 	const problemLines = [
@@ -63,7 +78,7 @@ export function capacityViewLines(
 				? [...said('Reading brigade…', 'dim'), BLANK]
 				: []
 			: accounts.flatMap(account => [
-					...accountLines(account, {width, now}),
+					...accountLines(account, {width, now, columns: shared}),
 					...refreshFailures
 						.filter(failure => failure.account === account.name)
 						.flatMap(({message}) =>
@@ -78,7 +93,7 @@ export function capacityViewLines(
 				? said('Reading…', 'dim', 2)
 				: runs.length === 0
 					? said('None going', 'dim', 2)
-					: runLines(runs, {width, now, spaceName})),
+					: runLines(runs, {width, now, spaceName, home})),
 	];
 }
 
@@ -86,9 +101,15 @@ type Drawn = {width: number; now: number};
 
 function accountLines(
 	account: BrigadeAccount,
-	{width, now}: Drawn,
+	{
+		width,
+		now,
+		columns,
+	}: Drawn & {columns: ReturnType<typeof windowColumns> | undefined},
 ): CapacityLine[] {
 	const groups = accountGroups(account);
+	const rows = windowRows(groups, {width, now});
+	const ownColumns = columns ?? windowColumns(rows, width);
 	const {quotasReadAt, serving} = account;
 	const room = roomText(account, groups, now);
 	const read: CapacityText | null =
@@ -109,7 +130,7 @@ function accountLines(
 					headLine(account.name, [room], width),
 					...(read ? [[{...read, text: `  ${read.text}`}]] : []),
 				]),
-		...windowLines(groups, {width, now}),
+		...rows.map(row => windowLine(row, ownColumns)),
 		...groups.flatMap(group =>
 			group.limits.flatMap(limit =>
 				wrapped(limitText(group, limit, now), 'limited', {indent: 2, width}),
@@ -162,43 +183,78 @@ function limitedUntil(limits: readonly Limit[], now: number): string {
 	return at === null ? 'limited' : `limited until ${shortReset(at, now)}`;
 }
 
-function windowLines(
+type WindowRow = {
+	quota: Quota;
+	/** What it counts: a group of models, or its own name when it has no window. */
+	of: string;
+	window: string;
+	reset: string;
+};
+
+const windowRows = (
 	groups: readonly AccountGroup[],
 	{width, now}: Drawn,
-): CapacityLine[] {
-	const named = groups.flatMap(group =>
-		group.quotas.map(quota => ({
-			quota,
-			group: group.models?.full ?? (width >= WIDE ? 'all models' : ''),
-			window: windowLabel(quota.windowMinutes) ?? '',
-			resets:
-				quota.resetsAt === null
-					? ''
-					: `  resets ${shortReset(quota.resetsAt, now)}`,
-		})),
+): WindowRow[] =>
+	groups.flatMap(({models, quotas}) =>
+		quotas.map(quota => {
+			const window = windowLabel(quota.windowMinutes);
+			return {
+				quota,
+				of:
+					models?.full ??
+					(window === undefined
+						? quota.name.toLowerCase()
+						: width >= WIDE
+							? 'all models'
+							: ''),
+				window: window ?? '',
+				reset: quota.resetsAt === null ? '' : shortReset(quota.resetsAt, now),
+			};
+		}),
 	);
+
+/** The widths that line up `rows`, and the bar's in what they leave of `width`. */
+function windowColumns(rows: readonly WindowRow[], width: number) {
 	const widest = (texts: string[]) =>
 		Math.max(0, ...texts.map(({length}) => length));
-	const groupWidth = widest(named.map(({group}) => group));
-	const windowWidth = widest(named.map(({window}) => window));
-	const resetWidth = widest(named.map(({resets}) => resets));
-	const indent = groupWidth > 0 ? 2 + groupWidth + 1 : 2;
-	const spare = width - indent - windowWidth - ' 100%'.length - resetWidth - 1;
-	const bar = spare >= MIN_BAR ? Math.min(MAX_BAR, spare) : 0;
-	return named.map(({quota, group, window, resets}) => {
-		const level = levelOf(quota);
-		const tone = level === 'free' ? 'plain' : level;
-		return [
-			{
-				text: `  ${groupWidth > 0 ? `${group.padEnd(groupWidth)} ` : ''}${window.padStart(windowWidth)}`,
-				tone: 'plain',
-			},
-			...(bar > 0 ? [{text: ' ' + barOf(quota, bar), tone} as const] : []),
-			{text: formatShare(quota.used).padStart(5), tone},
-			{text: resets, tone: 'dim'},
-		];
-	});
+	const nameWidth = widest(rows.map(row => row.of));
+	const windowWidth = widest(rows.map(({window}) => window));
+	const resetWidth = widest(rows.map(({reset}) => reset));
+	const indent = nameWidth > 0 ? 2 + nameWidth + 1 : 2;
+	const left = width - indent - windowWidth - ' 100%'.length - resetWidth;
+	const beforeReset = left >= '  resets '.length ? '  resets ' : '  ';
+	const spare = left - beforeReset.length - BEFORE_BAR.length;
+	return {
+		nameWidth,
+		windowWidth,
+		beforeReset,
+		barWidth: spare >= MIN_BAR ? Math.min(MAX_BAR, spare) : 0,
+	};
 }
+
+const windowLine = (
+	{quota, of, window, reset}: WindowRow,
+	{
+		nameWidth,
+		windowWidth,
+		beforeReset,
+		barWidth,
+	}: ReturnType<typeof windowColumns>,
+): CapacityLine => {
+	const level = levelOf(quota);
+	const tone = level === 'free' ? 'plain' : level;
+	return [
+		{
+			text: `  ${nameWidth > 0 ? `${of.padEnd(nameWidth)} ` : ''}${window.padStart(windowWidth)}`,
+			tone: 'plain',
+		},
+		...(barWidth > 0
+			? [{text: BEFORE_BAR + barOf(quota, barWidth), tone} as const]
+			: []),
+		{text: formatShare(quota.used).padStart(5), tone},
+		{text: reset && beforeReset + reset, tone: 'dim'},
+	];
+};
 
 /** Never empty for some use, nor full before the window is used up. */
 function barOf({used}: Quota, cells: number): string {
@@ -220,32 +276,18 @@ function limitText(
 		cause.kind === 'message'
 			? oneLine(cause.text)
 			: `the ${[windowLabel(cause.windowMinutes), 'window'].filter(Boolean).join(' ')} is used up`;
-	return `${models ? `${models.full} ` : ''}${endText(lifts, now)}: ${why}`;
-}
-
-function endText(lifts: Limit['lifts'], now: number): string {
-	switch (lifts.kind) {
-		case 'at': {
-			return `limited until ${shortReset(lifts.at, now)}`;
-		}
-
-		case 'retry': {
-			return `limited, no reset time, brigade tries again ${shortReset(lifts.at, now)}`;
-		}
-
-		case 'probe': {
-			return `limited, ${lifts.run} is trying it`;
-		}
-
-		case 'unknown': {
-			return "limited, with an end Pappardelle doesn't know";
-		}
-	}
+	const ends = formatLifts(lifts, at => shortReset(at, now));
+	return `${models ? `${models.full} ` : ''}limited${lifts.kind === 'at' ? '' : ','} ${ends}: ${why}`;
 }
 
 function runLines(
 	runs: readonly PlacedRun[],
-	{width, now, spaceName}: Drawn & {spaceName: (key: string) => string},
+	{
+		width,
+		now,
+		spaceName,
+		home,
+	}: Drawn & {spaceName: (key: string) => string; home: string},
 ): CapacityLine[] {
 	const about = table(
 		runs.map(({id, account, state, startedAt}) => [
@@ -258,7 +300,7 @@ function runLines(
 	const aboutWidth = Math.max(...about.map(({length}) => length));
 	const placeOf = ({space, startedIn, cwd}: PlacedRun): CapacityText =>
 		space === null
-			? {text: startedIn ?? cwd, tone: 'dim'}
+			? {text: collapseHome(startedIn ?? cwd, home), tone: 'dim'}
 			: {text: spaceName(space), tone: 'plain'};
 	const isOneLine = runs.every(
 		run => 2 + aboutWidth + 2 + placeOf(run).text.length <= width,
@@ -273,7 +315,7 @@ function runLines(
 				]
 			: [
 					[{text: `  ${about[index]!}`, tone: 'plain'}] as CapacityLine,
-					[{text: '    ', tone: 'plain'}, placeOf(run)] as CapacityLine,
+					...wrapped(placeOf(run).text, placeOf(run).tone, {indent: 4, width}),
 				],
 	);
 }

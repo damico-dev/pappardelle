@@ -15,7 +15,6 @@ import {
 	FEED_READ_EVERY_MS,
 	FEED_REFRESH_EVERY_MS,
 	FEED_RUNS_EVERY_MS,
-	READ_TIMEOUT_MS,
 	REFRESH_TIMEOUT_MS,
 } from './limits.ts';
 import type {BrigadeLookup} from './lookup.ts';
@@ -73,6 +72,8 @@ const systemClock: Clock = {
 	now: () => Date.now(),
 	repeat(ms, run) {
 		const timer = setInterval(run, ms);
+		// A TUI that fails to start ends once nothing else holds it.
+		timer.unref();
 		return () => {
 			clearInterval(timer);
 		};
@@ -93,6 +94,7 @@ const NOTHING_READ: Extract<Capacity, {kind: 'on'}> = {
 /** One stretch of brigade being on. Ended, nothing it still waits for is taken. */
 type Session = {
 	abort: AbortController;
+	stopReading: () => void;
 	reading?: Promise<void>;
 	refreshing?: Promise<void>;
 	readingRuns: boolean;
@@ -108,16 +110,12 @@ export function openCapacityFeed(
 		env = process.env,
 		spaceAt = async () => null,
 		clock = systemClock,
-		readTimeoutMs = READ_TIMEOUT_MS,
-		refreshTimeoutMs = REFRESH_TIMEOUT_MS,
 	}: {
 		stampFile?: string;
 		env?: NodeJS.ProcessEnv;
 		/** The key of the open space whose worktree holds a directory. */
 		spaceAt?: (directory: string) => Promise<string | null>;
 		clock?: Clock;
-		readTimeoutMs?: number;
-		refreshTimeoutMs?: number;
 	} = {},
 ): CapacityFeed {
 	const listeners = new Set<() => void>();
@@ -130,8 +128,6 @@ export function openCapacityFeed(
 	// What fails is said by the feed, once, and not at every read.
 	const brigade = () =>
 		openBrigade(config.current(), env, {
-			readTimeoutMs,
-			refreshTimeoutMs,
 			onUnreadable() {},
 		});
 
@@ -187,6 +183,8 @@ export function openCapacityFeed(
 		if (signal.aborted || capacity.kind === 'off') return;
 		const read = taken('accounts', outcome);
 		if (!read) return;
+		if (oldestReading(read.accounts) > oldestReading(capacity.accounts ?? []))
+			setProblem('refresh', undefined);
 		update({
 			accounts: read.accounts,
 			refreshFailures: capacity.refreshFailures.filter(({account}) => {
@@ -238,13 +236,15 @@ export function openCapacityFeed(
 		}
 
 		if (!locked.value) {
-			setProblem('refresh', undefined);
-			await read(from);
+			// The timer has just read what there is.
+			if (waitMs > 0) await read(from);
 			return;
 		}
 
 		const refreshed = taken('refresh', locked.value);
-		if (refreshed) update(refreshed);
+		if (!refreshed) return;
+		setProblem('accounts', undefined);
+		update(refreshed);
 	};
 
 	const startRefresh = async (
@@ -265,12 +265,8 @@ export function openCapacityFeed(
 	const isDue = (): boolean => {
 		if (capacity.kind === 'off' || !capacity.accounts) return false;
 		if (capacity.problems.accounts !== undefined) return false;
-		const readAt = capacity.accounts.flatMap(({quotasReadAt}) =>
-			quotasReadAt === null ? [] : [quotasReadAt],
-		);
 		return (
-			readAt.length === 0 ||
-			clock.now() - Math.min(...readAt) >= FEED_REFRESH_EVERY_MS
+			clock.now() - oldestReading(capacity.accounts) >= FEED_REFRESH_EVERY_MS
 		);
 	};
 
@@ -311,6 +307,7 @@ export function openCapacityFeed(
 
 	const end = () => {
 		session?.abort.abort();
+		session?.stopReading();
 		session = undefined;
 		capacity = OFF;
 	};
@@ -324,7 +321,13 @@ export function openCapacityFeed(
 		const isOn = roster.kind !== 'off';
 		if (isOn === (session !== undefined)) return;
 		if (isOn) {
-			session = {abort: new AbortController(), readingRuns: false};
+			session = {
+				abort: new AbortController(),
+				stopReading: clock.repeat(FEED_READ_EVERY_MS, () => {
+					void tick();
+				}),
+				readingRuns: false,
+			};
 			capacity = NOTHING_READ;
 			void tick();
 			void readRuns();
@@ -334,15 +337,7 @@ export function openCapacityFeed(
 		}
 	};
 
-	const stops = [
-		config.observe(follow),
-		clock.repeat(FEED_READ_EVERY_MS, () => {
-			void tick();
-		}),
-		clock.repeat(FEED_RUNS_EVERY_MS, () => {
-			void readRuns();
-		}),
-	];
+	const stopFollowing = config.observe(follow);
 	follow();
 
 	return {
@@ -357,7 +352,11 @@ export function openCapacityFeed(
 		followRuns() {
 			runsFollowers++;
 			void readRuns();
+			const stopReading = clock.repeat(FEED_RUNS_EVERY_MS, () => {
+				void readRuns();
+			});
 			return () => {
+				stopReading();
 				runsFollowers--;
 				if (runsFollowers === 0) update({runs: null});
 			};
@@ -370,13 +369,21 @@ export function openCapacityFeed(
 			// Else it could put what was there before the refresh back.
 			await from.reading;
 			// Another TUI may be at a refresh, which takes this long at most.
-			await startRefresh(from, {since, waitMs: refreshTimeoutMs});
+			await startRefresh(from, {since, waitMs: REFRESH_TIMEOUT_MS});
 		},
 		close() {
 			end();
-			for (const stop of stops) stop();
+			stopFollowing();
 		},
 	};
+}
+
+/** When the quotas read longest ago were read; 0 when none were. */
+function oldestReading(accounts: readonly BrigadeAccount[]): number {
+	const readAt = accounts.flatMap(({quotasReadAt}) =>
+		quotasReadAt === null ? [] : [quotasReadAt],
+	);
+	return readAt.length === 0 ? 0 : Math.min(...readAt);
 }
 
 /** When the last refresh ended; 0 when there was none, or the file can't be read. */

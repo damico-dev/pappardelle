@@ -66,8 +66,6 @@ async function openFeed(
 		stampFile?: string;
 		on?: boolean;
 		spaceAt?: (directory: string) => Promise<string | null>;
-		readTimeoutMs?: number;
-		refreshTimeoutMs?: number;
 	} = {},
 ) {
 	const source = memoryConfigSource(on ? filesOf(fake) : SWITCHED_OFF);
@@ -170,6 +168,15 @@ test('a read that fails keeps the last reading and says why, until one does well
 	await until(() => on(feed.current()).problems.accounts === undefined);
 });
 
+test('a refresh that does well ends what an earlier read failed on', async () => {
+	const fake = fakeBrigade({body: 'echo broken >&2; exit 1'});
+	const {feed} = await openFeed(fake);
+	await until(() => on(feed.current()).problems.accounts !== undefined);
+	fakeBrigadeIn(fake.bin);
+	await feed.refresh();
+	expect(on(feed.current()).problems).toStrictEqual({});
+});
+
 test('quotas are refreshed once they are 10 minutes old, and an account that stays old is not asked again for another 10', async () => {
 	const fake = fakeBrigade();
 	const opened = await openFeed(fake);
@@ -200,9 +207,12 @@ cat "$(dirname "$0")/brigade-$1.json"`,
 	});
 	const first = await openFeed(fake);
 	const second = await openFeed(fake, {stampFile: first.stampFile});
+	const feeds = [first, second];
+	await Promise.all(feeds.map(async opened => untilRead(opened)));
 	await until(() => fs.existsSync(first.stampFile));
-	for (const {clock} of [first, second]) clock.pass(FEED_READ_EVERY_MS);
-	await until(() => reads(fake) >= 4);
+	await until(() => feeds.every(({feed}) => !on(feed.current()).refreshing));
+	for (const {clock} of feeds) clock.pass(FEED_READ_EVERY_MS);
+	await until(() => reads(fake) === 4);
 	await Bun.sleep(100);
 	expect(refreshes(fake)).toBe(1);
 });
@@ -263,6 +273,30 @@ await withFileLock(process.argv[1], async () => { console.log('held'); await Bun
 		},
 		count => count === 1,
 	);
+});
+
+test('a refresh that failed is said until the quotas are read again', async () => {
+	const report = (at: number) => ({
+		capacity: reportReadAt(at),
+		body: `[ "$2" = --refresh ] && { echo 'no network' >&2; exit 1; }
+cat "$(dirname "$0")/brigade-$1.json"`,
+	});
+	const fake = fakeBrigade(report(READ_AT - 3600));
+	const opened = await openFeed(fake);
+	const {feed, clock} = opened;
+	const problem = () => on(feed.current()).problems.refresh;
+	await until(() => problem() !== undefined);
+	expect(problem()).toContain('no network');
+
+	clock.pass(FEED_READ_EVERY_MS);
+	await until(() => reads(fake) === 2);
+	await Bun.sleep(50);
+	expect(problem()).toContain('no network');
+	expect(reads(fake)).toBe(2);
+
+	fakeBrigadeIn(fake.bin, report(READ_AT));
+	clock.pass(FEED_READ_EVERY_MS);
+	await until(() => problem() === undefined);
 });
 
 test('what a refresh could not read is kept until the account is read', async () => {

@@ -300,7 +300,7 @@ try {
 
 	await mount({body: 'echo "brigade: bad roster" >&2; exit 1'});
 	await shows('a brigade that fails is said in the box', frame =>
-		frame.includes("can't be read, see b"),
+		frame.includes("can't be read"),
 	);
 	await press('b');
 	await shows('and the view says why', frame => frame.includes('bad roster'));
