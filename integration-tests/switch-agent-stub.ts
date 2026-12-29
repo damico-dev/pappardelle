@@ -133,7 +133,15 @@ function pappardelle(...words: string[]): {ok: boolean; text: string} {
 	const ran = spawnSync(
 		process.execPath,
 		[path.join(repoRoot, 'source/cli.tsx'), ...words],
-		{encoding: 'utf8'},
+		{
+			encoding: 'utf8',
+			env:
+				cli === 'codex'
+					? // Codex runs commands in its daemon, with the environment of
+						// whichever agent started that: main's here.
+						{...process.env, PAPPARDELLE_SPACE: undefined}
+					: process.env,
+		},
 	);
 	return {ok: ran.status === 0, text: ran.stdout + ran.stderr};
 }

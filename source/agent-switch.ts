@@ -26,7 +26,7 @@ export type SwitchOutcome =
 	| {kind: 'stopped'; reason: string};
 
 export type SwitchPhase =
-	/** Everything before the new agent starts: the old one is read and ended. */
+	/** The old agent is read and ended, or a new one that was given up on is. */
 	| 'ending'
 	/** The old agent has ended, and the new one is being started. */
 	| 'starting'
@@ -42,7 +42,6 @@ export type AgentSwitch = {
 		cli: HandoffCli;
 		/** The conversation it left, or null when its hook recorded none. */
 		sessionId: string | null;
-		transcript: string | null;
 	};
 	to: {agentProfile: string; cli: HandoffCli};
 	/** The space that asked for it, or null for the chef. */
@@ -50,6 +49,8 @@ export type AgentSwitch = {
 	note: string | null;
 	/** Whether the old agent may be ended in the middle of a turn. */
 	interrupt: boolean;
+	/** Whether it opens a closed space, so no agent ran before it. */
+	reopen: boolean;
 	/** When it was asked for, then when the old agent's part of the work ended. */
 	startedAt: string;
 	/** The process that carries it out, or null until it runs. */
@@ -70,6 +71,8 @@ export interface AgentSwitchDao {
 	get(id: string): AgentSwitch | null;
 	/** The space's switch that is under way: its runner lives, or is starting. */
 	underWay(key: string): Promise<AgentSwitch | null>;
+	/** The space's switch whose runner died before it was over. */
+	cutOff(key: string): Promise<AgentSwitch | null>;
 	/** Every switch of the space, oldest first. */
 	list(key: string): AgentSwitch[];
 	update(
@@ -86,7 +89,10 @@ export interface AgentSwitchDao {
 	recordRead(id: string, part: string, page: number): Promise<void>;
 	/** The pages of a part that were read, counted from 1. */
 	reads(id: string, part: string): ReadonlySet<number>;
-	accept(id: string, takeUp: TakeUp): Promise<void>;
+	/** False once the agent was given up on: another may have the handoff by now. */
+	accept(id: string, takeUp: TakeUp): Promise<boolean>;
+	/** Marks the new agent as given up on, unless it has taken the handoff up. */
+	giveUp(id: string): Promise<boolean>;
 }
 
 /** The CLI a profile runs, or null for one a handoff can't be made for. */
@@ -185,21 +191,14 @@ export function startAttempts(
 		: [{kind: 'new'}];
 }
 
-export type TakeUpTimes = {
+export const TAKE_UP_TIMES = {
 	/** How long the new agent has to show up in its terminal. */
-	launchMs: number;
-	/** Idle for this long, it is reminded once, and then given up on. */
-	idleMs: number;
-	/** On a screen it can't get past, such as a login, for this long. */
-	stuckMs: number;
-	/** The longest it may work before it takes the handoff up. */
-	workMs: number;
-};
-
-export const TAKE_UP_TIMES: TakeUpTimes = {
 	launchMs: 30_000,
+	/** Idle for this long, it is reminded once, and then given up on. */
 	idleMs: 30_000,
+	/** On a screen it can't get past, such as a login, for this long. */
 	stuckMs: 90_000,
+	/** The longest it may work before it takes the handoff up. */
 	workMs: 15 * 60_000,
 };
 
@@ -227,13 +226,10 @@ export type TakeUpVerdict =
  * What to make of the new agent now. Only its own record says that it took the
  * handoff up; its screen is read to notice that it never will.
  */
-export function judgeTakeUp(
-	seen: TakeUpSeen,
-	times: TakeUpTimes = TAKE_UP_TIMES,
-): TakeUpVerdict {
+export function judgeTakeUp(seen: TakeUpSeen): TakeUpVerdict {
 	const givenUp = (reason: string) => ({kind: 'given-up', reason}) as const;
 	if (seen.accepted) return {kind: 'taken-up'};
-	if (seen.activeMs >= times.workMs)
+	if (seen.activeMs >= TAKE_UP_TIMES.workMs)
 		return givenUp('it did not take the handoff up in time');
 	switch (seen.state) {
 		case null:
@@ -250,14 +246,14 @@ export function judgeTakeUp(
 		case 'exited':
 		case 'no_session': {
 			if (seen.ran) return givenUp('it ended before it took the handoff up');
-			return seen.sinceStartMs < times.launchMs
+			return seen.sinceStartMs < TAKE_UP_TIMES.launchMs
 				? {kind: 'wait'}
 				: givenUp('it did not start');
 		}
 
 		case 'idle':
 		case 'draft': {
-			if (seen.inStateMs < times.idleMs) return {kind: 'wait'};
+			if (seen.inStateMs < TAKE_UP_TIMES.idleMs) return {kind: 'wait'};
 			return seen.reminded
 				? givenUp('it stopped without taking the handoff up')
 				: {kind: 'remind'};
@@ -266,7 +262,7 @@ export function judgeTakeUp(
 		case 'auth':
 		case 'dialog':
 		case 'usage_limit': {
-			if (seen.inStateMs < times.stuckMs) return {kind: 'wait'};
+			if (seen.inStateMs < TAKE_UP_TIMES.stuckMs) return {kind: 'wait'};
 			return givenUp(
 				{
 					auth: 'it asks for a login',

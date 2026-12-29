@@ -313,6 +313,28 @@ function progressBlock(facts: HandoffFacts): Block {
 	);
 }
 
+function taskBlock(facts: HandoffFacts): Block {
+	const {key, issue, covers} = facts;
+	if (issue)
+		return block(
+			'The task',
+			`**${key}: ${issue.title}**${issue.status ? ` (${issue.status})` : ''}${issue.url ? `\n${issue.url}` : ''}`,
+			covers === 'full' && issue.description ? quoted(issue.description) : null,
+		);
+	if (covers !== 'full')
+		return block(
+			'The task',
+			'No issue could be read. The task is still the one you had.',
+		);
+	const opening = events(facts).find(event => event.kind === 'told');
+	return block(
+		'The task',
+		opening?.kind === 'told'
+			? `No issue could be read, so the task is what the space was opened with:\n${quoted(opening.text)}`
+			: 'No issue could be read, and nothing was said in the space yet. Ask what the task is.',
+	);
+}
+
 function workBlock({git, prs, branch}: HandoffFacts): Block {
 	return block(
 		'What is already done',
@@ -439,7 +461,7 @@ function introduction(facts: HandoffFacts): string {
 
 /** The handoff itself, in Markdown. */
 export function renderHandoff(facts: HandoffFacts): string {
-	const {key, issue, covers, note} = facts;
+	const {key, covers, note} = facts;
 	const blocks: Block[] =
 		covers === 'pending'
 			? [
@@ -451,15 +473,7 @@ export function renderHandoff(facts: HandoffFacts): string {
 						: null,
 				]
 			: [
-					block(
-						'The task',
-						issue
-							? `**${key}: ${issue.title}**${issue.status ? ` (${issue.status})` : ''}${issue.url ? `\n${issue.url}` : ''}`
-							: null,
-						issue && covers === 'full' && issue.description
-							? quoted(issue.description)
-							: null,
-					),
+					taskBlock(facts),
 					roleBlock(facts),
 					stoppedBlock(facts),
 					block('Added by whoever asked for the switch', note && quoted(note)),

@@ -357,6 +357,7 @@ const MIGRATIONS: string[] = [
 		requested_by TEXT,
 		note TEXT,
 		interrupt INTEGER NOT NULL,
+		reopen INTEGER NOT NULL,
 		started_at TEXT NOT NULL,
 		runner TEXT,
 		phase TEXT NOT NULL,

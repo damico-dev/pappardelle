@@ -27,6 +27,7 @@ type SwitchRow = {
 	requested_by: string | null;
 	note: string | null;
 	interrupt: number;
+	reopen: number;
 	started_at: string;
 	runner: string | null;
 	phase: string;
@@ -42,6 +43,7 @@ const parsed = (row: SwitchRow): AgentSwitch => ({
 	requestedBy: row.requested_by,
 	note: row.note,
 	interrupt: row.interrupt === 1,
+	reopen: row.reopen === 1,
 	startedAt: row.started_at,
 	runner: JSON.parse(row.runner ?? 'null') as AgentSwitch['runner'],
 	phase: row.phase as SwitchPhase,
@@ -91,8 +93,8 @@ export class SqliteAgentSwitchDao implements AgentSwitchDao {
 				.db.query(
 					`INSERT INTO agent_switches (
 						repo, id, key, from_side, to_side, requested_by, note, interrupt,
-						started_at, phase
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+						reopen, started_at, phase
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				)
 				.run(
 					this.repo,
@@ -103,6 +105,7 @@ export class SqliteAgentSwitchDao implements AgentSwitchDao {
 					request.requestedBy,
 					request.note,
 					request.interrupt ? 1 : 0,
+					request.reopen ? 1 : 0,
 					request.startedAt,
 					request.phase,
 				);
@@ -123,10 +126,11 @@ export class SqliteAgentSwitchDao implements AgentSwitchDao {
 	}
 
 	async underWay(key: string): Promise<AgentSwitch | null> {
-		const open = this.reading.or(null, () => this.open(key));
-		return open && (await runnerLives(open, this.clock().getTime()))
-			? open
-			: null;
+		return this.unfinished(key, true);
+	}
+
+	async cutOff(key: string): Promise<AgentSwitch | null> {
+		return this.unfinished(key, false);
 	}
 
 	list(key: string): AgentSwitch[] {
@@ -237,10 +241,31 @@ export class SqliteAgentSwitchDao implements AgentSwitchDao {
 		);
 	}
 
-	async accept(id: string, takeUp: TakeUp): Promise<void> {
-		await this.openDb().write(() => {
+	async accept(id: string, takeUp: TakeUp): Promise<boolean> {
+		return this.openDb().write(() => {
+			const phase = this.get(id)?.phase;
+			if (phase !== 'starting' && phase !== 'awaiting') return false;
 			this.set(id, 'take_up', JSON.stringify(takeUp));
+			return true;
 		});
+	}
+
+	async giveUp(id: string): Promise<boolean> {
+		return this.openDb().write(() => {
+			if (this.get(id)?.takeUp) return false;
+			this.set(id, 'phase', 'ending');
+			return true;
+		});
+	}
+
+	private async unfinished(
+		key: string,
+		live: boolean,
+	): Promise<AgentSwitch | null> {
+		const open = this.reading.or(null, () => this.open(key));
+		return open && (await runnerLives(open, this.clock().getTime())) === live
+			? open
+			: null;
 	}
 
 	private open(key: string): AgentSwitch | null {

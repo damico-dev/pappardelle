@@ -77,8 +77,14 @@ export type SpaceEntry = {
 	tmuxSession: string | null;
 	/** The space it was opened under, while that space is open. */
 	parent: string | null;
-	/** The agent switch under way. Absent when there is none. */
-	switching?: {id: string; from: string; to: string};
+	/** The agent switch that is not over. Absent when there is none. */
+	switching?: {
+		id: string;
+		from: string;
+		to: string;
+		/** The process that carried it out is gone, so nothing finishes it. */
+		cutOff?: true;
+	};
 	title: string | null;
 	prUrl: string | null;
 	git: GitSummary | null;
@@ -103,7 +109,7 @@ export interface SpacesDeps {
 	repoName: string;
 	registry: Pick<SpaceRegistryDao, 'openSpaces' | 'protectedSpaces' | 'phase'>;
 	spaceParents: Pick<SpaceParentDao, 'list'>;
-	agentSwitches: Pick<AgentSwitchDao, 'underWay'>;
+	agentSwitches: Pick<AgentSwitchDao, 'underWay' | 'cutOff'>;
 	spaceIdentities: Pick<SpaceIdentityDao, 'get'>;
 	claudeStatus: Pick<ClaudeStatusDao, 'readableKey' | 'readState'>;
 	runtime: Pick<TerminalRuntime, 'agents'>;
@@ -484,12 +490,14 @@ export async function gatherSpaces(deps: SpacesDeps): Promise<SpacesReport> {
 				deps.tmuxDetails?.sessions({repo: repoName, key: name})?.agentSession ??
 				null;
 			entry.parent = parentOf(stations, name);
-			const moving = await deps.agentSwitches.underWay(name);
+			const underWay = await deps.agentSwitches.underWay(name);
+			const moving = underWay ?? (await deps.agentSwitches.cutOff(name));
 			if (moving)
 				entry.switching = {
 					id: moving.id,
 					from: moving.from.agentProfile,
 					to: moving.to.agentProfile,
+					...(underWay ? {} : {cutOff: true}),
 				};
 			entry.prUrl = prUrl;
 			// A child's branch started from its parent's, so against the default
@@ -648,7 +656,7 @@ export function formatSpaces(report: SpacesReport): string {
 			(typeof recap['customTitle'] === 'string' ? recap['customTitle'] : '');
 		const flags = [
 			space.switching
-				? `[moving from ${space.switching.from} to ${space.switching.to}]`
+				? `[${space.switching.cutOff ? 'its move was cut off, ' : 'moving '}from ${space.switching.from} to ${space.switching.to}]`
 				: '',
 			space.git && space.git.ahead > 0 ? `+${space.git.ahead} commits` : '',
 			space.git && space.git.untracked > 0

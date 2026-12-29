@@ -37,7 +37,7 @@ import {
 	readConversation,
 	saveHandoff,
 	transcriptOf,
-	uncommittedPatch,
+	worktreeMark,
 	type CliHome,
 	type SpaceFacts,
 } from './handoff-facts.ts';
@@ -73,8 +73,8 @@ import {
 	type Caller,
 	type Stations,
 } from './station.ts';
-import {readProcess} from './subprocess.ts';
 import {describeJob, formatPrompt} from './supervise-format.ts';
+import {pathSegment} from './program-status-monitor.ts';
 import {DEFAULT_REPO_STATE_ROOT} from './tui-marker.ts';
 import {getWorktreePath} from './tmux.ts';
 
@@ -105,8 +105,8 @@ export type SwitchCommandDeps = {
 	backend(): Promise<TerminalBackend>;
 	isPartnerAgent(key: string): Promise<boolean>;
 	readState(key: string): Promise<AgentStateRead>;
-	/** Starts the process that carries the switch out. */
-	spawnRunner(id: string): void;
+	/** Starts the process that carries the switch out, or says why it can't. */
+	spawnRunner(id: string): string | null;
 	removeTimer(job: Job): Promise<void>;
 	stateRoot?: string;
 	now(): Date;
@@ -269,19 +269,12 @@ export async function requestSwitch(
 	const begun = await daos.agentSwitches.begin({
 		id,
 		key,
-		from: {
-			agentProfile: from,
-			cli: fromCli!,
-			sessionId,
-			transcript:
-				sessionId === null
-					? null
-					: await transcriptOf(cliHome(fromCli!, old, worktree), sessionId),
-		},
+		from: {agentProfile: from, cli: fromCli!, sessionId},
 		to: {agentProfile, cli: toCli!},
 		requestedBy: caller.kind === 'space' ? caller.key : null,
 		note,
 		interrupt,
+		reopen,
 		startedAt: deps.now().toISOString(),
 		runner: null,
 		phase: 'ending',
@@ -293,8 +286,11 @@ export async function requestSwitch(
 			kind: 'refused',
 			reason: `${key} is already being switched (${begun.id})`,
 		};
-	deps.spawnRunner(id);
-	return {kind: 'started', id};
+	const problem = deps.spawnRunner(id);
+	if (problem === null) return {kind: 'started', id};
+	const reason = `its process could not be started (${problem})`;
+	await daos.agentSwitches.finish(id, {kind: 'nothing-changed', reason});
+	return refused(reason);
 }
 
 /** Follows a switch until it is over, or until the new agent runs. */
@@ -338,7 +334,7 @@ function handoffDir(deps: SwitchCommandDeps, key: string, id = ''): string {
 		deps.stateRoot ?? DEFAULT_REPO_STATE_ROOT,
 		deps.repo,
 		'handoffs',
-		key,
+		pathSegment(key),
 		id,
 	);
 }
@@ -485,12 +481,7 @@ async function runDeps(
 		return outcome;
 	};
 
-	const markWorktree = async () => {
-		const head = await readProcess('git', ['rev-parse', 'HEAD'], {
-			cwd: worktree,
-		});
-		return `${head.trim()} ${Bun.hash(await uncommittedPatch(worktree))}`;
-	};
+	const markWorktree = async () => worktreeMark(worktree);
 
 	const spaceFacts = async (
 		old: OldAgent,
@@ -505,7 +496,10 @@ async function runDeps(
 			key,
 			worktree,
 			from: row.from,
-			to: {...row.to, skillPrefix: row.to.cli === 'codex' ? '$' : '/'},
+			to: {
+				...row.to,
+				skillPrefix: profileOf(row.to.agentProfile, row.to.cli).skillPrefix,
+			},
 			covers: ({copy: 'pending', resume: 'since', new: 'full'} as const)[
 				attempt.kind
 			],
@@ -629,7 +623,8 @@ async function runDeps(
 				}
 
 				case 'unavailable': {
-					return {kind: 'failed', reason: thread.reason};
+					const {reason, queued} = thread;
+					return {kind: 'failed', reason, queued};
 				}
 			}
 		},
@@ -664,6 +659,15 @@ async function runDeps(
 					`Could not remind ${key} of its handoff: ${typeof sent === 'string' ? sent : sent.reason}`,
 				);
 		},
+		// Their limit was the old agent's. Kept until now, since a switch that
+		// goes back still needs them.
+		async takenUp() {
+			for (const job of daos.schedules.list())
+				if (job.key === key && job.kind === 'after_limit') {
+					await daos.schedules.delete(job.id);
+					await deps.removeTimer(job);
+				}
+		},
 	};
 }
 
@@ -672,7 +676,7 @@ export async function carryOutSwitch(
 	id: string,
 	deps: SwitchCommandDeps,
 ): Promise<{row: AgentSwitch; text: string}> {
-	const {agentSwitches, schedules} = deps.daos;
+	const {agentSwitches} = deps.daos;
 	const row = agentSwitches.get(id);
 	if (!row) throw new Error(`No agent switch ${id}`);
 	await agentSwitches.update(id, {
@@ -694,15 +698,6 @@ export async function carryOutSwitch(
 		await agentSwitches.finish(id, outcome);
 	}
 
-	// Its limit was the old agent's. Kept until now, since a switch that went
-	// back still needs them.
-	if (outcome.kind === 'taken-up')
-		for (const job of schedules.list())
-			if (job.key === row.key && job.kind === 'after_limit') {
-				await schedules.delete(job.id);
-				await deps.removeTimer(job);
-			}
-
 	log.info(`Agent switch ${id}: ${describeOutcome(row, outcome)}`);
 	return {row: {...row, outcome}, text: describeOutcome(row, outcome)};
 }
@@ -711,13 +706,14 @@ type HandoffAnswer =
 	| {kind: 'ok'; text: string}
 	| {kind: 'refused'; reason: string};
 
-/** The switch whose handoff the space's agent may read: the one under way, else the last one that held. */
+/** The switch whose handoff the space's agent may read: the unfinished one, else the last one that held. */
 async function handoffOf(
 	key: string,
 	{agentSwitches}: SwitchCommandDeps['daos'],
 ): Promise<AgentSwitch | null> {
 	return (
 		(await agentSwitches.underWay(key)) ??
+		(await agentSwitches.cutOff(key)) ??
 		agentSwitches
 			.list(key)
 			.findLast(
@@ -769,22 +765,26 @@ export async function acceptHandoff(
 ): Promise<HandoffAnswer> {
 	const {agentSwitches, spaceIdentities} = deps.daos;
 	const refused = (reason: string) => ({kind: 'refused', reason}) as const;
-	const row = await agentSwitches.underWay(key);
-	if (row?.phase !== 'awaiting' && row?.phase !== 'starting')
-		return refused(`${key} has no handoff waiting to be taken up`);
+	const underWay = await agentSwitches.underWay(key);
+	const row = underWay ?? (await agentSwitches.cutOff(key));
+	const none = refused(`${key} has no handoff waiting to be taken up`);
+	if (row === null) return none;
 	const dir = handoffDir(deps, key, row.id);
 	const pages = await handoffPages(dir, 'handoff');
+	if (pages === null) return refused("The handoff can't be read");
 	const read = agentSwitches.reads(row.id, 'handoff');
-	const unread = (pages ?? []).flatMap((_, index) =>
+	const unread = pages.flatMap((_, index) =>
 		read.has(index + 1) ? [] : [index + 1],
 	);
 	if (unread.length > 0)
 		return refused(
-			`Read the whole handoff first. Not read yet: page ${unread.join(', ')} of ${pages!.length}`,
+			`Read the whole handoff first. Not read yet: page ${unread.join(', ')} of ${pages.length}`,
 		);
 	const worktree = await getWorktreePath(spaceIdentities, key);
 	const lost = worktree === null ? [] : await lostFiles(dir, worktree);
-	await agentSwitches.accept(row.id, takeUp);
+	if (!(await agentSwitches.accept(row.id, takeUp))) return none;
+	// Nothing waits for it any more, so this is what settles the switch.
+	if (underWay === null) await agentSwitches.finish(row.id, {kind: 'taken-up'});
 	return {
 		kind: 'ok',
 		text:

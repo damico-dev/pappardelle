@@ -24,7 +24,12 @@ import {reportToRules, sousChefContact} from './companion-rules.ts';
 import {runGit} from './open-space-command.ts';
 import type {IssueTrackerProvider} from './providers/types.ts';
 import {resolveBase} from './spaces-command.ts';
-import type {Checkout} from './space-target.ts';
+import {
+	callerSpace,
+	dropOthersEnv,
+	readCheckout,
+	type Checkout,
+} from './space-target.ts';
 import type {ConfigRepository} from './config-repository.ts';
 import {isAgyCommand, isCodexCommand} from './config-launch-flags.ts';
 import {profileSideCommand, sideCommandSpawn} from './side-command.ts';
@@ -48,6 +53,7 @@ import {
 	runProcess,
 	runProcessSync,
 	startDetached,
+	processFailure,
 	succeeded,
 } from './subprocess.ts';
 import {rearmMissingTimers, type ScheduleDao} from './schedule.ts';
@@ -481,6 +487,24 @@ export async function defaultSuperviseDeps(
 		const profile = getSpaceAgentProfile(config, key, spaceState.read(key));
 		return partner.kind === 'held' ? launchedPartnerProfile(profile) : profile;
 	};
+	/**
+	 * This process's environment without the homes that the profile of the agent
+	 * it runs in sets: they are not where another profile keeps its files.
+	 */
+	const withoutOwnHomes = (): NodeJS.ProcessEnv => {
+		const caller = callerFromEnv(process.env);
+		const config = lastGood();
+		if (caller.kind !== 'space' || config === null) return process.env;
+		const profile = profileOf(config, caller.key);
+		const own = (profileSideCommand(profile) ?? profile).env ?? {};
+		const homes = new Set(['HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME']);
+		return Object.fromEntries(
+			Object.entries(process.env).filter(
+				([name]) => !(homes.has(name) && Object.hasOwn(own, name)),
+			),
+		);
+	};
+
 	const sousChefMode = () => lastGood()?.sous_chef?.enabled === true;
 	const besideOpencodePartner = (config: PappardelleConfig) => {
 		const stations = stationsOrWarn();
@@ -640,6 +664,16 @@ export async function defaultSuperviseDeps(
 				leaseMs: answerLockLeaseMs(runtime.sendLeaseMs),
 			}),
 		caller: callerFromEnv(process.env),
+		async here() {
+			const from = {
+				env: {...process.env},
+				cwd: process.cwd(),
+				checkout: readCheckout({}),
+				identities: () => spaceIdentities,
+			};
+			await dropOthersEnv(from);
+			return callerSpace(from);
+		},
 		moves: () => ({
 			daos: {registry, spaceIdentities, spaceState, spaceParents},
 			tracker,
@@ -677,11 +711,12 @@ export async function defaultSuperviseDeps(
 					prompts: await promptsOf(key),
 				}),
 			spawnRunner(id) {
-				startDetached(
+				const started = startDetached(
 					process.execPath,
 					[...selfLaunchArgs(), 'switch-agent', '--run', id],
-					{env: {...process.env, ...runtime.detachedEnv()}},
+					{env: {...withoutOwnHomes(), ...runtime.detachedEnv()}},
 				);
+				return started.kind === 'started' ? null : processFailure(started);
 			},
 			removeTimer: async job => timerBackend(backend, checkout).remove(job),
 			now,

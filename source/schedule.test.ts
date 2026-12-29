@@ -67,7 +67,8 @@ function harness(
 	state: TestState,
 	states: AgentStateReport[],
 	sendOutcome: SendOutcome = 'sent',
-	switching = false,
+	/** Whether a switch is under way, each time it is asked. */
+	switching = () => false,
 ) {
 	const store = state.daos.schedules;
 	const sent: string[] = [];
@@ -86,7 +87,7 @@ function harness(
 			return fireJob(store.load(job.id) ?? job, {
 				store,
 				now,
-				switching: async () => switching,
+				switching: async () => switching(),
 				readState: async () => ({
 					kind: 'report',
 					report: states.shift() ?? report('idle'),
@@ -869,7 +870,9 @@ storeTest(
 storeTest(
 	'a message for a space that is moving to another agent waits for the new one',
 	async state => {
-		const h = harness(state, [report('exited')], 'sent', true);
+		// The switch begins once the job has looked for one, and ends the agent.
+		let asked = 0;
+		const h = harness(state, [report('exited')], 'sent', () => asked++ > 0);
 		const job: Job = {
 			kind: 'at',
 			id: 'later',

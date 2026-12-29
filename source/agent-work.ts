@@ -17,7 +17,6 @@ const READERS = new Set([
 	'dirname',
 	'du',
 	'echo',
-	'env',
 	'fd',
 	'file',
 	'grep',
@@ -72,19 +71,21 @@ const SUBCOMMAND_READERS: Record<string, ReadonlySet<string>> = {
 		'read',
 	]),
 };
-// To a file, unlike `2>&1` and `>/dev/null`.
-const WRITES = />(?!\s*(?:&|\/dev\/null))/;
+// Redirections that write no file: `2>&1`, `>/dev/null`.
+const HARMLESS = /[\d&]?>>?\s*(?:&\d|\/dev\/null)/g;
 
 /** Whether a command line only reads, as far as its words show. */
 export function onlyReads(command: string): boolean {
-	const unquoted = command.replaceAll(/'[^']*'|"[^"$`]*"/g, "''");
+	const unquoted = command
+		.replaceAll(/'[^']*'|"[^"$`]*"/g, "''")
+		.replaceAll(HARMLESS, '');
 	if (
-		WRITES.test(unquoted) ||
+		unquoted.includes('>') ||
 		/[$`]\(?|<\(/.test(unquoted.replaceAll(/\$\w+/g, ''))
 	)
 		return false;
 	return unquoted
-		.split(/&&|\|\||[;|\n]/)
+		.split(/&&|\|\||[;|&\n]/)
 		.map(part => part.trim())
 		.filter(Boolean)
 		.every(part => {

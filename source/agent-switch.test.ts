@@ -33,11 +33,12 @@ function row(patch: Partial<AgentSwitch> = {}): AgentSwitch {
 	return {
 		id: 'one',
 		key: 'STA-1',
-		from: {...CLAUDE, sessionId: 'claude-1', transcript: null},
+		from: {...CLAUDE, sessionId: 'claude-1'},
 		to: CODEX,
 		requestedBy: null,
 		note: null,
 		interrupt: false,
+		reopen: false,
 		startedAt: '2026-01-01T10:00:00.000Z',
 		runner: null,
 		phase: 'ending',
@@ -52,7 +53,7 @@ const stint = (
 	sessionId: string | null,
 	ended: string,
 ): Stint => ({
-	from: {...agent, sessionId, transcript: null},
+	from: {...agent, sessionId},
 	begun: null,
 	ended,
 });
@@ -69,7 +70,7 @@ test('a switch that did not hold leaves the work with the agent before it', () =
 	});
 	const now = row({
 		id: 'now',
-		from: {...CODEX, sessionId: 'codex-1', transcript: null},
+		from: {...CODEX, sessionId: 'codex-1'},
 		to: CLAUDE,
 		startedAt: '2026-01-01T12:00:00.000Z',
 	});
@@ -228,6 +229,7 @@ class World {
 			remind: async () => {
 				this.reminders.push(this.ms);
 			},
+			takenUp: async () => undefined,
 			...this.overrides,
 		});
 		expect(switches.get(request.id)?.outcome).toEqual(outcome);
@@ -288,6 +290,98 @@ test('a new agent that did work without confirming keeps the space', async () =>
 	expect(world.agent?.start.agentProfile).toBe('sol');
 });
 
+test('a new agent that worked and then ended leaves the space without one, and says so', async () => {
+	const world = new World({sol: ms => (ms < 4000 ? 'working' : 'exited')});
+	world.worked = true;
+	expect(await world.run(row())).toMatchObject({
+		kind: 'stopped',
+		reason: expect.stringContaining('after it had done work'),
+	});
+	expect(world.starts).toHaveLength(1);
+});
+
+test('a start that throws is followed by the next way to start, and then by the old agent', async () => {
+	const world = new World(
+		{sol: idle, opus: idle},
+		{
+			async start(start) {
+				world.starts.push(start);
+				if (start.agentProfile === 'sol') throw new Error('no resume_args');
+				world.agent = {start, at: world.ms};
+				return {kind: 'started'};
+			},
+		},
+	);
+	expect(await world.run(row())).toMatchObject({
+		kind: 'went-back',
+		reason: expect.stringContaining('no resume_args'),
+	});
+});
+
+test('a space opened for the new agent gets the old one when it does not take over', async () => {
+	const world = new World({sol: idle, opus: idle});
+	world.oldState = 'no_session';
+	world.old = {...world.old, stopped: {kind: 'not-running'}};
+	expect(await world.run(row({reopen: true}))).toMatchObject({
+		kind: 'went-back',
+	});
+	expect(world.agent?.start.agentProfile).toBe('opus');
+
+	const ended = new World({sol: idle});
+	ended.oldState = 'exited';
+	ended.old = {...ended.old, stopped: {kind: 'not-running'}};
+	expect(await ended.run(row())).toMatchObject({kind: 'nothing-changed'});
+	expect(ended.agent).toBeNull();
+});
+
+test('an agent given work while its handoff was built keeps it', async () => {
+	const world = new World(
+		{sol: accepts},
+		{
+			async writeHandoff() {
+				world.oldState = 'working';
+			},
+		},
+	);
+	expect(await world.run(row())).toMatchObject({kind: 'nothing-changed'});
+	expect(world.agent?.start.agentProfile).toBe('old');
+});
+
+test("messages taken out of the CLI's queue reach the old agent when ending it failed", async () => {
+	const world = new World(
+		{opus: idle},
+		{
+			async endAgent() {
+				world.agent = null;
+				return {
+					kind: 'failed',
+					reason: 'the daemon went away',
+					queued: ['then rebase'],
+				};
+			},
+		},
+	);
+	expect(await world.run(row())).toMatchObject({kind: 'went-back'});
+	expect(world.starts.at(-1)?.prompt).toMatchObject({
+		text: expect.stringContaining('then rebase'),
+	});
+});
+
+test('an agent that was given up on can no longer take the handoff up', async () => {
+	const {daos} = await testState({repo: 'repo'});
+	const {agentSwitches} = daos;
+	const takeUp = {task: 't', nextStep: 'n', decisions: []};
+	await agentSwitches.begin(row());
+	await agentSwitches.update('one', {phase: 'awaiting'});
+	expect(await agentSwitches.giveUp('one')).toBe(true);
+	expect(await agentSwitches.accept('one', takeUp)).toBe(false);
+	expect(agentSwitches.get('one')?.takeUp).toBeNull();
+
+	await agentSwitches.update('one', {phase: 'awaiting'});
+	expect(await agentSwitches.accept('one', takeUp)).toBe(true);
+	expect(await agentSwitches.giveUp('one')).toBe(false);
+});
+
 test('a copy that does not come up is followed by a start on the full handoff', async () => {
 	const world = new World(
 		{
@@ -346,6 +440,19 @@ test('a space closed while it switches starts nothing more', async () => {
 	});
 	expect(await world.run(row())).toMatchObject({kind: 'stopped'});
 	expect(world.starts).toHaveLength(1);
+
+	const starting = new World(
+		{sol: accepts},
+		{
+			async start(start) {
+				starting.agent = {start, at: starting.ms};
+				starting.open = false;
+				return {kind: 'started'};
+			},
+		},
+	);
+	expect(await starting.run(row())).toMatchObject({kind: 'stopped'});
+	expect(starting.agent).toBeNull();
 });
 
 test('one switch of a space runs at a time, and one whose process died is over', async () => {

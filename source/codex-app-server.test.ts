@@ -64,6 +64,8 @@ test('a turn that will not end is reported, not taken for ended', async () => {
 	const {socket} = daemon({interruptible: false});
 	expect(await endThread(socket, 'mine', 300)).toMatchObject({
 		kind: 'unavailable',
+		// Out of the queue by now, so only this still has it.
+		queued: ['then rebase'],
 	});
 });
 

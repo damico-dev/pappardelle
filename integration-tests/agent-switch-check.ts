@@ -347,15 +347,60 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 	assert.equal(JSON.stringify(await companion()), before);
 	console.log('PASS an agent that worked without confirming is left running');
 
+	plan({neon: 'ignore'});
+	const begun = await move('neon', '--no-wait');
+	assert.equal(begun.status, 0, begun.text);
+	const orphan = await nextRun(8, 'neon');
+	await untilSeen(
+		() => daos.agentSwitches.list(KEY).at(-1)?.phase,
+		phase => phase === 'awaiting',
+		'the new agent runs',
+		60_000,
+	);
+	process.kill(daos.agentSwitches.list(KEY).at(-1)!.runner!.pid, 'SIGKILL');
+	const cut = await untilSeen(
+		async () => {
+			const {text} = await cli('spaces', '--json');
+			return text;
+		},
+		text => text.includes('"cutOff": true'),
+		'spaces shows the move was cut off',
+		60_000,
+	);
+	assert.match(cut, /"to": "neon"/);
+	assert.ok(isPidAlive(orphan.pid));
+	for (let page = 1; ; page++) {
+		const read = await cli(
+			'handoff',
+			'read',
+			`--space=${KEY}`,
+			`--page=${page}`,
+		);
+		if (read.status !== 0) break;
+	}
+
+	const settled = await cli(
+		'handoff',
+		'accept',
+		`--space=${KEY}`,
+		'--task=paint',
+		'--next-step=the roof',
+	);
+	assert.equal(settled.status, 0, settled.text);
+	assert.equal(daos.agentSwitches.list(KEY).at(-1)?.outcome?.kind, 'taken-up');
+	console.log(
+		'PASS a move whose process died shows as cut off until the new agent takes it up',
+	);
+
 	// Closed, then opened by hand, which registers no space.
 	await runtime.kill(space);
 	await daos.registry.remove(KEY);
-	plan({neon: 'take-up'});
+	plan({sonnet: 'take-up'});
 	const reopened = await cli(
 		'switch-agent',
 		'--reopen',
 		'--agent-profile',
-		'neon',
+		'sonnet',
 		'--',
 		KEY,
 	);
@@ -366,8 +411,8 @@ exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(project
 		'the reopened space is taken up',
 		60_000,
 	);
-	const opened = await nextRun(8, 'neon');
-	assert.ok(opened.handoff?.includes('Paint the shed red'));
+	const opened = await nextRun(9, 'sonnet');
+	assert.ok(opened.handoff?.includes('by-opus.txt'), opened.handoff);
 	console.log('PASS a closed space opens on another agent with its handoff');
 
 	await runtime.kill(space);

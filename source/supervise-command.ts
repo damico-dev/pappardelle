@@ -79,6 +79,7 @@ import {
 } from './question-relays.ts';
 import {watchRelayGroup, type RelayWatchDeps} from './question-relay-watch.ts';
 import {isNotAsked, notAskedMessage, type NotAsked} from './not-asked.ts';
+import type {CallerSpace} from './space-target.ts';
 import {
 	parseWatchAck,
 	wakeSupervisor,
@@ -265,6 +266,8 @@ export type SuperviseDeps = {
 		task: () => Promise<T>,
 	) => Promise<T | 'busy'>;
 	caller: Caller;
+	/** The space this process runs in, by its environment or else its directory. */
+	here: () => Promise<CallerSpace>;
 	/** What a move reads and writes. */
 	moves: () => MoveDeps;
 	/** What an agent switch reads and writes. */
@@ -2889,24 +2892,32 @@ async function notifySpace(
 /**
  * The space whose handoff is asked for. Only its own agent, or the chef, may
  * read or accept it: another's word would not show that it was taken up. A
- * Codex agent's environment names no space, so its MCP server names it.
+ * Codex agent's commands have the environment of its daemon, which names no
+ * space or another one, so there the directory names it.
  */
 async function ownSpace(
 	named: string | null,
-	{caller, resolveKey}: SuperviseDeps,
+	{here, resolveKey}: SuperviseDeps,
 ): Promise<string> {
-	const own = caller.kind === 'space' ? caller.key : null;
-	const key = named === null ? own : await resolveKey(named);
-	if (key === null)
+	const own = await here();
+	if (named === null) {
+		if (own.kind !== 'none') return own.key;
 		throw new SuperviseUsageError(
 			'handoff works on the space it runs in; pass --space KEY from elsewhere',
 		);
-	if (own !== null && key !== own)
+	}
+
+	const key = await resolveKey(named);
+	if (own.kind === 'env' && key !== own.key)
 		throw new SuperviseUsageError(
 			`A handoff of ${key} is its own agent's to take up`,
 		);
 	return key;
 }
+
+/** How long the outcome of a switch is kept for an agent that can't take it now. */
+const SWITCH_NOTE_MS = 30 * 60_000;
+const SWITCH_NOTE_RETRY_MS = 15_000;
 
 /** Tells the supervisor how a switch went, and whoever else asked for it. */
 async function tellOfSwitch(
@@ -2930,17 +2941,52 @@ async function tellOfSwitch(
 					deps.sousChefMode()),
 		),
 	);
-	for (const space of told) {
-		const outcome = await notifySpace(
-			space,
-			`[from pappardelle] ${text}`,
-			PAPPARDELLE_SENDER,
-			deps,
-		);
-		const problem = isNotAsked(outcome)
-			? notAskedMessage(outcome)
-			: messageProblem(outcome, space);
-		if (problem) deps.logger.warn(`${problem}. The note: ${text}`);
+	await Promise.all(
+		[...told].map(async space => {
+			const deadline = deps.now().getTime() + SWITCH_NOTE_MS;
+			for (;;) {
+				const outcome = await notifySpace(
+					space,
+					`[from pappardelle] ${text}`,
+					PAPPARDELLE_SENDER,
+					deps,
+				);
+				const problem = isNotAsked(outcome)
+					? notAskedMessage(outcome)
+					: messageProblem(outcome, space);
+				if (!problem) return;
+				if (!mayPassLater(outcome) || deps.now().getTime() >= deadline) {
+					deps.logger.warn(`${problem}. The note: ${text}`);
+					return;
+				}
+
+				await deps.sleep(SWITCH_NOTE_RETRY_MS);
+			}
+		}),
+	);
+}
+
+/** Whether what kept a message out can end by itself, and none of it went in. */
+function mayPassLater(outcome: SpaceMessageOutcome | NotAsked): boolean {
+	if (isNotAsked(outcome)) return true;
+	if (outcome.kind !== 'refused') return false;
+	switch (outcome.reason) {
+		case 'draft':
+		case 'prompt':
+		case 'busy':
+		case 'switching':
+		case 'no-composer':
+		case 'unavailable': {
+			return true;
+		}
+
+		case 'no-session':
+		case 'exited':
+		case 'unsubmitted':
+		case 'unconfirmed':
+		case 'failed': {
+			return false;
+		}
 	}
 }
 

@@ -196,10 +196,13 @@ async function fireOneShot(
 	const {now} = deps;
 	// The old agent's end is no reason to drop the message: it is for whoever
 	// does the space's work.
-	if (await deps.switching(job.key)) {
+	const heldBySwitch = async () => {
+		if (!(await deps.switching(job.key))) return false;
 		await rearm(job, new Date(now.getTime() + RETRY_MS), deps, 'switching');
-		return 'waiting';
-	}
+		return true;
+	};
+
+	if (await heldBySwitch()) return 'waiting';
 
 	const read = await deps.readState(job.key);
 	if (read.kind === 'unavailable') {
@@ -209,6 +212,8 @@ async function fireOneShot(
 
 	const {report} = read;
 	if (isEndedAgentState(report.state)) {
+		// Asked again: a switch may have ended the agent since.
+		if (await heldBySwitch()) return 'waiting';
 		await finish(job, deps);
 		return report.state;
 	}

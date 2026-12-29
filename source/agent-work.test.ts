@@ -8,6 +8,7 @@ test('a command counts as reading only when every part of it reads', () => {
 		'rg "a > b" src 2>/dev/null',
 		'pappardelle handoff read --page 2',
 		'cd app && ls -la',
+		'git diff 2>&1 | head',
 	])
 		expect([command, onlyReads(command)]).toEqual([command, true]);
 	for (const command of [
@@ -17,6 +18,8 @@ test('a command counts as reading only when every part of it reads', () => {
 		'ls && rm -rf build',
 		'cat "$(make-thing)"',
 		'npm test',
+		'cat a & rm b',
+		'env CI=1 make deploy',
 		'pappardelle message main --from STA-1',
 	])
 		expect([command, onlyReads(command)]).toEqual([command, false]);

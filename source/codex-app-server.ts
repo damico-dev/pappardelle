@@ -6,7 +6,7 @@
 import path from 'node:path';
 import type {Unavailable} from './backend-port.ts';
 import {codexHome} from './codex-config.ts';
-import {records, text} from './conversation.ts';
+import {records, text} from './is-record.ts';
 import {pathExists} from './path-exists.ts';
 
 /** A request the daemon is waiting on an answer to, as sent to this client. */
@@ -274,7 +274,9 @@ export async function openThread(
 /** `queued`: the messages the thread had taken and not started on. */
 export type ThreadEnd =
 	/** No daemon, or it doesn't run the thread: the work ended with the TUI. */
-	{kind: 'not-in-daemon'} | {kind: 'ended'; queued: string[]} | Unavailable;
+	| {kind: 'not-in-daemon'}
+	| {kind: 'ended'; queued: string[]}
+	| (Unavailable & {queued: string[]});
 
 const THREAD_IDLE_POLL_MS = 200;
 
@@ -291,6 +293,7 @@ export async function endThread(
 ): Promise<ThreadEnd> {
 	if (!(await pathExists(socketPath))) return {kind: 'not-in-daemon'};
 	let close: (() => void) | undefined;
+	const queued: string[] = [];
 	try {
 		const connection = await connected(socketPath, timeoutMs);
 		const {rpc} = connection;
@@ -303,18 +306,16 @@ export async function endThread(
 				unknown
 			>;
 		await call('thread/resume', {excludeTurns: true});
-		const queued: string[] = [];
 		const submissions = await call('thread/queue/list');
 		for (const submission of records(submissions['data'])) {
-			queued.push(
-				records(submission['input'])
-					.map(part => text(part['text']))
-					.filter(Boolean)
-					.join('\n'),
-			);
 			await call('thread/queue/delete', {
 				queuedSubmissionId: submission['id'],
 			});
+			const said = records(submission['input'])
+				.map(part => text(part['text']))
+				.filter(Boolean)
+				.join('\n');
+			if (said) queued.push(said);
 		}
 
 		const deadline = Date.now() + timeoutMs;
@@ -325,17 +326,22 @@ export async function endThread(
 			);
 			if (!running) break;
 			if (Date.now() >= deadline)
-				return {kind: 'unavailable', reason: "Codex's turn did not end"};
+				return {
+					kind: 'unavailable',
+					reason: "Codex's turn did not end",
+					queued,
+				};
 			await call('turn/interrupt', {turnId: running['id']});
 			await Bun.sleep(THREAD_IDLE_POLL_MS);
 		}
 
 		await call('thread/backgroundTerminals/clean');
-		return {kind: 'ended', queued: queued.filter(Boolean)};
+		return {kind: 'ended', queued};
 	} catch (error) {
 		return {
 			kind: 'unavailable',
 			reason: `the Codex daemon couldn't be asked: ${(error as Error).message}`,
+			queued,
 		};
 	} finally {
 		close?.();

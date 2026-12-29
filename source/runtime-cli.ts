@@ -159,6 +159,7 @@ const verbs: Record<string, Verb> = {
 				key: {type: 'string'},
 				worktree: {type: 'string'},
 				'no-agent': {type: 'boolean'},
+				'companion-only': {type: 'boolean'},
 				'companion-command': {type: 'string'},
 				env: {type: 'string', multiple: true},
 			},
@@ -226,20 +227,25 @@ const verbs: Record<string, Verb> = {
 
 		// The agent first, as tmux does: a companion failure must not cost it.
 		const spaceRuntime = await runtime(repo);
-		const agentOutcome = await spaceRuntime.ensureAgent(space, agent);
+		const agentOutcome = values['companion-only']
+			? null
+			: await spaceRuntime.ensureAgent(space, agent);
 		const companionOutcome = await spaceRuntime.ensureCompanion(
 			space,
 			companion,
 		);
-		for (const outcome of [agentOutcome, companionOutcome]) {
+		const outcomes = agentOutcome
+			? [agentOutcome, companionOutcome]
+			: [companionOutcome];
+		for (const outcome of outcomes) {
 			if (outcome.kind === 'failed' || outcome.kind === 'unavailable')
 				console.error(outcome.reason);
 		}
 
 		console.log(
-			`agent ${agentOutcome.kind}, companion ${companionOutcome.kind}`,
+			`agent ${agentOutcome?.kind ?? 'left alone'}, companion ${companionOutcome.kind}`,
 		);
-		return exitStatus([agentOutcome, companionOutcome]);
+		return exitStatus(outcomes);
 	},
 };
 

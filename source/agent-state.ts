@@ -105,8 +105,6 @@ export type AgentStateReport = {
 export type AgentPaneState = {
 	dead?: boolean;
 	currentCommand?: string | null;
-	/** False when a Claude hook record predates the tmux session's creation. */
-	hookFresh?: boolean;
 	/** The agent ended back to its pane's shell, and nothing reported since. */
 	atShell?: boolean;
 };
@@ -240,11 +238,8 @@ export function classifyAgent(
 	if (status?.status === 'working' || screen.spinner) return 'working';
 	if (draftIn(screen) !== null) return 'draft';
 	// Require a prior status source from this session so a newly started shell
-	// (including a respawned Claude space with a stale hook on disk) or an
-	// unmonitored stub does not report as exited before the agent launches.
-	const hasLiveSource =
-		status?.source === 'osc' ||
-		(status?.source === 'hook' && pane?.hookFresh !== false);
+	// or an unmonitored stub does not report as exited before the agent launches.
+	const hasLiveSource = status?.source === 'osc' || status?.source === 'hook';
 	if (
 		screen.composer === null &&
 		hasLiveSource &&
@@ -323,15 +318,18 @@ export async function readAgentState(
 	if (lookup?.kind === 'unavailable') return lookup;
 	const facts = lookup?.kind === 'agent' ? lookup.facts : null;
 	const hook = await deps.readHook(deps.hookKey);
-	const status = mergeProgramStatus(hook, facts?.reported ?? null);
 	const hookFresh =
 		hook?.lastUpdate !== undefined && typeof facts?.startedAtMs === 'number'
 			? hook.lastUpdate >= facts.startedAtMs
 			: true;
+	// An older one is of the agent that ran here before this one.
+	const status = mergeProgramStatus(
+		hookFresh ? hook : null,
+		facts?.reported ?? null,
+	);
 	const classified = classifyAgent(status, screen, {
 		dead: facts?.exited,
 		currentCommand: facts?.currentCommand,
-		hookFresh,
 		atShell: facts?.reported?.atShell,
 	});
 	const shown = {

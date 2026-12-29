@@ -3,14 +3,12 @@
 import {
 	EventLog,
 	progressStatus,
-	records,
-	text,
 	type AskedQuestion,
 	type Conversation,
 	type ConversationEvent,
 	type TranscriptReader,
 } from './conversation.ts';
-import {isRecord} from './is-record.ts';
+import {isRecord, records, text} from './is-record.ts';
 
 /** Where a forked thread's earlier turns are: its file holds only what came after. */
 export type HistoryBase = {threadId: string; endByte: number};

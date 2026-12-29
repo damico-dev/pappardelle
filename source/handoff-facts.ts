@@ -2,7 +2,15 @@
 // Pappardelle left on disk. No model is called and nothing here is needed for
 // the handoff to be made: what can't be read is named in it as a gap.
 
-import {mkdir, mkdtemp, readdir, rm, writeFile} from 'node:fs/promises';
+import {
+	lstat,
+	mkdir,
+	mkdtemp,
+	readdir,
+	rm,
+	stat,
+	writeFile,
+} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {agyBrainDir} from './agent-endpoint.ts';
@@ -13,7 +21,6 @@ import {ClaudeTranscriptReader} from './conversation-claude.ts';
 import {CodexTranscriptReader, historyBaseOf} from './conversation-codex.ts';
 import {
 	readTranscript,
-	text,
 	type Conversation,
 	type TranscriptReader,
 } from './conversation.ts';
@@ -28,10 +35,10 @@ import {
 	type HandoffPart,
 	type HandoffSkill,
 } from './handoff.ts';
-import {isRecord} from './is-record.ts';
+import {isRecord, records, text} from './is-record.ts';
 import {readJsonFile} from './json-file.ts';
 import {pathExists} from './path-exists.ts';
-import {issueRead, type IssueRead} from './providers/issue-read.ts';
+import {issueRead} from './providers/issue-read.ts';
 import type {TrackerProviderName} from './providers/types.ts';
 import {agentHome, profileSideCommand} from './side-command.ts';
 import {
@@ -56,7 +63,13 @@ export function cliHome(
 	profile: Pick<ResolvedAgentProfile, 'command' | 'env'>,
 	cwd: string,
 ): CliHome {
-	const env = {...process.env, ...profileSideCommand(profile)?.env};
+	const side = profileSideCommand(profile);
+	const unset = new Set(side?.unset);
+	const env: NodeJS.ProcessEnv = Object.fromEntries(
+		Object.entries({...process.env, ...(side ?? profile).env}).filter(
+			([name]) => !unset.has(name),
+		),
+	);
 	const home = agentHome(env, cwd);
 	switch (cli) {
 		case 'claude': {
@@ -244,8 +257,23 @@ export function eventsWithin(
 	return {...conversation, events};
 }
 
+/** The skill directories agy's own config adds, as it does for skills shared with Claude. */
+async function agySkillDirs(home: string): Promise<string[]> {
+	const config = await readJsonFile(
+		path.join(home, '.gemini', 'config', 'skills.json'),
+	);
+	return records(isRecord(config) ? config['entries'] : [])
+		.map(entry => text(entry['path']))
+		.filter(Boolean)
+		.map(dir => path.resolve(home, dir.replace(/^~\//, '')));
+}
+
 /** Where each CLI looks for a skill of its own, its repo's first. */
-function skillFiles({cli, dir, home}: CliHome, worktree: string, name: string) {
+async function skillFiles(
+	{cli, dir, home}: CliHome,
+	worktree: string,
+	name: string,
+): Promise<string[]> {
 	const at = (...parts: string[]) => path.join(...parts, name, 'SKILL.md');
 	const shared = [
 		at(worktree, '.agents', 'skills'),
@@ -261,10 +289,12 @@ function skillFiles({cli, dir, home}: CliHome, worktree: string, name: string) {
 		}
 
 		case 'agy': {
+			const added = await agySkillDirs(home);
 			return [
 				...shared,
 				at(home, '.gemini', 'config', 'skills'),
 				at(dir, 'skills'),
+				...added.map(skills => at(skills)),
 			];
 		}
 	}
@@ -280,11 +310,18 @@ export async function findSkill(
 		: [null, called];
 	if (!/^[\w.-]+$/.test(name)) return null;
 	const own =
-		plugin === null ? await firstFile(skillFiles(home, worktree, name)) : null;
+		plugin === null
+			? await firstFile(await skillFiles(home, worktree, name))
+			: null;
 	return (
 		own ??
 		scan(
-			path.join(home.dir, 'plugins'),
+			path.join(
+				home.cli === 'agy'
+					? path.join(home.home, '.gemini', 'config')
+					: home.dir,
+				'plugins',
+			),
 			`**/${plugin === null ? '' : `${plugin}*/**/`}skills/${name}/SKILL.md`,
 		)
 	);
@@ -403,23 +440,71 @@ async function gitOut(
 const lines = (output: string) => output.split('\n').filter(Boolean);
 
 /**
- * The uncommitted changes as a patch, new files included. Made in an index of
- * its own, so what the agent had staged stays as it is.
+ * Runs git on the worktree as it is, new files included, in an index of its
+ * own, so what the agent had staged stays as it is.
  */
-export async function uncommittedPatch(worktree: string): Promise<string> {
+async function gitOnFiles(worktree: string, args: string[]): Promise<string> {
 	const scratch = await mkdtemp(path.join(tmpdir(), 'pappardelle-handoff-'));
 	const index = {GIT_INDEX_FILE: path.join(scratch, 'index')};
 	try {
 		await gitOut(worktree, ['read-tree', 'HEAD'], index);
 		await gitOut(worktree, ['add', '--all'], index);
-		return await gitOut(
-			worktree,
-			['diff', '--cached', '--binary', 'HEAD'],
-			index,
-		);
+		return await gitOut(worktree, args, index);
 	} finally {
 		await rm(scratch, {recursive: true, force: true});
 	}
+}
+
+/** What the worktree has over `commit`, committed or not, as a patch. */
+const patchSince = async (worktree: string, commit: string): Promise<string> =>
+	gitOnFiles(worktree, ['diff', '--cached', '--binary', commit]);
+
+async function headOf(worktree: string): Promise<string> {
+	const head = await gitOut(worktree, ['rev-parse', 'HEAD']);
+	return head.trim();
+}
+
+/** The commit and the files the worktree is at, in one word each. */
+export async function worktreeMark(worktree: string): Promise<string> {
+	return `${await headOf(worktree)} ${await gitOnFiles(worktree, ['write-tree'])}`;
+}
+
+// The commit a patch is against, which git and patch skip as they apply it.
+const PATCH_BASE = /^Against commit (\w+)\n/;
+
+export async function uncommittedPatch(worktree: string): Promise<string> {
+	const head = await headOf(worktree);
+	const patch = await patchSince(worktree, head);
+	return patch && `Against commit ${head}\n${patch}`;
+}
+
+const IGNORED_FILES_MAX = 20;
+
+/**
+ * Documents git ignores that changed since the worktree was made, newest
+ * first. An agent's plan is often one, and its transcript names it only when
+ * the agent wrote it with its own file tool.
+ */
+export async function ignoredDocuments(worktree: string): Promise<string[]> {
+	const {mtimeMs: made} = await stat(path.join(worktree, '.git'));
+	const listed = await gitOut(
+		worktree,
+		'ls-files --others --ignored --exclude-standard -z -- *.md :(exclude,glob)**/node_modules/**'.split(
+			' ',
+		),
+	);
+	const changed: Array<{file: string; at: number}> = [];
+	for (const name of listed.split('\0').filter(Boolean)) {
+		const file = path.join(worktree, name);
+		const found = await lstat(file);
+		if (found.isFile() && found.mtimeMs > made)
+			changed.push({file, at: found.mtimeMs});
+	}
+
+	return changed
+		.toSorted((a, b) => b.at - a.at)
+		.slice(0, IGNORED_FILES_MAX)
+		.map(({file}) => file);
 }
 
 export const worktreeChanges = async (worktree: string): Promise<string[]> =>
@@ -440,7 +525,7 @@ async function gitWork(
 		}
 	};
 
-	const [branch, commits, changes, patch] = await Promise.all([
+	const [branch, commits, changes, patch, documents] = await Promise.all([
 		or('the branch', gitOut(worktree, ['branch', '--show-current']), ''),
 		base === null
 			? ''
@@ -451,6 +536,7 @@ async function gitWork(
 				),
 		or('the uncommitted changes', worktreeChanges(worktree), []),
 		or('the patch of the uncommitted changes', uncommittedPatch(worktree), ''),
+		or('the ignored documents', ignoredDocuments(worktree), []),
 	]);
 	const written = new Set(
 		parts.flatMap(part =>
@@ -482,7 +568,7 @@ async function gitWork(
 			return {sha, subject: subject.join(' ')};
 		}),
 		changes,
-		unlisted: [...ignored, ...outside],
+		unlisted: [...new Set([...ignored, ...documents, ...outside])],
 		patch,
 	};
 }
@@ -518,8 +604,6 @@ export type HandoffSources = {
 	/** Where the profile of a stint keeps its conversations. */
 	homeOf: (agentProfile: string, cli: HandoffCli) => CliHome;
 	tracker: TrackerProviderName | null;
-	/** Runs the tracker's CLI. */
-	readIssue?: (read: IssueRead) => Promise<string>;
 	/** Where the tracker's CLI runs: beads finds its database from there. */
 	mainRoot: string;
 };
@@ -582,18 +666,12 @@ export async function gatherHandoff(
 			if (sources.tracker === null) return null;
 			const read = issueRead[sources.tracker](key);
 			try {
-				const printed = await (
-					sources.readIssue ??
-					(async () => {
-						const result = await runProcess(read.command, read.args, {
-							cwd: sources.mainRoot,
-							timeoutMs: read.timeoutMs,
-						});
-						if (!succeeded(result)) throw new Error(processFailure(result));
-						return result.stdout;
-					})
-				)(read);
-				const parsed = parseIssue(sources.tracker, JSON.parse(printed));
+				const result = await runProcess(read.command, read.args, {
+					cwd: sources.mainRoot,
+					timeoutMs: read.timeoutMs,
+				});
+				if (!succeeded(result)) throw new Error(processFailure(result));
+				const parsed = parseIssue(sources.tracker, JSON.parse(result.stdout));
 				if (parsed) return {...parsed, url: space.issueUrl};
 				gaps.push(`the issue: ${read.command} did not print one`);
 			} catch (error) {
@@ -731,7 +809,7 @@ export async function pruneHandoffs(
 // A path in a patch header: `diff --git a/x b/x`, quoted when it has odd bytes.
 const PATCH_FILE = /^diff --git "?a\/.+? "?b\/(.+?)"?$/gm;
 
-/** The files the patch holds changes to that the worktree and its commits no longer have. */
+/** The files the patch changed that have no change left, in the worktree or its commits. */
 export async function lostFiles(
 	dir: string,
 	worktree: string,
@@ -740,8 +818,9 @@ export async function lostFiles(
 		.text()
 		.catch(() => '');
 	const had = [...patch.matchAll(PATCH_FILE)].map(([, file]) => file!);
-	if (had.length === 0) return [];
-	const patchNow = await uncommittedPatch(worktree);
+	const against = PATCH_BASE.exec(patch)?.[1];
+	if (against === undefined) return [];
+	const patchNow = await patchSince(worktree, against);
 	const still = new Set(
 		[...patchNow.matchAll(PATCH_FILE)].map(([, file]) => file!),
 	);

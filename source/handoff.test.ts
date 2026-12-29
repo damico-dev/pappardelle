@@ -1,15 +1,15 @@
 import {execFileSync} from 'node:child_process';
-import {mkdir, mkdtemp, rm, stat, writeFile} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import {mkdir, stat, utimes, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {expect, test} from 'bun:test';
 import {handoffFacts, told} from '../test/helpers/handoff-facts.ts';
-import {teardown} from '../test/helpers/teardown.ts';
+import {tempDir} from '../test/helpers/temp-dir.ts';
 import type {TimedEvent} from './conversation.ts';
 import {
 	eventsWithin,
 	findSkill,
 	handoffPages,
+	ignoredDocuments,
 	lostFiles,
 	parseIssue,
 	saveHandoff,
@@ -30,6 +30,14 @@ test('when not all that was said fits, the task and the newest messages stay', (
 	expect(text).toContain('middle 39');
 	expect(text).not.toContain('middle 1 ');
 	expect(text).toMatch(/\d+ messages left out here/);
+});
+
+test('without an issue the task is what the space was opened with, and the handoff says so', () => {
+	const events = [told('PAINT IT RED'), told('and quickly')];
+	const text = renderHandoff(handoffFacts(events, {issue: null}));
+	expect(text).toMatch(
+		/## The task\n\nNo issue could be read[^\n]*\n> PAINT IT RED\n\n## /,
+	);
 });
 
 test('an unanswered question is handed on as a question, with its options', () => {
@@ -134,17 +142,11 @@ test('an issue is read from what each tracker prints', () => {
 	expect(parseIssue('linear', 'no such issue')).toBeNull();
 });
 
-async function scratch(): Promise<string> {
-	const dir = await mkdtemp(path.join(tmpdir(), 'handoff-'));
-	teardown(async () => rm(dir, {recursive: true, force: true}));
-	return dir;
-}
-
 async function worktree(): Promise<{
 	dir: string;
 	git: (...args: string[]) => string;
 }> {
-	const dir = await scratch();
+	const dir = tempDir('handoff-');
 	const git = (...args: string[]) =>
 		execFileSync(
 			'git',
@@ -176,7 +178,7 @@ test('a handoff is private, and names the uncommitted files that are gone', asyn
 	const {dir, git} = await worktree();
 	await writeFile(path.join(dir, 'kept.txt'), 'two\n');
 	await writeFile(path.join(dir, 'new.txt'), 'new\n');
-	const handoff = path.join(await scratch(), 'one');
+	const handoff = path.join(tempDir('handoff-'), 'one');
 	await saveHandoff(handoff, {
 		facts: handoffFacts([told('go')]),
 		patch: await uncommittedPatch(dir),
@@ -192,12 +194,44 @@ test('a handoff is private, and names the uncommitted files that are gone', asyn
 	expect(await handoffPages(handoff, 'skill')).toBeNull();
 	expect(await handoffPages(handoff, 'handoff')).toHaveLength(1);
 	expect(await lostFiles(handoff, dir)).toEqual([]);
+	git('add', 'new.txt');
+	git('commit', '-qm', 'the new file');
+	expect(await lostFiles(handoff, dir)).toEqual([]);
 	git('checkout', '-q', 'kept.txt');
 	expect(await lostFiles(handoff, dir)).toEqual(['kept.txt']);
 });
 
+test('the patch applies to the commit it names', async () => {
+	const {dir, git} = await worktree();
+	await writeFile(path.join(dir, 'kept.txt'), 'two\n');
+	const patch = path.join(tempDir('handoff-'), 'uncommitted.patch');
+	await writeFile(patch, await uncommittedPatch(dir));
+	git('checkout', '-q', 'kept.txt');
+	git('apply', patch);
+	expect(git('diff')).toContain('+two');
+});
+
+test('a plan git ignores is found however it was written, and what was there before is not', async () => {
+	const {dir, git} = await worktree();
+	const checkout = path.join(tempDir('handoff-'), 'space');
+	await writeFile(path.join(dir, '.gitignore'), 'plans/\nnode_modules/\n');
+	git('add', '.');
+	git('commit', '-qm', 'ignore');
+	git('worktree', 'add', '-q', checkout);
+	for (const name of ['old.md', 'new.md', 'node_modules/x/readme.md']) {
+		const file = path.join(checkout, 'plans', name);
+		await mkdir(path.dirname(file), {recursive: true});
+		await writeFile(file, 'plan');
+	}
+
+	await utimes(path.join(checkout, 'plans', 'old.md'), 1, 1);
+	expect(await ignoredDocuments(checkout)).toEqual([
+		path.join(checkout, 'plans', 'new.md'),
+	]);
+});
+
 test('a skill is found where the new CLI looks for it, not where the old one did', async () => {
-	const home = await scratch();
+	const home = tempDir('handoff-');
 	const install = async (...parts: string[]) => {
 		const file = path.join(home, ...parts, 'SKILL.md');
 		await mkdir(path.dirname(file), {recursive: true});
@@ -205,7 +239,7 @@ test('a skill is found where the new CLI looks for it, not where the old one did
 		return file;
 	};
 
-	await install('.claude', 'skills', 'ship');
+	const ship = await install('.claude', 'skills', 'ship');
 	const shared = await install('.agents', 'skills', 'plan');
 	const plugin = await install(
 		'.claude',
@@ -223,7 +257,26 @@ test('a skill is found where the new CLI looks for it, not where the old one did
 		dir: path.join(home, '.claude'),
 		home,
 	} as const;
+	const agy = {
+		cli: 'agy',
+		dir: path.join(home, '.gemini', 'antigravity-cli'),
+		home,
+	} as const;
+	const agyPlugin = await install(
+		'.gemini',
+		'config',
+		'plugins',
+		'team',
+		'skills',
+		'go',
+	);
+	await writeFile(
+		path.join(home, '.gemini', 'config', 'skills.json'),
+		JSON.stringify({entries: [{path: path.join(home, '.claude', 'skills')}]}),
+	);
 	const nowhere = path.join(home, 'worktree');
+	expect(await findSkill(agy, nowhere, 'team:go')).toBe(agyPlugin);
+	expect(await findSkill(agy, nowhere, 'ship')).toBe(ship);
 	expect(await findSkill(codex, nowhere, 'ship')).toBeNull();
 	expect(await findSkill(codex, nowhere, 'plan')).toBe(shared);
 	expect(await findSkill(claude, nowhere, 'team:go')).toBe(plugin);

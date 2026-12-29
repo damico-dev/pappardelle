@@ -69,7 +69,10 @@ async function space({
 			kind: 'report',
 			report: reportOf(key, '', agentState),
 		}),
-		spawnRunner: id => started.push(id),
+		spawnRunner(id) {
+			started.push(id);
+			return null;
+		},
 		removeTimer: async () => unreachable('no timer is removed'),
 		stateRoot: path.join(home, 'repos'),
 		now,
@@ -174,7 +177,19 @@ test('a space whose agent profile is gone is moved by the CLI its conversation i
 		agentProfile: 'renamed',
 		cli: 'codex',
 		sessionId,
-		transcript,
+	});
+});
+
+test('a switch whose process does not start is over at once', async () => {
+	const {deps, daos, ask} = await space();
+	deps.spawnRunner = () => 'no such file';
+	expect(await ask()).toMatchObject({
+		kind: 'refused',
+		reason: expect.stringContaining('no such file'),
+	});
+	expect(await daos.agentSwitches.underWay('STA-1')).toBeNull();
+	expect(daos.agentSwitches.list('STA-1').at(-1)?.outcome).toMatchObject({
+		kind: 'nothing-changed',
 	});
 });
 
@@ -186,6 +201,11 @@ test('a handoff is taken up only once every page was read', async () => {
 	});
 	await ask();
 	const id = started[0]!;
+	await daos.agentSwitches.update(id, {phase: 'awaiting'});
+	expect(await acceptHandoff('STA-1', takeUp, deps)).toMatchObject({
+		kind: 'refused',
+		reason: expect.stringContaining("can't be read"),
+	});
 	await saveHandoff(
 		path.join(deps.stateRoot!, 'repo', 'handoffs', 'STA-1', id),
 		{
@@ -222,7 +242,15 @@ test('a handoff is taken up only once every page was read', async () => {
 	expect(await acceptHandoff('STA-1', takeUp, deps)).toMatchObject({
 		kind: 'ok',
 	});
-	expect(daos.agentSwitches.get(id)?.takeUp).toMatchObject(takeUp);
+	expect(daos.agentSwitches.get(id)).toMatchObject({takeUp, outcome: null});
+	// Its runner died meanwhile, so nothing else would settle it.
+	await daos.agentSwitches.update(id, {
+		runner: {pid: process.pid, started: 'another process with this pid'},
+	});
+	expect(await acceptHandoff('STA-1', takeUp, deps)).toMatchObject({
+		kind: 'ok',
+	});
+	expect(daos.agentSwitches.get(id)?.outcome).toEqual({kind: 'taken-up'});
 	expect(await acceptHandoff('STA-2', takeUp, deps)).toMatchObject({
 		kind: 'refused',
 	});

@@ -116,6 +116,13 @@ test('after the agent exits, start-space runs the command it is given, not the f
 	]);
 });
 
+test('start-space --companion-only starts no agent where a switch starts it', async () => {
+	const {terminals, socket} = await terminalCore();
+	const started = await startSpace(socket, '--companion-only', '--', 'claude');
+	expect(started.status, started.stderr).toBe(0);
+	expect(terminals.map(t => t.labels[KIND_LABEL])).toStrictEqual(['companion']);
+});
+
 test('start-space --no-agent leaves shells in both terminals', async () => {
 	const {terminals, socket} = await terminalCore();
 

@@ -112,12 +112,12 @@ A station chef is a space whose agent coordinates an epic end to end with the [`
 - A move back to an agent the space ran before resumes that agent's own conversation, with a handoff of what was done since
 - A skill the new agent doesn't have is handed over as text
 
-The new agent reads the handoff a page at a time (`space_handoff_read` or `pappardelle handoff read`) and then records the task, its next step and the decisions that still hold (`space_handoff_accept`). The move holds only once it has. An agent that ends, or goes idle twice without recording it, is taken out and the old agent comes back in its own conversation, unless the new one had already changed something: then it stays, and you are told.
+The new agent reads the handoff a page at a time (`space_handoff_read` or `pappardelle handoff read`) and then records the task, its next step and the decisions that still hold (`space_handoff_accept`). The move holds only once it has. An agent that ends, or goes idle twice without recording it, is taken out and the old agent comes back in its own conversation, unless the new one had already changed something: then it stays, and you are told. A question or permission prompt of the new agent waits for its answer, however long that takes.
 
 - A space in the middle of a turn is refused without `--interrupt`
-- While a move is under way, nothing else starts the space's agent or types to it, and scheduled messages wait for the new agent. `spaces_list` shows it as `switching`
+- While a move is under way, nothing else starts the space's agent or types to it, and scheduled messages wait for the new agent. `spaces_list` shows it as `switching`, with `cutOff` when the process that carried it out has died: the new agent can still take the handoff up, or you switch again
 - The new agent takes over the space's scheduled messages. An `after_limit` wake-up, which waited for the old account, is dropped once the work is taken up
-- `space_switch_agent` returns once the move has started, and the space's supervisor gets a `[from pappardelle]` note with the outcome. The command waits for it, unless given `--no-wait`
+- `space_switch_agent` returns once the move has started, and the space's supervisor gets a `[from pappardelle]` note with the outcome, tried again for 30 minutes while a draft or prompt is in its way. The command waits for it, unless given `--no-wait`
 - Opening a space on another agent profile than it last ran (`pappardelle --agent-profile NAME STE-20`, or `a` in the new-session profile picker) goes through the same handoff
 
 ## Approval guardrails and supervision

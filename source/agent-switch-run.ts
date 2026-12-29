@@ -13,7 +13,6 @@ import {
 	type Stint,
 	type SwitchOutcome,
 	type TakeUpSeen,
-	type TakeUpTimes,
 } from './agent-switch.ts';
 import {isEndedAgentState, type AgentStateRead} from './agent-state.ts';
 import type {EnsureOutcome, KillOutcome} from './backend-port.ts';
@@ -53,7 +52,10 @@ export type SwitchRunDeps = {
 		old: OldAgent,
 		attempt: StartAttempt,
 	): Promise<void>;
-	/** Ends the agent and all it started, wherever its CLI runs it. */
+	/**
+	 * Ends the agent and all it started, wherever its CLI runs it. `queued`:
+	 * the messages it took out of the CLI's queue, also when it then failed.
+	 */
 	endAgent(): Promise<KillOutcome & {queued?: string[]}>;
 	start(start: SwitchStart): Promise<EnsureOutcome>;
 	/** Puts back the profile and the conversations recorded before the switch. */
@@ -63,17 +65,17 @@ export type SwitchRunDeps = {
 	/** Whether the new agent did more than read since `mark`. */
 	didWork(mark: string): Promise<boolean>;
 	remind(): Promise<void>;
-	times?: TakeUpTimes;
-	/** How long a space that switches itself has to end its turn. */
-	ownTurnMs?: number;
+	/** Drops what was kept for the old agent only. */
+	takenUp(): Promise<void>;
 };
 
 const TICK_MS = 2000;
+/** How long a space that switches itself has to end its turn. */
 const OWN_TURN_MS = 2 * 60_000;
 
 /** Waits for the end of the turn in which an agent asked for its own switch. */
 async function ownTurnEnd(deps: SwitchRunDeps): Promise<AgentStateRead> {
-	const deadline = deps.now().getTime() + (deps.ownTurnMs ?? OWN_TURN_MS);
+	const deadline = deps.now().getTime() + OWN_TURN_MS;
 	for (;;) {
 		const read = await deps.readState();
 		if (
@@ -89,12 +91,15 @@ async function ownTurnEnd(deps: SwitchRunDeps): Promise<AgentStateRead> {
 type Attempted =
 	| {kind: 'taken-up'}
 	| {kind: 'left-running'; reason: string}
-	| {kind: 'failed'; reason: string};
+	/** It had done work, and then it ended. */
+	| {kind: 'stopped'; reason: string}
+	/** `ran`: it was up, so whoever opened the space was told it has an agent. */
+	| {kind: 'failed'; reason: string; ran: boolean};
 
 async function awaitTakeUp(
 	id: string,
 	deps: SwitchRunDeps,
-): Promise<Attempted> {
+): Promise<{kind: 'taken-up'} | {kind: 'given-up'; reason: string}> {
 	const begun = deps.now().getTime();
 	let lastLook = begun;
 	let state: TakeUpSeen['state'] = null;
@@ -115,25 +120,19 @@ async function awaitTakeUp(
 		}
 
 		ran ||= state !== null && !isEndedAgentState(state);
-		const verdict = judgeTakeUp(
-			{
-				accepted: Boolean(deps.switches.get(id)?.takeUp),
-				state,
-				inStateMs: now - stateSince,
-				sinceStartMs: now - begun,
-				activeMs,
-				ran,
-				reminded,
-			},
-			deps.times ?? TAKE_UP_TIMES,
-		);
+		const verdict = judgeTakeUp({
+			accepted: Boolean(deps.switches.get(id)?.takeUp),
+			state,
+			inStateMs: now - stateSince,
+			sinceStartMs: now - begun,
+			activeMs,
+			ran,
+			reminded,
+		});
 		switch (verdict.kind) {
-			case 'taken-up': {
-				return verdict;
-			}
-
+			case 'taken-up':
 			case 'given-up': {
-				return {kind: 'failed', reason: verdict.reason};
+				return verdict;
 			}
 
 			case 'remind': {
@@ -157,49 +156,69 @@ async function attempt(
 	write: () => Promise<void>,
 	deps: SwitchRunDeps,
 ): Promise<Attempted> {
+	const failed = (reason: string) =>
+		({kind: 'failed', reason, ran: false}) as const;
 	try {
 		await deps.switches.update(id, {phase: 'starting'});
 		await write();
 		await deps.switches.clearReads(id);
 	} catch (error) {
-		return {
-			kind: 'failed',
-			reason: `the handoff could not be written (${(error as Error).message})`,
-		};
+		return failed(
+			`the handoff could not be written (${(error as Error).message})`,
+		);
 	}
 
+	if (!deps.spaceOpen()) return failed('the space was closed');
 	const start = async () =>
 		deps.start({
 			agentProfile: to.agentProfile,
 			conversation,
 			prompt: {kind: 'handoff'},
 		});
-	let started = await start();
-	// Something else started an agent since the old one ended, and it isn't on
-	// the handoff.
-	if (started.kind === 'running') {
-		const ended = await deps.endAgent();
-		started = ended.kind === 'killed' ? await start() : started;
+	let started;
+	try {
+		started = await start();
+		// Something else started an agent since the old one ended, and it isn't
+		// on the handoff.
+		if (started.kind === 'running') {
+			const ended = await deps.endAgent();
+			started = ended.kind === 'killed' ? await start() : started;
+		}
+	} catch (error) {
+		return failed(`it could not be started (${(error as Error).message})`);
 	}
 
 	if (started.kind !== 'started')
-		return {
-			kind: 'failed',
-			reason:
-				'reason' in started
-					? `it could not be started (${started.reason})`
-					: 'another agent runs in the space',
-		};
+		return failed(
+			'reason' in started
+				? `it could not be started (${started.reason})`
+				: 'another agent runs in the space',
+		);
+	// Closed while it started, so the close did not find it.
+	if (!deps.spaceOpen()) {
+		await deps.endAgent();
+		return failed('the space was closed');
+	}
+
 	// Taken after the start, which writes the agent's own files in the worktree.
 	const mark = await deps.markWorktree();
 	await deps.switches.update(id, {phase: 'awaiting'});
 	const result = await awaitTakeUp(id, deps);
-	if (result.kind !== 'failed') return result;
-	if (await deps.didWork(mark))
-		return {kind: 'left-running', reason: result.reason};
+	if (result.kind === 'taken-up') return result;
+	if (await deps.didWork(mark)) {
+		const read = await deps.readState();
+		return read.kind === 'report' && isEndedAgentState(read.report.state)
+			? {
+					kind: 'stopped',
+					reason: `${result.reason}, after it had done work`,
+				}
+			: {kind: 'left-running', reason: result.reason};
+	}
+
+	if (!(await deps.switches.giveUp(id))) return {kind: 'taken-up'};
 	const ended = await deps.endAgent();
 	return ended.kind === 'killed'
-		? result
+		? {kind: 'failed', reason: result.reason, ran: true}
 		: {
 				kind: 'left-running',
 				reason: `${result.reason}, and it could not be ended`,
@@ -249,14 +268,15 @@ function returnPrompt(
 async function goBack(
 	row: AgentSwitch,
 	old: OldAgent,
-	reason: string,
+	{reason, ran}: {reason: string; ran: boolean},
 	deps: SwitchRunDeps,
 ): Promise<SwitchOutcome> {
 	await deps.switches.update(row.id, {phase: 'going-back'});
 	await deps.restoreRecords();
 	if (!deps.spaceOpen()) return {kind: 'stopped', reason};
-	// It had ended before the switch, so ended is how it was.
-	if (old.stopped.kind === 'not-running')
+	// It had ended before the switch, so ended is how it was. A space that was
+	// opened for the new agent is open now, and gets the old one instead.
+	if (old.stopped.kind === 'not-running' && !(row.reopen && ran))
 		return {kind: 'nothing-changed', reason};
 	const {agentProfile, sessionId} = row.from;
 	if (sessionId === null)
@@ -274,16 +294,18 @@ async function goBack(
 			kind: 'stopped',
 			reason: `${reason}, and ${agentProfile} could not be started again`,
 		};
-	const {launchMs} = deps.times ?? TAKE_UP_TIMES;
-	const deadline = deps.now().getTime() + launchMs;
-	let ran = false;
+	const deadline = deps.now().getTime() + TAKE_UP_TIMES.launchMs;
+	let upSince: number | null = null;
 	for (;;) {
 		const read = await deps.readState();
-		const up = read.kind === 'report' && !isEndedAgentState(read.report.state);
-		// Seen twice, since a resume that fails leaves its shell a moment later.
-		if (up && ran) return {kind: 'went-back', reason};
-		ran = up;
-		if (deps.now().getTime() >= deadline)
+		const now = deps.now().getTime();
+		if (read.kind === 'report' && !isEndedAgentState(read.report.state)) {
+			upSince ??= now;
+			// A resume that fails leaves its shell a moment later.
+			if (now - upSince >= TICK_MS) return {kind: 'went-back', reason};
+		} else upSince = null;
+
+		if (now >= deadline)
 			return {
 				kind: 'stopped',
 				reason: `${reason}, and ${agentProfile} did not come back`,
@@ -298,6 +320,7 @@ export async function runAgentSwitch(
 	deps: SwitchRunDeps,
 ): Promise<SwitchOutcome> {
 	const outcome = await carryOut(id, deps);
+	if (outcome.kind === 'taken-up') await deps.takenUp();
 	await deps.switches.finish(id, outcome);
 	return outcome;
 }
@@ -312,18 +335,17 @@ async function carryOut(
 		kind: 'nothing-changed',
 		reason,
 	});
-	const read =
-		row.requestedBy === row.key
-			? await ownTurnEnd(deps)
-			: await deps.readState();
-	if (read.kind !== 'report')
-		return unchanged(`its terminal can't be reached (${read.reason})`);
-	if (
-		read.report.state === 'working' &&
-		!row.interrupt &&
-		row.requestedBy !== row.key
-	)
-		return unchanged('it is in the middle of a turn');
+	const own = row.requestedBy === row.key;
+	const mayInterrupt = row.interrupt || own;
+	const refusal = (read: AgentStateRead) =>
+		read.kind === 'report'
+			? read.report.state === 'working' && !mayInterrupt
+				? 'it is in the middle of a turn'
+				: null
+			: `its terminal can't be reached (${read.reason})`;
+	let read = own ? await ownTurnEnd(deps) : await deps.readState();
+	let refused = refusal(read);
+	if (refused !== null) return unchanged(refused);
 	let old = await deps.describeOld(read);
 	const history = deps.switches.list(row.key).filter(past => past.id !== id);
 	const plan = () => {
@@ -342,33 +364,43 @@ async function carryOut(
 		);
 	}
 
+	// Building it takes a while, in which someone may have given it work.
+	read = await deps.readState();
+	refused = refusal(read);
+	if (refused !== null) return unchanged(refused);
+	old = await deps.describeOld(read);
 	const ended = await deps.endAgent();
+	old = {...old, queued: [...old.queued, ...(ended.queued ?? [])]};
 	if (ended.kind !== 'killed') {
 		const reason = `${row.from.agentProfile} could not be ended (${ended.reason})`;
 		const after = await deps.readState();
 		return after.kind === 'report' && isEndedAgentState(after.report.state)
-			? goBack(row, old, reason, deps)
+			? goBack(row, old, {reason, ran: false}, deps)
 			: unchanged(reason);
 	}
 
-	old = {...old, queued: [...old.queued, ...(ended.queued ?? [])]};
 	const endedAt = deps.now().toISOString();
 	await deps.switches.update(id, {phase: 'starting', startedAt: endedAt});
 	row = {...row, startedAt: endedAt};
-	const {stints, attempts} = plan();
-	let reason = '';
-	for (const each of attempts) {
-		if (!deps.spaceOpen())
-			return {kind: 'stopped', reason: 'the space was closed'};
-		const result = await attempt(
-			row,
-			each,
-			async () => deps.writeHandoff(stints, old, each),
-			deps,
-		);
-		if (result.kind !== 'failed') return result;
-		({reason} = result);
+	let failure = {reason: '', ran: false};
+	try {
+		const {stints, attempts} = plan();
+		for (const each of attempts) {
+			if (!deps.spaceOpen())
+				return {kind: 'stopped', reason: 'the space was closed'};
+			const result = await attempt(
+				row,
+				each,
+				async () => deps.writeHandoff(stints, old, each),
+				deps,
+			);
+			if (result.kind !== 'failed') return result;
+			failure = {reason: result.reason, ran: failure.ran || result.ran};
+		}
+	} catch (error) {
+		await deps.endAgent();
+		failure = {...failure, reason: (error as Error).message};
 	}
 
-	return goBack(row, old, reason, deps);
+	return goBack(row, old, failure, deps);
 }

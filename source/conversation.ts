@@ -121,16 +121,10 @@ export function toldEvents(text: string): ConversationEvent[] {
 		: [told];
 }
 
-export function text(value: unknown): string {
-	return typeof value === 'string' ? value : '';
-}
-
-export function records(value: unknown): Array<Record<string, unknown>> {
-	return Array.isArray(value) ? value.filter(item => isRecord(item)) : [];
-}
-
 export function progressStatus(value: unknown): ProgressStep['status'] {
-	return value === 'completed' || value === 'in_progress' ? value : 'pending';
+	// Agy says done.
+	if (value === 'completed' || value === 'done') return 'completed';
+	return value === 'in_progress' ? value : 'pending';
 }
 
 /** The events of a conversation, with the lookups the readers share. */

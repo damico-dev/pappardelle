@@ -625,16 +625,12 @@ test('a space moving to another agent says so until the switch is over', async (
 	await agentSwitches.begin({
 		id: 'one',
 		key: 'STA-1',
-		from: {
-			agentProfile: 'opus',
-			cli: 'claude',
-			sessionId: null,
-			transcript: null,
-		},
+		from: {agentProfile: 'opus', cli: 'claude', sessionId: null},
 		to: {agentProfile: 'sol', cli: 'codex'},
 		requestedBy: null,
 		note: null,
 		interrupt: false,
+		reopen: false,
 		startedAt: new Date().toISOString(),
 		runner: null,
 		phase: 'ending',
@@ -650,6 +646,14 @@ test('a space moving to another agent says so until the switch is over', async (
 		expect.arrayContaining([
 			['STA-1', {id: 'one', from: 'opus', to: 'sol'}],
 			['STA-2', undefined],
+		]),
+	);
+	await agentSwitches.update('one', {
+		runner: {pid: process.pid, started: 'another process with this pid'},
+	});
+	expect(await switching()).toEqual(
+		expect.arrayContaining([
+			['STA-1', {id: 'one', from: 'opus', to: 'sol', cutOff: true}],
 		]),
 	);
 	await agentSwitches.finish('one', {kind: 'stopped', reason: 'closed'});

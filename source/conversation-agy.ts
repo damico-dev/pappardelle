@@ -4,14 +4,12 @@
 import {
 	EventLog,
 	progressStatus,
-	records,
-	text,
 	toldEvents,
 	type Conversation,
 	type ConversationEvent,
 	type TranscriptReader,
 } from './conversation.ts';
-import {isRecord} from './is-record.ts';
+import {isRecord, records, text} from './is-record.ts';
 import {extractAgyUserText} from './space-state.ts';
 
 type Ran = Extract<ConversationEvent, {kind: 'ran'}>;

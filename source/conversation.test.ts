@@ -323,7 +323,7 @@ test('agy: results belong to the calls before them, in order', () => {
 				{name: 'run_command', args: {CommandLine: 'bun run build'}},
 				{
 					name: 'update_steps',
-					args: {steps: [{title: 'Test', status: 'completed'}]},
+					args: {steps: [{title: 'Test', status: 'done'}]},
 				},
 			],
 		},

@@ -4,14 +4,12 @@ import path from 'node:path';
 import {
 	EventLog,
 	progressStatus,
-	records,
-	text,
 	type AskedQuestion,
 	type Conversation,
 	type ConversationEvent,
 	type TranscriptReader,
 } from './conversation.ts';
-import {isRecord} from './is-record.ts';
+import {isRecord, records, text} from './is-record.ts';
 
 type Ran = Extract<ConversationEvent, {kind: 'ran'}>;
 type PendingCall = {
