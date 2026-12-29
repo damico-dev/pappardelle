@@ -5,7 +5,7 @@
 // Rex runs only on a server of the check's own, started here.
 
 import assert from 'node:assert/strict';
-import {execFileSync, spawn} from 'node:child_process';
+import {execFileSync} from 'node:child_process';
 import {
 	chmodSync,
 	existsSync,
@@ -13,39 +13,14 @@ import {
 	readFileSync,
 	writeFileSync,
 } from 'node:fs';
-import {once} from 'node:events';
 import {homedir} from 'node:os';
 import path from 'node:path';
-import {
-	ensuredRunning,
-	prepareAgentLaunch,
-	prepareCompanionLaunch,
-	resolveSpaceLaunch,
-	storedLaunchOf,
-} from '../source/agent-launch.ts';
-import {
-	createBackend,
-	processBackendDeps,
-	readSettings,
-} from '../source/backends.ts';
-import {configPathsOf} from '../source/config.ts';
-import {fileConfigSource, openConfig} from '../source/config-repository.ts';
-import {newSpaceIdentity} from '../source/space-identity.ts';
-import {readCheckout, requireCheckout} from '../source/space-target.ts';
-import {createStateDaos} from '../source/state-daos.ts';
-import {prepareStateDb} from '../source/state-prepare.ts';
-import {
-	StatusHarness,
-	projectRoot,
-	untilSeen,
-} from './program-status-harness.ts';
+import {StatusHarness, untilSeen} from './program-status-harness.ts';
+import {projectRoot} from './source-binary.ts';
+import {startBackend, stopBackend, switchSpace} from './switch-space.ts';
 import type {StubPlan, StubRun} from './switch-agent-stub.ts';
 
 export const KEY = 'demo-1';
-export const backendName = process.argv.includes('--backend=rex')
-	? 'rex'
-	: 'tmux';
-
 export type SwitchFixture = Awaited<ReturnType<typeof build>>;
 
 /** Runs `check` against a new fixture, and stops all it started. */
@@ -60,23 +35,20 @@ export async function withSwitchFixture(
 	);
 	const harness = new StatusHarness();
 	const originalDirectory = process.cwd();
-	const pidFile = path.join(harness.root, 'rex.pid');
 	try {
-		const fixture = await build(harness, pidFile, config);
+		const fixture = await build(harness, config);
 		await check(fixture);
 		await fixture.runtime.kill(fixture.space);
 		fixture.daos.disconnectStatusDaemon();
 	} finally {
 		process.chdir(originalDirectory);
-		if (existsSync(pidFile))
-			process.kill(Number(readFileSync(pidFile, 'utf8')));
+		stopBackend(harness);
 		await harness.cleanup();
 	}
 }
 
 async function build(
 	harness: StatusHarness,
-	pidFile: string,
 	extraConfig: Record<string, unknown>,
 ) {
 	const bin = path.join(harness.root, 'bin');
@@ -119,7 +91,6 @@ for word in "$@"; do case "$word" in demo-*) id=$word ;; esac; done
 printf '[{"id":"%s","title":"Paint the shed","description":"All four walls","status":"open"}]\\n' "$id"`,
 	);
 	process.env['PATH'] = `${bin}:${process.env['PATH']}`;
-	process.env['PAPPARDELLE_BACKEND'] = backendName;
 
 	const git = (cwd: string, ...args: string[]) =>
 		execFileSync(
@@ -158,36 +129,7 @@ printf '[{"id":"%s","title":"Paint the shed","description":"All four walls","sta
 	git(main, 'worktree', 'add', '--quiet', '-b', KEY, worktree);
 	writeFileSync(path.join(worktree, 'half-done.txt'), 'a wall\n');
 
-	if (backendName === 'rex') {
-		const socket = path.join(harness.root, 'rex.sock');
-		process.env['REX_SERVER'] = `unix://${socket}`;
-		// An orphan, as a user's is: the agents' hooks look for the shell that
-		// started the agent, and would find the check's own above the server.
-		execFileSync(
-			'setsid',
-			[
-				'--fork',
-				'sh',
-				'-c',
-				'echo $$ > "$1"; shift; exec "$@"',
-				'sh',
-				pidFile,
-				'rex',
-				'server',
-				'run',
-				'--listen',
-				`unix://${socket}`,
-				'--config',
-				path.join(harness.root, 'init.lua'),
-				'--state-dir',
-				path.join(harness.root, 'rex-state'),
-				'--restore=false',
-				'--log-level=error',
-			],
-			{stdio: 'ignore'},
-		);
-		await untilSeen(() => existsSync(socket), Boolean, 'the Rex server starts');
-	}
+	await startBackend(harness);
 
 	const plan = (behaviours: StubPlan) => {
 		writeFileSync(
@@ -197,31 +139,7 @@ printf '[{"id":"%s","title":"Paint the shed","description":"All four walls","sta
 	};
 	plan({opus: 'take-up', sonnet: 'take-up', sol: 'take-up', neon: 'take-up'});
 
-	process.chdir(main);
-	const checkout = requireCheckout(readCheckout(process.env));
-	const repo = checkout.repoName;
-	await prepareStateDb({stateDir: harness.stateDir});
-	const daos = createStateDaos({repo, stateDir: harness.stateDir});
-	await daos.spaceIdentities.record(
-		newSpaceIdentity({
-			repo,
-			key: KEY,
-			worktreePath: worktree,
-			socket: harness.socket,
-		}),
-	);
-	await daos.registry.add(KEY);
-	const config = await openConfig(
-		fileConfigSource({paths: configPathsOf({kind: 'checkout', checkout})}),
-	);
-	const {runtime} = createBackend(
-		backendName,
-		await processBackendDeps(daos, {
-			settings: await readSettings(process.env),
-			config,
-			checkout,
-		}),
-	);
+	const space = await switchSpace({harness, main, worktree, key: KEY});
 
 	const runs = (): StubRun[] => {
 		const file = path.join(harness.root, 'runs.jsonl');
@@ -243,92 +161,22 @@ printf '[{"id":"%s","title":"Paint the shed","description":"All four walls","sta
 		assert.equal(run.profile, profile);
 		return run;
 	};
-
-	const space = {repo, key: KEY};
-	const context = {
-		backend: backendName,
-		mainRepoRoot: () => main,
-		worktreePath: async () => worktree,
-		stateDb: daos.dbPath,
-		states: daos.spaceState,
-	} as const;
-
 	/** Opens the space on its first agent, at work on `prompt`. */
 	const open = async (prompt: string) => {
-		const launch = resolveSpaceLaunch(
-			KEY,
-			undefined,
-			config.current().load,
-			storedLaunchOf(KEY, daos),
-			repo,
-		);
-		assert.ok(launch.kind === 'launch', JSON.stringify(launch));
-		const {agent} = launch;
-		const first = await runtime.ensureAgent(space, {
-			kind: 'start',
-			prepare: async () =>
-				prepareAgentLaunch(
-					space,
-					{
-						...agent,
-						launch: {rules: false, ...agent.launch, prompt},
-					},
-					context,
-				),
-		});
-		assert.ok(ensuredRunning(first), JSON.stringify(first));
-		await runtime.ensureCompanion(space, {
-			kind: 'start',
-			prepare: async () =>
-				prepareCompanionLaunch(space, {command: 'cat'}, context),
-		});
-		const opus = await nextRun(0, 'opus');
-		return opus;
+		await space.open(prompt);
+		return nextRun(0, 'opus');
 	};
-
-	const run = (args: string[], env: NodeJS.ProcessEnv = {}) =>
-		spawn(
-			process.execPath,
-			[path.join(projectRoot, 'source/cli.tsx'), ...args],
-			{cwd: main, env: {...process.env, ...env}},
-		);
-	const cli = async (...args: string[]) => {
-		const child = run(args);
-		let text = '';
-		const said = (chunk: unknown) => {
-			text += String(chunk);
-		};
-
-		child.stdout.on('data', said);
-		child.stderr.on('data', said);
-		const [status] = (await once(child, 'close')) as [number | null];
-		return {status, text};
-	};
-
-	const switchTo = async (profile: string, ...args: string[]) =>
-		cli('switch-agent', KEY, '--agent-profile', profile, ...args);
-	const recorded = () => daos.spaceState.read(KEY)?.agentProfile?.name;
 
 	return {
+		...space,
 		harness,
 		bin,
 		main,
-		worktree,
 		script,
 		git,
 		plan,
-		repo,
-		daos,
-		config,
-		runtime,
 		runs,
 		nextRun,
-		space,
-		context,
 		open,
-		run,
-		cli,
-		switchTo,
-		recorded,
 	};
 }

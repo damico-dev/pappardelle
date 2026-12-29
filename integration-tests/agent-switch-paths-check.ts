@@ -10,11 +10,11 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import path from 'node:path';
 import {isPidAlive} from '../source/file-lock.ts';
-import {projectRoot, untilSeen} from './program-status-harness.ts';
+import {untilSeen} from './program-status-harness.ts';
 import {KEY, withSwitchFixture} from './switch-agent-fixture.ts';
+import {SOURCE_BINARY, projectRoot} from './source-binary.ts';
 
 const OPENED = 'demo-2';
-const source = (file: string) => path.join(projectRoot, 'source', file);
 
 const CONFIG = {
 	terminal: {app: 'none'},
@@ -50,18 +50,7 @@ await withSwitchFixture(CONFIG, async fixture => {
 	git(main, 'remote', 'add', 'origin', origin);
 	git(main, 'push', '--quiet', '-u', 'origin', 'main');
 	git(main, 'remote', 'set-head', 'origin', 'main');
-	script(
-		'pappardelle-source',
-		`entry=$1
-case "$entry" in
---internal-state) shift; set -- '${source('state-cli.ts')}' "$@" ;;
---internal-runtime) shift; set -- '${source('runtime-cli.ts')}' "$@" ;;
---internal-status-monitor) shift; set -- '${source('program-status-monitor-cli.ts')}' "$@" ;;
---internal-codex-daemon) shift; set -- '${source('codex-daemon-cli.ts')}' "$@" ;;
-*) set -- '${source('cli.tsx')}' "$@" ;;
-esac
-exec '${process.execPath}' --no-env-file --config=/dev/null "$@"`,
-	);
+	script('pappardelle-source', SOURCE_BINARY);
 	const idow = async (agentProfile: string) => {
 		const child = spawn(
 			path.join(projectRoot, 'scripts/idow'),

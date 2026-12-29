@@ -29,30 +29,53 @@ export const mayBeLimit = ({error}: TurnFailure): boolean =>
 
 const LIMIT_MESSAGE = /\bhit your\b.*\blimit\b/i;
 const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-// `resets 3:45pm` and `resets Mon 12:00am`. Any other form, such as one with a
-// time zone, is left unread.
+// `resets 3am (America/New_York)`, `resets Mon 12:00am`. Any other form is
+// left unread.
 const RESETS =
-	/\bresets (?:(sun|mon|tue|wed|thu|fri|sat) )?(\d{1,2})(?::(\d{2}))? ?([ap])m\s*(?:$|[·.\n])/i;
+	/\bresets (?:(sun|mon|tue|wed|thu|fri|sat) )?(\d{1,2})(?::(\d{2}))? ?([ap])m(?: \(([\w+\-/]+)\))?\s*(?:$|[·.\n])/i;
+
+const MINUTE = 60_000;
+const DAY = 24 * 60;
+
+/** The weekday and the minute of the day a clock in `timeZone` shows. */
+function clockIn(timeZone: string | undefined, at: number) {
+	const parts = new Intl.DateTimeFormat('en-US', {
+		timeZone,
+		weekday: 'short',
+		hour: 'numeric',
+		minute: 'numeric',
+		hourCycle: 'h23',
+	}).formatToParts(at);
+	const part = (type: string) =>
+		parts.find(found => found.type === type)?.value ?? '';
+	return {
+		day: DAYS.indexOf(part('weekday').toLowerCase()),
+		minute: Number(part('hour')) * 60 + Number(part('minute')),
+	};
+}
 
 /** The first such time after the turn ended. */
 function resetIn(message: string, stoppedAt: number): Date | null {
 	const match = RESETS.exec(message);
 	if (!match) return null;
-	const [, day, hour, minute, half] = match;
-	const reset = new Date(stoppedAt);
-	reset.setHours(
-		(Number(hour) % 12) + (half!.toLowerCase() === 'p' ? 12 : 0),
-		Number(minute ?? 0),
-		0,
-		0,
-	);
-	const daysAhead = day
-		? (DAYS.indexOf(day.toLowerCase()) - reset.getDay() + 7) % 7
-		: 0;
-	reset.setDate(reset.getDate() + daysAhead);
-	if (reset.getTime() <= stoppedAt)
-		reset.setDate(reset.getDate() + (day ? 7 : 1));
-	return reset;
+	const [, day, hour, minute, half, timeZone] = match;
+	const wanted =
+		((Number(hour) % 12) + (half!.toLowerCase() === 'p' ? 12 : 0)) * 60 +
+		Number(minute ?? 0);
+	const next = (Math.floor(stoppedAt / MINUTE) + 1) * MINUTE;
+	try {
+		const from = clockIn(timeZone, next);
+		const days = day ? (DAYS.indexOf(day.toLowerCase()) - from.day + 7) % 7 : 0;
+		const cycle = (day ? 7 : 1) * DAY;
+		const ahead = (days * DAY + wanted - from.minute + cycle) % cycle;
+		const reset = next + ahead * MINUTE;
+		// The clocks may change on the way there.
+		const off = wanted - clockIn(timeZone, reset).minute;
+		return new Date(reset + (((off + DAY * 1.5) % DAY) - DAY / 2) * MINUTE);
+	} catch {
+		// Not a time zone this system knows.
+		return null;
+	}
 }
 
 /**

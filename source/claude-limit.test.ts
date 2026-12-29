@@ -21,7 +21,7 @@ test("where brigade can't tell, Claude's text says whether it was the limit, and
 	expect(resetOf("You've hit your weekly limit · resets Mon 12:00am")).toEqual(
 		new Date(2027, 0, 4, 0, 0),
 	);
-	expect(resetOf("You've hit your Opus limit · resets 3pm (Asia/Tokyo)")).toBe(
+	expect(resetOf("You've hit your session limit · resets 1am (Nowhere)")).toBe(
 		null,
 	);
 	expect(resetOf("You've hit your monthly spend limit")).toBe(null);
@@ -33,6 +33,34 @@ test("where brigade can't tell, Claude's text says whether it was the limit, and
 			STOPPED,
 		),
 	).toBe(null);
+});
+
+test.each([
+	[
+		"You've hit your 5-hour limit · resets 12:40am (America/New_York)",
+		'2026-12-28T20:50:00Z',
+		'2026-12-29T05:40:00Z',
+	],
+	[
+		"You've hit your Opus limit · resets 3pm (Asia/Tokyo). /model to switch models.",
+		'2026-12-28T20:50:00Z',
+		'2026-12-29T06:00:00Z',
+	],
+	[
+		"You've hit your weekly limit · resets Mon 9am (America/New_York)",
+		// The Friday before the clocks go forward.
+		'2027-03-12T20:00:00Z',
+		'2027-03-15T13:00:00Z',
+	],
+])('%s, said at %s, is %s', (message, stopped, reset) => {
+	const at = Date.parse(stopped);
+	expect(
+		limitBehind(
+			{error: 'rate_limit', message, at},
+			null,
+			new Date(at),
+		)?.resetAt?.toISOString(),
+	).toBe(new Date(reset).toISOString());
 });
 
 test("brigade's room on the account decides over Claude's text", () => {

@@ -14,11 +14,8 @@ import {
 	runStatusTmux,
 	shellQuoteStatus,
 } from '../source/program-status-monitor.ts';
-import {
-	StatusHarness,
-	projectRoot,
-	untilSeen,
-} from './program-status-harness.ts';
+import {StatusHarness, untilSeen} from './program-status-harness.ts';
+import {projectRoot} from './source-binary.ts';
 
 const harness = new StatusHarness();
 const previousPath = process.env['PATH'];
