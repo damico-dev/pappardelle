@@ -2015,6 +2015,14 @@ function resolveAgentProfile(
 	};
 }
 
+/** An agent CLI as it comes, with no settings of the user's, under `name`. */
+export function bareAgentProfile(
+	name: string,
+	command: string,
+): ResolvedAgentProfile {
+	return resolveAgentProfile(name, {command});
+}
+
 /**
  * What getAgentProfile returns for a config with no agent profile settings.
  * buildAgentResumeCommand defaults to it.

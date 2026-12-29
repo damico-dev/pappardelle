@@ -140,6 +140,43 @@ test.each(['herdr', 'herdr-app'])(
 	},
 );
 
+// --agent-profile on a space that ran before asks for a move: the new agent is
+// to go on with the old one's work, not to start from nothing.
+test('idow hands a reopened space over to the agent profile it is given', async () => {
+	const fixture = setup();
+	fs.writeFileSync(
+		path.join(fixture.main, '.pappardelle.local.yml'),
+		stringify({agent_profiles: {codex: {command: 'codex'}}}),
+	);
+	const launch = path.join(fixture.runtimeCalls, 'switch-agent');
+	await fixture.run();
+	expect(fs.existsSync(launch)).toBe(false);
+
+	const reopen = async (exit: string) =>
+		fixture.run({
+			open: true,
+			agentProfile: 'codex',
+			extraEnv: {IDOW_TEST_SWITCH: exit},
+		});
+	expect(await reopen('0')).toMatch(
+		'Moved from the agent it ran before to codex',
+	);
+	expect(fs.readFileSync(launch, 'utf8').trim().split('\n')).toStrictEqual([
+		'switch-agent',
+		'--reopen',
+		'--agent-profile',
+		'codex',
+		'--',
+		'test-abc',
+	]);
+	expect(await reopen('3')).toMatch(
+		'Starting codex without a handoff: stub switch',
+	);
+	expect(String(await rejectionOf(reopen('1')))).toMatch(
+		'Could not move test-abc to codex: stub switch',
+	);
+});
+
 // beads takes an ID such as -eird-1, which idow could file as a description and
 // its commands read as an option. The fixture stands in for create-worktree.sh,
 // which refuses it.

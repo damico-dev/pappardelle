@@ -11,6 +11,7 @@ export const CLI_HELP = `
     $ pappardelle station-chef [issue-key]
     $ pappardelle promote [issue-key]
     $ pappardelle reparent <issue-key>... (--parent <key> | --detach)
+    $ pappardelle switch-agent <issue-key> --agent-profile <name>
     $ pappardelle send <issue-key> --keys <key>...
     $ pappardelle spaces [--json]
     $ pappardelle space get [issue-key] [--json] [--field <name>]... [--agent-profile <name>]
@@ -53,6 +54,9 @@ export const CLI_HELP = `
     reparent <key>... (--parent <key> | --detach)
                      Move spaces under another parent, adopt spaces under
                      one, or detach them. See pappardelle reparent --help
+    switch-agent <key> --agent-profile <name>
+                     Move a space's work to another agent, with a handoff.
+                     See pappardelle switch-agent --help
     send <key> --keys <key>
                      Press keys (tmux key names such as Escape, S-Tab, C-c,
                      M-Enter, C-Left, F5, PageUp, or one character) in the

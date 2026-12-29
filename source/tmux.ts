@@ -177,7 +177,7 @@ export function tmuxRunner(
 
 const runTmux = tmuxRunner();
 import {isPidAlive} from './file-lock.ts';
-import {hangUpSession} from './process-tree.ts';
+import {endTreeLeft, hangUpSession, processTree} from './process-tree.ts';
 import {
 	DEFAULT_RESOLVED_AGENT_PROFILE,
 	checkAgentProfile,
@@ -2125,6 +2125,32 @@ async function killAgentSession(
 		run,
 	);
 	return killed.kind === 'killed' ? legacyKilled : killed;
+}
+
+/**
+ * Ends a space's agent for good: its session, then the commands it ran in
+ * sessions of their own, which a hangup of the pane doesn't reach. Its resume
+ * record goes too, or the next start would bring it back.
+ */
+export async function endAgentForGood(
+	spaces: TmuxSpaces,
+	issueKey: string,
+	run: AsyncTmuxRunner = runTmux,
+): Promise<KillOutcome> {
+	const identity = storedIdentity(spaces.daos.spaceIdentities, issueKey);
+	if (!identity)
+		return {kind: 'failed', reason: `${issueKey} has no stored session names`};
+	const leader = Number(
+		await panePid(exactSessionTarget(identity.tmux.agentSession), async args =>
+			run(innerTmuxArgs(args, spaces.innerSocket)),
+		),
+	);
+	const tree = leader > 0 ? await processTree(leader, process.pid) : new Map();
+	const killed = await endAgentSession(spaces, issueKey, run);
+	if (killed.kind !== 'killed') return killed;
+	await endTreeLeft(leader, tree, process.pid);
+	await spaces.resumePanes.drop(issueKey, {kind: 'agent'});
+	return killed;
 }
 
 /** Ends the agent session of a space whose agent is back at its shell, so the next start launches it again. */

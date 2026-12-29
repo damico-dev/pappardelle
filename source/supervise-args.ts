@@ -1,6 +1,7 @@
 import {parseArgs, type ParseArgsConfig} from 'node:util';
 import {parseAgentKeys, type AgentKey} from './agent-keys.ts';
 import type {WaitTarget} from './agent-state.ts';
+import {HANDOFF_PARTS, type HandoffPart} from './handoff.ts';
 import {
 	decodeCursor,
 	WATCH_TARGETS,
@@ -22,6 +23,8 @@ export const SUPERVISE_VERBS = [
 	'holds',
 	'relay',
 	'reparent',
+	'switch-agent',
+	'handoff',
 	'tui',
 ] as const;
 
@@ -86,6 +89,24 @@ export type SuperviseCommand =
 	| {verb: 'relay'; keys: string[]}
 	/** `parent`: null detaches the spaces. */
 	| {verb: 'reparent'; keys: string[]; parent: string | null}
+	| {
+			verb: 'switch-agent';
+			key: string;
+			agentProfile: string;
+			interrupt: boolean;
+			note: string | null;
+			/** `reopen`: idow's, back once the new agent runs. */
+			mode: 'wait' | 'no-wait' | 'reopen';
+	  }
+	/** The detached process that carries a switch out. */
+	| {verb: 'switch-run'; id: string}
+	/** `key` null: the caller's own space. */
+	| {verb: 'handoff-read'; key: string | null; part: HandoffPart; page: number}
+	| {
+			verb: 'handoff-accept';
+			key: string | null;
+			takeUp: {task: string; nextStep: string; decisions: string[]};
+	  }
 	| {verb: 'relay-watch'; group: string}
 	| {verb: 'message'; key: string; from: string; text?: string}
 	| {verb: 'wake'; since?: WatchCursor}
@@ -116,6 +137,9 @@ export const superviseHelp = `
 	  $ pappardelle relay KEY...
 	  $ pappardelle message KEY --from SENDER [text]
 	  $ pappardelle reparent KEY... (--parent PARENT | --detach)
+	  $ pappardelle switch-agent KEY --agent-profile NAME [--interrupt] [--note TEXT] [--no-wait]
+	  $ pappardelle handoff read [--part NAME] [--page N]
+	  $ pappardelle handoff accept --task TEXT --next-step TEXT [--decision TEXT]...
 	  $ pappardelle schedule KEY --at TIME --message TEXT
 	  $ pappardelle schedule KEY --after-limit [--message TEXT]
 	  $ pappardelle schedule KEY --keep-going --every DURATION --nudge TEXT [--until TIME]
@@ -183,6 +207,20 @@ export const superviseHelp = `
 	              a station may move any space. Branches are never rewritten:
 	              the moved space is told when its branch carries commits its
 	              new base lacks
+	  switch-agent  End the space's agent and start it on the agent profile
+	              NAME, in the same worktree and branch, with the companion left
+	              alone. Only on the chef's word. The new agent goes on with a
+	              copy of the conversation where both profiles share one, and
+	              otherwise reads a handoff made from the transcript, git, the
+	              issue and Pappardelle's own records, so what was said here is
+	              sent to the new agent's vendor. The switch holds once the new
+	              agent has read the handoff and recorded its next step; if it
+	              never does, the old agent comes back, unless the new one had
+	              already changed something. Refused in the middle of a turn
+	              without --interrupt. Claude, Codex and agy only
+	  handoff     What the new agent uses in its own space: read prints one page
+	              of a part (${HANDOFF_PARTS.join(', ')}), and accept
+	              records that it took the work up
 	  schedule    Wake the agent with an OS timer: a message at a time, continue
 	              once a usage limit resets, or a nudge whenever it sits
 	              idle two checks in a row (dismisses Codex's model-switch offer
@@ -522,6 +560,76 @@ export function parseSuperviseArgs(argv: string[]): SuperviseCommand {
 					'Usage: pappardelle reparent KEY... (--parent PARENT | --detach)',
 				);
 			return {verb, keys: positionals, parent: parent ?? null};
+		}
+
+		case 'switch-agent': {
+			const {values, positionals} = parse(rest, {
+				'agent-profile': {type: 'string'},
+				interrupt: {type: 'boolean'},
+				note: {type: 'string'},
+				'no-wait': {type: 'boolean'},
+				// Pappardelle's own: idow's reopen, and the detached process.
+				reopen: {type: 'boolean'},
+				run: {type: 'string'},
+			});
+			if (typeof values.run === 'string')
+				return {verb: 'switch-run', id: values.run};
+			const [key] = positionals;
+			const agentProfile = (
+				values['agent-profile'] as string | undefined
+			)?.trim();
+			if (!key || positionals.length > 1 || !agentProfile)
+				throw new SuperviseUsageError(
+					'Usage: pappardelle switch-agent KEY --agent-profile NAME [--interrupt] [--note TEXT] [--no-wait]',
+				);
+			return {
+				verb,
+				key,
+				agentProfile,
+				interrupt: values.interrupt === true,
+				note: (values.note as string | undefined)?.trim() || null,
+				mode: values.reopen ? 'reopen' : values['no-wait'] ? 'no-wait' : 'wait',
+			};
+		}
+
+		case 'handoff': {
+			const {values, positionals} = parse(rest, {
+				space: {type: 'string'},
+				part: {type: 'string'},
+				page: {type: 'string'},
+				task: {type: 'string'},
+				'next-step': {type: 'string'},
+				decision: {type: 'string', multiple: true},
+			});
+			const usage = () =>
+				new SuperviseUsageError(
+					`Usage: pappardelle handoff read [--part ${HANDOFF_PARTS.join('|')}] [--page N], or pappardelle handoff accept --task TEXT --next-step TEXT [--decision TEXT]...`,
+				);
+			const key = (values.space as string | undefined) ?? null;
+			const [action] = positionals;
+			if (positionals.length !== 1) throw usage();
+			if (action === 'read') {
+				const named = (values.part as string | undefined) ?? 'handoff';
+				const part = HANDOFF_PARTS.find(each => each === named);
+				const page = Number(values.page ?? 1);
+				if (!part || !Number.isSafeInteger(page) || page < 1) throw usage();
+				return {verb: 'handoff-read', key, part, page};
+			}
+
+			const task = (values.task as string | undefined)?.trim();
+			const nextStep = (values['next-step'] as string | undefined)?.trim();
+			if (action !== 'accept' || !task || !nextStep) throw usage();
+			return {
+				verb: 'handoff-accept',
+				key,
+				takeUp: {
+					task,
+					nextStep,
+					decisions: ((values.decision as string[] | undefined) ?? [])
+						.map(decision => decision.trim())
+						.filter(Boolean),
+				},
+			};
 		}
 
 		case 'queue': {

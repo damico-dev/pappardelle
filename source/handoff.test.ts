@@ -1,0 +1,231 @@
+import {execFileSync} from 'node:child_process';
+import {mkdir, mkdtemp, rm, stat, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {expect, test} from 'bun:test';
+import {handoffFacts, told} from '../test/helpers/handoff-facts.ts';
+import {teardown} from '../test/helpers/teardown.ts';
+import type {TimedEvent} from './conversation.ts';
+import {
+	eventsWithin,
+	findSkill,
+	handoffPages,
+	lostFiles,
+	parseIssue,
+	saveHandoff,
+	uncommittedPatch,
+	worktreeChanges,
+} from './handoff-facts.ts';
+import {pagesOf, renderHandoff, type HandoffSkill} from './handoff.ts';
+
+test('when not all that was said fits, the task and the newest messages stay', () => {
+	const middle = Array.from({length: 40}, (_, n) =>
+		told(`middle ${n} ${'x'.repeat(2000)}`, 'STA-9'),
+	);
+	const text = renderHandoff(
+		handoffFacts([told('THE TASK'), ...middle, told('THE LAST WORD')]),
+	);
+	expect(text).toContain('THE TASK');
+	expect(text).toContain('THE LAST WORD');
+	expect(text).toContain('middle 39');
+	expect(text).not.toContain('middle 1 ');
+	expect(text).toMatch(/\d+ messages left out here/);
+});
+
+test('an unanswered question is handed on as a question, with its options', () => {
+	const text = renderHandoff(
+		handoffFacts([told('go')], {
+			stopped: {
+				kind: 'question',
+				questions: [{question: 'Which database?', options: ['one', 'two']}],
+			},
+		}),
+	);
+	expect(text).toContain('Which database?');
+	expect(text).toContain('  - two');
+	expect(text).toContain('do not choose the answer yourself');
+});
+
+test('the skill section says whose text the new agent works by', () => {
+	const section = (found: Partial<HandoffSkill>) =>
+		renderHandoff(
+			handoffFacts([told('go')], {
+				skill: {name: 'ship', args: 'STA-1', own: null, old: null, ...found},
+			}),
+		);
+	expect(section({own: '/skills/ship/SKILL.md'})).toContain(
+		'You have it as `$ship`',
+	);
+	expect(section({old: '/old/SKILL.md'})).toContain(
+		"You don't have this skill. Its text",
+	);
+	expect(section({})).toContain('its text could not be found');
+});
+
+test('a copied conversation is not told again', () => {
+	const text = renderHandoff(
+		handoffFacts([told('THE TASK')], {covers: 'pending', draft: 'half a sent'}),
+	);
+	expect(text).not.toContain('THE TASK');
+	expect(text).toContain('half a sent');
+});
+
+test('pages put together are the whole text', () => {
+	const text = Array.from({length: 900}, (_, n) => `line ${n}`).join('\n');
+	const pages = pagesOf(text, 1000);
+	expect(pages.length).toBeGreaterThan(5);
+	expect(pages.every(page => page.length <= 1001)).toBe(true);
+	expect(pages.join('')).toBe(text);
+});
+
+test('a stint leaves out what an earlier part already has', () => {
+	const event = (hour: number): TimedEvent => ({
+		kind: 'replied',
+		text: String(hour),
+		at: `2026-01-01T${hour}:00:00.000Z`,
+	});
+	const conversation = {
+		events: [event(10), event(12), event(14)],
+		progress: [],
+		timers: [],
+		undelivered: [],
+	};
+	const within = (begun: string | null, ended: string, last: boolean) =>
+		eventsWithin(conversation, {begun, ended}, last).events.map(each =>
+			each.kind === 'replied' ? each.text : '',
+		);
+	expect(within(null, '2026-01-01T11:00:00Z', false)).toEqual(['10']);
+	expect(within('2026-01-01T11:00:00Z', '2026-01-01T13:00:00Z', true)).toEqual([
+		'12',
+		'14',
+	]);
+});
+
+test('an issue is read from what each tracker prints', () => {
+	expect(
+		parseIssue('beads', [
+			{
+				title: 'T',
+				status: 'open',
+				description: 'D',
+				acceptance_criteria: 'A',
+			},
+		]),
+	).toEqual({
+		title: 'T',
+		status: 'open',
+		description: 'D\n\nAcceptance criteria:\nA',
+	});
+	expect(
+		parseIssue('jira', {
+			fields: {
+				summary: 'T',
+				status: {name: 'To Do'},
+				description: {
+					type: 'doc',
+					content: [
+						{type: 'paragraph', content: [{type: 'text', text: 'one'}]},
+						{type: 'paragraph', content: [{type: 'text', text: 'two'}]},
+					],
+				},
+			},
+		}),
+	).toEqual({title: 'T', status: 'To Do', description: 'one\ntwo'});
+	expect(parseIssue('linear', 'no such issue')).toBeNull();
+});
+
+async function scratch(): Promise<string> {
+	const dir = await mkdtemp(path.join(tmpdir(), 'handoff-'));
+	teardown(async () => rm(dir, {recursive: true, force: true}));
+	return dir;
+}
+
+async function worktree(): Promise<{
+	dir: string;
+	git: (...args: string[]) => string;
+}> {
+	const dir = await scratch();
+	const git = (...args: string[]) =>
+		execFileSync(
+			'git',
+			['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args],
+			{cwd: dir, encoding: 'utf8'},
+		);
+	git('init', '-q');
+	await writeFile(path.join(dir, 'kept.txt'), 'one\n');
+	git('add', '.');
+	git('commit', '-qm', 'first');
+	return {dir, git};
+}
+
+test('the patch has new and changed files and leaves what was staged as it was', async () => {
+	const {dir, git} = await worktree();
+	await writeFile(path.join(dir, 'staged.txt'), 'staged\n');
+	git('add', 'staged.txt');
+	await writeFile(path.join(dir, 'kept.txt'), 'two\n');
+	await writeFile(path.join(dir, 'new.txt'), 'new\n');
+	const before = git('status', '--porcelain');
+	const patch = await uncommittedPatch(dir);
+	expect(git('status', '--porcelain')).toBe(before);
+	for (const line of ['+staged', '+two', '-one', '+new'])
+		expect(patch).toContain(line);
+	expect(await worktreeChanges(dir)).toHaveLength(3);
+});
+
+test('a handoff is private, and names the uncommitted files that are gone', async () => {
+	const {dir, git} = await worktree();
+	await writeFile(path.join(dir, 'kept.txt'), 'two\n');
+	await writeFile(path.join(dir, 'new.txt'), 'new\n');
+	const handoff = path.join(await scratch(), 'one');
+	await saveHandoff(handoff, {
+		facts: handoffFacts([told('go')]),
+		patch: await uncommittedPatch(dir),
+		skill: null,
+	});
+	const access = async (file: string) => {
+		const {mode} = await stat(file);
+		return mode & 0o777;
+	};
+
+	expect(await access(handoff)).toBe(0o700);
+	expect(await access(path.join(handoff, 'handoff.md'))).toBe(0o600);
+	expect(await handoffPages(handoff, 'skill')).toBeNull();
+	expect(await handoffPages(handoff, 'handoff')).toHaveLength(1);
+	expect(await lostFiles(handoff, dir)).toEqual([]);
+	git('checkout', '-q', 'kept.txt');
+	expect(await lostFiles(handoff, dir)).toEqual(['kept.txt']);
+});
+
+test('a skill is found where the new CLI looks for it, not where the old one did', async () => {
+	const home = await scratch();
+	const install = async (...parts: string[]) => {
+		const file = path.join(home, ...parts, 'SKILL.md');
+		await mkdir(path.dirname(file), {recursive: true});
+		await writeFile(file, '# skill');
+		return file;
+	};
+
+	await install('.claude', 'skills', 'ship');
+	const shared = await install('.agents', 'skills', 'plan');
+	const plugin = await install(
+		'.claude',
+		'plugins',
+		'cache',
+		'market',
+		'team',
+		'1.0',
+		'skills',
+		'go',
+	);
+	const codex = {cli: 'codex', dir: path.join(home, '.codex'), home} as const;
+	const claude = {
+		cli: 'claude',
+		dir: path.join(home, '.claude'),
+		home,
+	} as const;
+	const nowhere = path.join(home, 'worktree');
+	expect(await findSkill(codex, nowhere, 'ship')).toBeNull();
+	expect(await findSkill(codex, nowhere, 'plan')).toBe(shared);
+	expect(await findSkill(claude, nowhere, 'team:go')).toBe(plugin);
+	expect(await findSkill(claude, nowhere, '../ship')).toBeNull();
+});

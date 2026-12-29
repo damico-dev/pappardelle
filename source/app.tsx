@@ -1278,6 +1278,14 @@ export default function App({
 			wasInvalid = load.kind === 'invalid';
 		});
 	}, [repository, reshowSelected]);
+	// An agent switch starts the space's next agent from a process of its own.
+	useEffect(
+		() =>
+			daos.agentSwitches.watchStarted(key => {
+				if (key === selectedSpaceNameRef.current) reshowSelected();
+			}),
+		[daos, reshowSelected],
+	);
 	selectedSpaceNameRef.current = selectedSpaceName;
 	const selectedWorktreePath = selectedSpace?.isMainWorktree
 		? (selectedSpace.worktreePath ?? undefined)
@@ -4245,6 +4253,10 @@ function sendResultMessage(
 	switch (result) {
 		case 'sent': {
 			return `Agent: ${text}`;
+		}
+
+		case 'switching': {
+			return `✗ Not sent: ${targetSpace} is moving to another agent`;
 		}
 
 		case 'busy': {

@@ -1,0 +1,379 @@
+// Agent switches end to end, with stub agents: a space moves from Claude to
+// Codex and back, to a copy of its conversation, to an agent that can't start,
+// to one that never takes the handoff up and to one that works without
+// confirming. The switch, its detached process and the handoff verbs are the
+// real CLI, and the sessions are recorded by the real hooks.
+//
+//   bun scripts/integration-tests.ts agent-switch [--backend=rex]
+//
+// Rex runs only on a server of the check's own, started here.
+
+import assert from 'node:assert/strict';
+import {execFileSync, spawn} from 'node:child_process';
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	writeFileSync,
+} from 'node:fs';
+import {once} from 'node:events';
+import {homedir} from 'node:os';
+import path from 'node:path';
+import {
+	ensuredRunning,
+	prepareAgentLaunch,
+	prepareCompanionLaunch,
+	resolveSpaceLaunch,
+	storedLaunchOf,
+} from '../source/agent-launch.ts';
+import {
+	createBackend,
+	processBackendDeps,
+	readSettings,
+} from '../source/backends.ts';
+import {configPathsOf} from '../source/config.ts';
+import {fileConfigSource, openConfig} from '../source/config-repository.ts';
+import {newSpaceIdentity} from '../source/space-identity.ts';
+import {readCheckout, requireCheckout} from '../source/space-target.ts';
+import {createStateDaos} from '../source/state-daos.ts';
+import {prepareStateDb} from '../source/state-prepare.ts';
+import {isPidAlive} from '../source/file-lock.ts';
+import {
+	StatusHarness,
+	projectRoot,
+	untilSeen,
+} from './program-status-harness.ts';
+import type {StubPlan, StubRun} from './switch-agent-stub.ts';
+
+assert.match(
+	homedir(),
+	/^\/tmp\/ph-/,
+	'Run it through scripts/integration-tests.ts',
+);
+const backendName = process.argv.includes('--backend=rex') ? 'rex' : 'tmux';
+const KEY = 'demo-1';
+const harness = new StatusHarness();
+const originalDirectory = process.cwd();
+let rexServer: number | undefined;
+
+try {
+	const bin = path.join(harness.root, 'bin');
+	const main = path.join(harness.root, 'project');
+	const worktree = path.join(harness.root, 'worktree');
+	mkdirSync(bin);
+	mkdirSync(main);
+	const script = (name: string, body: string) => {
+		writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`);
+		chmodSync(path.join(bin, name), 0o755);
+	};
+	for (const cli of ['claude', 'codex', 'agy'])
+		script(
+			cli,
+			`exec '${process.execPath}' '${path.join(projectRoot, 'integration-tests/switch-agent-stub.ts')}' ${cli} "$@"`,
+		);
+	// Off tmux the hooks ask the binary which space they run in. This one is
+	// found before an installed one.
+	script(
+		'pappardelle',
+		`[ "$1" = --internal-runtime ] || exit 2
+shift
+exec '${process.execPath}' --no-env-file --config=/dev/null '${path.join(projectRoot, 'source/runtime-cli.ts')}' "$@"`,
+	);
+	script(
+		'bd',
+		`printf '%s\\n' '[{"id":"${KEY}","title":"Paint the shed","description":"All four walls","status":"open"}]'`,
+	);
+	process.env['PATH'] = `${bin}:${process.env['PATH']}`;
+	process.env['PAPPARDELLE_BACKEND'] = backendName;
+
+	const git = (cwd: string, ...args: string[]) =>
+		execFileSync(
+			'git',
+			['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args],
+			{cwd, encoding: 'utf8'},
+		);
+	git(main, 'init', '--quiet', '-b', 'main');
+	const stub = (profile: string, cli: string) => ({
+		command: path.join(bin, cli),
+		env: {STUB_PROFILE: profile, STUB_ROOT: harness.root},
+	});
+	writeFileSync(
+		path.join(main, '.pappardelle.yml'),
+		JSON.stringify({
+			version: 1,
+			issue_tracker: {provider: 'beads'},
+			default_profile: 'fixture',
+			companion_command: 'cat',
+			profiles: {fixture: {display_name: 'Fixture', keywords: []}},
+			agent_profiles: {
+				opus: stub('opus', 'claude'),
+				sonnet: stub('sonnet', 'claude'),
+				sol: stub('sol', 'codex'),
+				neon: stub('neon', 'agy'),
+			},
+			agent_profile: 'opus',
+		}),
+	);
+	git(main, 'add', '.');
+	git(main, 'commit', '--quiet', '-m', 'first');
+	git(main, 'worktree', 'add', '--quiet', '-b', KEY, worktree);
+	writeFileSync(path.join(worktree, 'half-done.txt'), 'a wall\n');
+
+	if (backendName === 'rex') {
+		const socket = path.join(harness.root, 'rex.sock');
+		process.env['REX_SERVER'] = `unix://${socket}`;
+		const pidFile = path.join(harness.root, 'rex.pid');
+		// An orphan, as a user's is: the agents' hooks look for the shell that
+		// started the agent, and would find the check's own above the server.
+		execFileSync(
+			'setsid',
+			[
+				'--fork',
+				'sh',
+				'-c',
+				'echo $$ > "$1"; shift; exec "$@"',
+				'sh',
+				pidFile,
+				'rex',
+				'server',
+				'run',
+				'--listen',
+				`unix://${socket}`,
+				'--config',
+				path.join(harness.root, 'init.lua'),
+				'--state-dir',
+				path.join(harness.root, 'rex-state'),
+				'--restore=false',
+				'--log-level=error',
+			],
+			{stdio: 'ignore'},
+		);
+		await untilSeen(() => existsSync(socket), Boolean, 'the Rex server starts');
+		rexServer = Number(readFileSync(pidFile, 'utf8'));
+	}
+
+	const plan = (behaviours: StubPlan) => {
+		writeFileSync(
+			path.join(harness.root, 'plan.json'),
+			JSON.stringify(behaviours),
+		);
+	};
+	plan({opus: 'take-up', sonnet: 'take-up', sol: 'take-up', neon: 'take-up'});
+
+	process.chdir(main);
+	const checkout = requireCheckout(readCheckout(process.env));
+	const repo = checkout.repoName;
+	await prepareStateDb({stateDir: harness.stateDir});
+	const daos = createStateDaos({repo, stateDir: harness.stateDir});
+	await daos.spaceIdentities.record(
+		newSpaceIdentity({
+			repo,
+			key: KEY,
+			worktreePath: worktree,
+			socket: harness.socket,
+		}),
+	);
+	await daos.registry.add(KEY);
+	const config = await openConfig(
+		fileConfigSource({paths: configPathsOf({kind: 'checkout', checkout})}),
+	);
+	const {runtime} = createBackend(
+		backendName,
+		await processBackendDeps(daos, {
+			settings: await readSettings(process.env),
+			config,
+			checkout,
+		}),
+	);
+
+	const runs = (): StubRun[] => {
+		const file = path.join(harness.root, 'runs.jsonl');
+		return existsSync(file)
+			? readFileSync(file, 'utf8')
+					.trim()
+					.split('\n')
+					.map(line => JSON.parse(line) as StubRun)
+			: [];
+	};
+	const nextRun = async (count: number, profile: string) => {
+		const seen = await untilSeen(
+			runs,
+			all => all.length > count,
+			`${profile} runs`,
+			60_000,
+		);
+		const run = seen.at(-1)!;
+		assert.equal(run.profile, profile);
+		return run;
+	};
+
+	const space = {repo, key: KEY};
+	const context = {
+		backend: backendName,
+		mainRepoRoot: () => main,
+		worktreePath: async () => worktree,
+		stateDb: daos.dbPath,
+		states: daos.spaceState,
+	} as const;
+	const launch = resolveSpaceLaunch(
+		KEY,
+		undefined,
+		config.current().load,
+		storedLaunchOf(KEY, daos),
+		repo,
+	);
+	assert.ok(launch.kind === 'launch');
+	const {agent} = launch;
+	const first = await runtime.ensureAgent(space, {
+		kind: 'start',
+		prepare: async () =>
+			prepareAgentLaunch(
+				space,
+				{
+					...agent,
+					launch: {rules: false, ...agent.launch, prompt: 'Paint the shed red'},
+				},
+				context,
+			),
+	});
+	assert.ok(ensuredRunning(first), JSON.stringify(first));
+	await runtime.ensureCompanion(space, {
+		kind: 'start',
+		prepare: async () =>
+			prepareCompanionLaunch(space, {command: 'cat'}, context),
+	});
+	const opus = await nextRun(0, 'opus');
+	const companion = async () => runtime.companionPanes.list(space);
+	const before = JSON.stringify(await companion());
+
+	const cli = async (...args: string[]) => {
+		const child = spawn(
+			process.execPath,
+			[path.join(projectRoot, 'source/cli.tsx'), ...args],
+			{cwd: main, env: process.env},
+		);
+		let text = '';
+		const said = (chunk: unknown) => {
+			text += String(chunk);
+		};
+
+		child.stdout.on('data', said);
+		child.stderr.on('data', said);
+		const [status] = (await once(child, 'close')) as [number | null];
+		return {status, text};
+	};
+
+	const move = async (profile: string, ...args: string[]) =>
+		cli('switch-agent', KEY, '--agent-profile', profile, ...args);
+	const recorded = () => daos.spaceState.read(KEY)?.agentProfile?.name;
+
+	const refused = await move('nobody');
+	assert.equal(refused.status, 1, refused.text);
+	assert.ok(isPidAlive(opus.pid));
+
+	const toSol = await move('sol', '--note', 'mind the paint');
+	assert.equal(toSol.status, 0, toSol.text);
+	const sol = await nextRun(1, 'sol');
+	assert.ok(sol.accepted);
+	for (const said of [
+		'Paint the shed red',
+		'All four walls',
+		'opus did the first step',
+		'half-done.txt',
+		'mind the paint',
+	])
+		assert.ok(
+			sol.handoff?.includes(said),
+			`${said} is not in:\n${sol.handoff}`,
+		);
+	assert.ok(!isPidAlive(opus.pid), 'the old agent has ended');
+	assert.equal(recorded(), 'sol');
+	assert.equal(JSON.stringify(await companion()), before);
+	console.log(
+		'PASS a space moves to another CLI with its handoff, companion left alone',
+	);
+
+	const back = await move('opus');
+	assert.equal(back.status, 0, back.text);
+	const again = await nextRun(2, 'opus');
+	assert.equal(again.sessionId, opus.sessionId, 'its own conversation goes on');
+	assert.ok(again.handoff?.includes('sol went on with the work'));
+	assert.ok(!again.handoff?.includes('opus did the first step'));
+	console.log(
+		'PASS moving back resumes the first agent with what the second did',
+	);
+
+	const copy = await move('sonnet');
+	assert.equal(copy.status, 0, copy.text);
+	const sonnet = await nextRun(3, 'sonnet');
+	assert.ok(sonnet.args.includes(opus.sessionId), sonnet.args.join(' '));
+	assert.notEqual(sonnet.sessionId, opus.sessionId);
+	console.log(
+		'PASS a profile of the same CLI goes on with a copy of the conversation',
+	);
+
+	plan({sonnet: 'take-up', sol: 'fail', neon: 'ignore', opus: 'works'});
+	const failing = await move('sol');
+	assert.equal(failing.status, 1, failing.text);
+	assert.match(failing.text, /back on sonnet/);
+	const returned = await nextRun(4, 'sonnet');
+	assert.equal(returned.sessionId, sonnet.sessionId);
+	assert.equal(recorded(), 'sonnet');
+	console.log('PASS an agent that cannot start gives the space back');
+
+	const ignoring = move('neon');
+	const neon = await nextRun(5, 'neon');
+	const listed = await cli('spaces', '--json');
+	assert.match(listed.text, /"to": "neon"/);
+	const typed = await cli('send', KEY, 'hello');
+	assert.notEqual(typed.status, 0);
+	assert.match(typed.text, /moving to another agent/);
+	const ignored = await ignoring;
+	assert.equal(ignored.status, 1, ignored.text);
+	assert.match(ignored.text, /back on sonnet/);
+	assert.ok(!isPidAlive(neon.pid));
+	const kept = await nextRun(6, 'sonnet');
+	assert.equal(kept.sessionId, sonnet.sessionId);
+	console.log(
+		'PASS an agent that never takes the handoff up is ended, and the old one is back',
+	);
+
+	const worked = await move('opus');
+	assert.equal(worked.status, 1, worked.text);
+	assert.match(worked.text, /had already done work/);
+	assert.ok(isPidAlive(runs().at(-1)!.pid));
+	assert.equal(recorded(), 'opus');
+	assert.equal(JSON.stringify(await companion()), before);
+	console.log('PASS an agent that worked without confirming is left running');
+
+	// Closed, then opened by hand, which registers no space.
+	await runtime.kill(space);
+	await daos.registry.remove(KEY);
+	plan({neon: 'take-up'});
+	const reopened = await cli(
+		'switch-agent',
+		'--reopen',
+		'--agent-profile',
+		'neon',
+		'--',
+		KEY,
+	);
+	assert.equal(reopened.status, 0, reopened.text);
+	await untilSeen(
+		() => daos.agentSwitches.list(KEY).at(-1)?.outcome?.kind,
+		kind => kind === 'taken-up',
+		'the reopened space is taken up',
+		60_000,
+	);
+	const opened = await nextRun(8, 'neon');
+	assert.ok(opened.handoff?.includes('Paint the shed red'));
+	console.log('PASS a closed space opens on another agent with its handoff');
+
+	await runtime.kill(space);
+	daos.disconnectStatusDaemon();
+} finally {
+	process.chdir(originalDirectory);
+	if (rexServer) process.kill(rexServer);
+	await harness.cleanup();
+}

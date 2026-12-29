@@ -77,6 +77,7 @@ test('watches begun over a database that cannot be read deliver its changes once
 	const seen = {
 		highlight: [] as string[],
 		requests: [] as string[],
+		switches: [] as string[],
 	};
 	const stops: Array<() => void> = [];
 	teardown(() => {
@@ -86,6 +87,7 @@ test('watches begun over a database that cannot be read deliver its changes once
 		stops.push(
 			daos.highlight.watch(request => seen.highlight.push(request.issueKey)),
 			daos.companionRequests.watch(request => seen.requests.push(request.id)),
+			daos.agentSwitches.watchStarted(key => seen.switches.push(key)),
 			// The rail's own subscription, which the app makes in an effect. No
 			// key is relevant to it, so it reads no status.
 			new WorkspaceStatuses(
@@ -132,5 +134,6 @@ test('watches begun over a database that cannot be read deliver its changes once
 	expect(seen).toStrictEqual({
 		highlight: ['STA-2'],
 		requests: ['request-1'],
+		switches: [],
 	});
 });

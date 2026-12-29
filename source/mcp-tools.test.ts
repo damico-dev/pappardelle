@@ -449,6 +449,8 @@ const ASKS_FIRST = new Set([
 	'tui_restart',
 	// Approving a hold is the chef's word, so its prompt is where they give it.
 	'space_hold_resolve',
+	// Nor does a space change its agent without it.
+	'space_switch_agent',
 	// They rewrite the config, which can name a binary the TUI runs (attach.tmux).
 	'partner_add',
 	'partner_remove',
@@ -629,4 +631,49 @@ test('space_promote promotes the space it names, or its own', () => {
 		'promote',
 		'STA-3',
 	]);
+});
+
+test('space_switch_agent returns once the switch started, and says that the conversation goes to another vendor', () => {
+	const {args} = call('space_switch_agent', {
+		key: 'STA-1',
+		agent_profile: 'sol',
+		interrupt: true,
+		note: '--the tests are slow',
+	});
+	expect(parseSuperviseArgs(args)).toStrictEqual({
+		verb: 'switch-agent',
+		key: 'STA-1',
+		agentProfile: 'sol',
+		interrupt: true,
+		note: '--the tests are slow',
+		mode: 'no-wait',
+	});
+	const tool = MCP_TOOLS.find(({name}) => name === 'space_switch_agent')!;
+	expect(tool.description).toContain("sent to the new agent's vendor");
+});
+
+test('an agent reads and accepts the handoff of its own space', () => {
+	const own = {sender: 'STA-1'};
+	expect(
+		parseSuperviseArgs(
+			call('space_handoff_read', {part: 'patch', page: 2}, own).args,
+		),
+	).toStrictEqual({verb: 'handoff-read', key: 'STA-1', part: 'patch', page: 2});
+	expect(
+		parseSuperviseArgs(
+			call(
+				'space_handoff_accept',
+				{task: 'ship it', next_step: '--run the tests', decisions: ['no ORM']},
+				own,
+			).args,
+		),
+	).toStrictEqual({
+		verb: 'handoff-accept',
+		key: 'STA-1',
+		takeUp: {
+			task: 'ship it',
+			nextStep: '--run the tests',
+			decisions: ['no ORM'],
+		},
+	});
 });

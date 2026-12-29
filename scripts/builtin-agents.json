@@ -3,12 +3,14 @@
 		"model_args": "--model {model}",
 		"effort_args": "--effort {effort}",
 		"resume_args": "--resume {session_id}",
+		"fork_args": "--resume {session_id} --fork-session",
 		"skill_prefix": "/"
 	},
 	"codex": {
 		"model_args": "-m {model}",
 		"effort_args": "-c model_reasoning_effort={effort}",
 		"resume_args": "resume {session_id}",
+		"fork_args": "fork {session_id}",
 		"skill_prefix": "$",
 		"rules_args": ["-c", "developer_instructions=\"{rules}\""]
 	},
@@ -18,6 +20,7 @@
 		"mode_args": "--mode {mode}",
 		"prompt_args": "-i {prompt}",
 		"resume_args": "--conversation {session_id}",
+		"fork_args": "--conversation {session_id}",
 		"skill_prefix": "/"
 	},
 	"pi": {

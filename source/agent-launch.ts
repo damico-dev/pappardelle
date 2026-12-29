@@ -46,12 +46,14 @@ import {
 import type {ConfigError} from './config-errors.ts';
 import {
 	bindResumeArgs,
+	builtinAgentDefaults,
 	isAgyCommand,
 	isCodexCommand,
 	quoteLaunchValue,
 	renderAgentLaunchFlags,
 	renderAgentPrompt,
 	resumeOrLaunch,
+	SESSION_ID_PLACEHOLDER,
 } from './config-launch-flags.ts';
 import {reportWhileInvalid} from './config-report.ts';
 import {codexPartnerArgs, codexRemoteArgs} from './codex-daemon.ts';
@@ -83,6 +85,11 @@ export const EXISTING_ONLY: StartPolicy = {
 export const PARTNER_REMOVED: StartPolicy = {
 	kind: 'existing-only',
 	because: 'partner-removed',
+};
+/** An agent switch is under way, which alone may start the agent. */
+export const SWITCHING: StartPolicy = {
+	kind: 'existing-only',
+	because: 'switching',
 };
 export const LAST_RUN_UNREADABLE: StartPolicy = {
 	kind: 'existing-only',
@@ -116,9 +123,20 @@ export type AgentLaunchInputs = {
 	profile: ResolvedAgentProfile;
 	sessionId?: string;
 	launch?: AgentLaunch;
+	/** How an agent switch starts the agent, in place of a resume or a fresh launch. */
+	conversation?: SwitchedConversation;
 	/** A partner agent's launch line, in place of the one built from the profile. */
 	partner?: Pick<PartnerLaunch, 'command' | 'attached' | 'instructionsFile'>;
 };
+
+/**
+ * The conversation an agent switch starts its agent on. `resume` and `copy`
+ * have no fresh launch to fall back on: the switch has to know that one
+ * failed, and starts the next one itself.
+ */
+export type SwitchedConversation =
+	| {kind: 'new'}
+	| {kind: 'resume' | 'copy'; sessionId: string};
 
 export type CompanionLaunchInputs = {
 	/** Where the companion runs; the space's stored worktree when absent. */
@@ -272,6 +290,7 @@ export function buildAgentResumeCommand(
 	agentProfile: ResolvedAgentProfile = DEFAULT_RESOLVED_AGENT_PROFILE,
 	sessionId?: string,
 	launch?: AgentLaunch,
+	conversation?: SwitchedConversation,
 ): string {
 	let base: string;
 	const prompt = launch?.prompt
@@ -294,11 +313,42 @@ export function buildAgentResumeCommand(
 		base = `${withArgs}${launchFlags}`;
 	}
 
+	if (conversation) {
+		const args = conversationArgs(agentProfile, conversation);
+		return `${base}${args && ` ${args}`}${prompt}`;
+	}
+
 	const resumeArgs = bindResumeArgs(agentProfile, sessionId);
 	if (!resumeArgs) {
 		return `${base}${prompt}`;
 	}
 	return resumeOrLaunch(`${base} ${resumeArgs}${prompt}`, `${base}${prompt}`);
+}
+
+/** The args that continue a conversation by id, or a throw when the profile has none. */
+function conversationArgs(
+	profile: ResolvedAgentProfile,
+	conversation: SwitchedConversation,
+): string {
+	if (conversation.kind === 'new') return '';
+	const template =
+		conversation.kind === 'copy'
+			? builtinAgentDefaults({
+					command: profile.command,
+					is_claude: profile.isClaude,
+				}).fork_args
+			: profile.resumeArgs;
+	const args = template?.includes(SESSION_ID_PLACEHOLDER)
+		? bindResumeArgs(
+				{resumeArgs: template, isClaude: false},
+				conversation.sessionId,
+			)
+		: undefined;
+	if (args === undefined)
+		throw new Error(
+			`agent profile "${profile.name}" has no way to continue a conversation by its id`,
+		);
+	return args;
 }
 
 // Two spaces launched together would each write the file back without the
@@ -501,6 +551,11 @@ export function reportHeldBack(key: string, because: HeldBackReason): void {
 
 		case 'partner-removed': {
 			log.info(`Sessions of ${key} not started: it was removed from agents:`);
+			return;
+		}
+
+		case 'switching': {
+			log.info(`Agent of ${key} not started: an agent switch is under way`);
 		}
 	}
 }
@@ -527,6 +582,24 @@ function stationLaunch(
 		...(prompt === undefined
 			? {}
 			: {prompt: key === MAIN_WORKTREE_KEY ? prompt : `${prompt} ${key}`}),
+	};
+}
+
+/** How a space's agent is launched on `profile`, wherever that is defined. */
+export function spaceAgentLaunch(
+	key: string,
+	stored: StoredLaunch,
+	config: PappardelleConfig,
+	profile: ResolvedAgentProfile,
+): Omit<AgentLaunchInputs, 'worktreePath'> & {launch: AgentLaunch} {
+	return {
+		skipPermissions: getDangerouslySkipPermissions(config),
+		profile,
+		sessionId: stored.sessionId(profile.name),
+		launch: {
+			rules: workspaceAwareAgents(config),
+			...stationLaunch(key, stored, config, profile),
+		},
 	};
 }
 
@@ -605,21 +678,16 @@ export function resolveSpaceLaunch(
 				profile: stored.profile,
 				stationChef: stored.stationChef,
 			});
-			const {profile} = resume;
+			const agent = spaceAgentLaunch(key, stored, config, resume.profile);
 			return {
 				kind: 'launch',
-				agent: {
-					skipPermissions: getDangerouslySkipPermissions(config),
-					profile,
-					sessionId: stored.sessionId(profile.name),
-					launch: {
-						rules: workspaceAwareAgents(config),
-						...(resume.kind === 'last-run-undefined'
-							? {undefinedLastRun: resume.lastRun}
-							: {}),
-						...stationLaunch(key, stored, config, profile),
-					},
-				},
+				agent:
+					resume.kind === 'last-run-undefined'
+						? {
+								...agent,
+								launch: {...agent.launch, undefinedLastRun: resume.lastRun},
+							}
+						: agent,
 				companionCommand,
 			};
 		}
@@ -779,6 +847,7 @@ export async function prepareAgentLaunch(
 					launched,
 					inputs.sessionId,
 					launch,
+					inputs.conversation,
 				),
 			reportExit: true,
 			cwd,

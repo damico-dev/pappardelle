@@ -337,6 +337,8 @@ export function hardStop(args: string[]): string | null {
 				words.some(word => word === '--keys' || word.startsWith('--keys='))))
 	)
 		return `pappardelle ${subcommand} answers for agents, which only the chef or a space's supervisor does`;
+	if (isPappardelle(program) && subcommand === 'switch-agent')
+		return "pappardelle switch-agent replaces a space's agent, which only the chef decides";
 	// yarn wrangler deploy, pnpm npm publish: a package manager runs the
 	// program named after it.
 	if (PACKAGE_MANAGERS.has(program)) {

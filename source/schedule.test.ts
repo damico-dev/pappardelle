@@ -67,6 +67,7 @@ function harness(
 	state: TestState,
 	states: AgentStateReport[],
 	sendOutcome: SendOutcome = 'sent',
+	switching = false,
 ) {
 	const store = state.daos.schedules;
 	const sent: string[] = [];
@@ -85,6 +86,7 @@ function harness(
 			return fireJob(store.load(job.id) ?? job, {
 				store,
 				now,
+				switching: async () => switching,
 				readState: async () => ({
 					kind: 'report',
 					report: states.shift() ?? report('idle'),
@@ -861,5 +863,25 @@ storeTest(
 		expect(h.timers[0]).toMatchObject({at: '2026-11-24T09:11:11.000Z'});
 		expect(await h.fire(afterLimit, after)).toBe('sent');
 		expect(h.sent).toStrictEqual(['continue']);
+	},
+);
+
+storeTest(
+	'a message for a space that is moving to another agent waits for the new one',
+	async state => {
+		const h = harness(state, [report('exited')], 'sent', true);
+		const job: Job = {
+			kind: 'at',
+			id: 'later',
+			key: 'STA-1',
+			message: 'check the deploy',
+			at: NOW.toISOString(),
+			arm: 0,
+		};
+		await h.store.save(job);
+		expect(await h.fire(job)).toBe('waiting');
+		expect(h.sent).toStrictEqual([]);
+		expect(h.store.load('later')).not.toBeNull();
+		expect(h.timers).toHaveLength(1);
 	},
 );

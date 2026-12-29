@@ -39,7 +39,9 @@ export type Prepared = {kind: 'prepared'; launch: PreparedLaunch} | Failed;
 export type HeldBackReason =
 	| 'invalid-config'
 	| 'last-run-unreadable'
-	| 'partner-removed';
+	| 'partner-removed'
+	/** An agent switch is under way, which alone may start the agent. */
+	| 'switching';
 
 /** Runs `prepare` only when it must start, so a running agent keeps the profile it was started with. */
 export type StartPolicy =
@@ -52,6 +54,8 @@ export type StartPolicy =
 			 * Rex and tmux honour it; herdr-core has no exit mark to go by.
 			 */
 			relaunch?: true;
+			/** This start is the agent switch's own (`withSwitchHold`). */
+			forSwitch?: true;
 	  }
 	| {kind: 'existing-only'; because: HeldBackReason};
 
@@ -166,6 +170,14 @@ export type TerminalRuntime = {
 		start: StartPolicy,
 		signal?: AbortSignal,
 	): Promise<EnsureOutcome>;
+	/**
+	 * Ends the agent alone, with all it started, and drops what would bring it
+	 * back. Resolves once its processes are gone, sparing the calling process,
+	 * which the agent may have started. Absent where the runtime can't.
+	 */
+	endAgent?(space: SpaceRef): Promise<KillOutcome>;
+	/** Whether an agent switch holds the space, so nothing else types to its agent. */
+	switching?(space: SpaceRef): Promise<boolean>;
 	/** Splits, then companion, then agent. */
 	kill(space: SpaceRef): Promise<KillOutcome>;
 	/** Spaces of `repo` with an agent or companion running. */

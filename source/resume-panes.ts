@@ -205,12 +205,19 @@ export class ResumePanes {
 
 	/** A companion pane closed on purpose takes its records with it. */
 	forget(spaceKey: string, pane: ResumePane): void {
-		this.daos.resumeRecords.remove(spaceKey, pane).catch((error: unknown) => {
+		void this.drop(spaceKey, pane);
+	}
+
+	/** `forget` for a caller that starts the pane again right after. */
+	async drop(spaceKey: string, pane: ResumePane): Promise<void> {
+		try {
+			await this.daos.resumeRecords.remove(spaceKey, pane);
+		} catch (error) {
 			log.warn(
 				`Could not drop the resume records of ${spaceKey}`,
 				error instanceof Error ? error : undefined,
 			);
-		});
+		}
 	}
 
 	/**

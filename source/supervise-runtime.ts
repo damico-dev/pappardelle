@@ -6,10 +6,11 @@ import {realpath} from 'node:fs/promises';
 import {homedir, tmpdir, userInfo} from 'node:os';
 import path from 'node:path';
 import {inferAgyModel, parseAgyQuota} from './agent-screen.ts';
-import type {AgentStateReport} from './agent-state.ts';
+import {readAgentState, type AgentStateReport} from './agent-state.ts';
 import {classifyWithConfig} from './approve-classifier.ts';
 import type {ApprovalPolicy} from './approve-policy.ts';
 import {newHoldId} from './holds.ts';
+import {configLaunchDefinitions} from './launch-definitions.ts';
 import {readPipedStdin} from './piped-stdin.ts';
 import {newRelayGroupId} from './question-relays.ts';
 import {MAIN_WORKTREE_KEY} from './space-utils.ts';
@@ -340,6 +341,7 @@ export async function defaultSuperviseDeps(
 	backendName: TerminalBackendName,
 	{
 		agentSessions,
+		agentSwitches,
 		claudeStatus,
 		schedules,
 		holds,
@@ -357,6 +359,7 @@ export async function defaultSuperviseDeps(
 	}: Pick<
 		StateDaos,
 		| 'agentSessions'
+		| 'agentSwitches'
 		| 'claudeStatus'
 		| 'schedules'
 		| 'holds'
@@ -374,7 +377,10 @@ export async function defaultSuperviseDeps(
 	>,
 	repository: Pick<ConfigRepository, 'current' | 'observe' | 'watch' | 'close'>,
 	checkout: Pick<Checkout, 'repoName' | 'mainRoot'>,
-	tracker: Pick<IssueTrackerProvider, 'getIssueLineage' | 'setIssueParent'>,
+	tracker: Pick<
+		IssueTrackerProvider,
+		'name' | 'buildIssueUrl' | 'getIssueLineage' | 'setIssueParent'
+	>,
 	settings: Settings,
 ): Promise<SuperviseDeps> {
 	const {repoName, mainRoot} = checkout;
@@ -383,22 +389,25 @@ export async function defaultSuperviseDeps(
 	const worktreeOf = async (key: string) =>
 		key === MAIN_WORKTREE_KEY ? null : getWorktreePath(spaceIdentities, key);
 	const now = () => new Date();
-	const backend = createBackend(
-		backendName,
-		await processBackendDeps(
-			{
-				registry,
-				spaceState,
-				spaceIdentities,
-				tuiMarker,
-				programStatus,
-				resumeRecords,
-				stateDir,
-				dbPath,
-			},
-			{supervised: true, settings, config: repository, checkout},
-		),
-	);
+	const connect = async (supervised: boolean) =>
+		createBackend(
+			backendName,
+			await processBackendDeps(
+				{
+					agentSwitches,
+					registry,
+					spaceState,
+					spaceIdentities,
+					tuiMarker,
+					programStatus,
+					resumeRecords,
+					stateDir,
+					dbPath,
+				},
+				{supervised, settings, config: repository, checkout},
+			),
+		);
+	const backend = await connect(true);
 	const {runtime} = backend;
 	const space = (key: string) => ({repo: repoName, key});
 	const agentFactsOf = async (key: string) => {
@@ -510,6 +519,17 @@ export async function defaultSuperviseDeps(
 		});
 	};
 	const pendingCalls = fileCallsDao();
+	const promptsOf = async (key: string) => {
+		const config = lastGood();
+		if (!config)
+			return screenOnly(`the config is invalid, so ${key}'s agent isn't known`);
+		return promptsFor(await endpointOf(config, key), {
+			statusKey: await claudeStatus.readableKey(repoName, key),
+			calls: pendingCalls,
+			claudeTranscript: async () => claudeTranscriptOf(key),
+		});
+	};
+
 	const statusChanges = changeWaits(listener => {
 		const stopHooks = claudeStatus.watch(listener);
 		const stopReports = runtime.watchReports(repoName, listener);
@@ -529,18 +549,7 @@ export async function defaultSuperviseDeps(
 		resolveKey,
 		hookKey: async key => claudeStatus.readableKey(repoName, key),
 		readHook: async hookKey => claudeStatus.read(hookKey),
-		async prompts(key) {
-			const config = lastGood();
-			if (!config)
-				return screenOnly(
-					`the config is invalid, so ${key}'s agent isn't known`,
-				);
-			return promptsFor(await endpointOf(config, key), {
-				statusKey: await claudeStatus.readableKey(repoName, key),
-				calls: pendingCalls,
-				claudeTranscript: async () => claudeTranscriptOf(key),
-			});
-		},
+		prompts: promptsOf,
 		async readAgyQuota(key, report) {
 			const target = await agyQuotaTargetForSpace(
 				key,
@@ -638,6 +647,44 @@ export async function defaultSuperviseDeps(
 			liveSpaces: async () => runtime.liveSpaces(repoName),
 			isPartnerAgent,
 			defaultBase: async cwd => resolveBase(cwd),
+		}),
+		switching: () => ({
+			repo: repoName,
+			mainRoot,
+			daos: {
+				agentSessions,
+				agentSwitches,
+				questionRelays,
+				registry,
+				schedules,
+				spaceIdentities,
+				spaceParents,
+				spaceState,
+				dbPath,
+			},
+			config: repository,
+			definitions: configLaunchDefinitions(repository, spaceState),
+			tracker,
+			backend: async () => connect(false),
+			isPartnerAgent,
+			readState: async key =>
+				readAgentState(key, {
+					repo: repoName,
+					runtime,
+					now,
+					hookKey: await claudeStatus.readableKey(repoName, key),
+					readHook: async hookKey => claudeStatus.read(hookKey),
+					prompts: await promptsOf(key),
+				}),
+			spawnRunner(id) {
+				startDetached(
+					process.execPath,
+					[...selfLaunchArgs(), 'switch-agent', '--run', id],
+					{env: {...process.env, ...runtime.detachedEnv()}},
+				);
+			},
+			removeTimer: async job => timerBackend(backend, checkout).remove(job),
+			now,
 		}),
 		sousChefMode,
 		async reportToSousChef(key) {

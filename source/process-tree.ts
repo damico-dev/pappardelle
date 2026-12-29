@@ -335,9 +335,54 @@ const TREE_POLL_MS = 50;
  * called is not found: nothing links it to the terminal any more.
  */
 export async function endProcessTree(leader: number): Promise<void> {
+	return endTree(leader, new Map());
+}
+
+/**
+ * The processes `endProcessTree` would end, by pid with their start times,
+ * for a caller that ends the terminal first and then what outlived it
+ * (`endTreeLeft`). `spare` and its children are left out: the process that
+ * ends an agent may have been started by it.
+ */
+export async function processTree(
+	leader: number,
+	spare: number,
+): Promise<ReadonlyMap<number, string>> {
+	const processes = await listProcesses();
+	if (!processes) return new Map();
+	return new Map(
+		[...processes.values()]
+			.filter(({pid}) => {
+				const above = [...ancestry(processes, pid)];
+				return (
+					above.some(
+						info =>
+							info.pid === leader ||
+							systemProcesses.session(info.pid) === leader,
+					) && !above.some(info => info.pid === spare)
+				);
+			})
+			.map(({pid, started}) => [pid, started]),
+	);
+}
+
+/** Ends what is left of a tree `processTree` listed, and waits until it is gone. */
+export async function endTreeLeft(
+	leader: number,
+	listed: ReadonlyMap<number, string>,
+	spare: number,
+): Promise<void> {
+	if (listed.size > 0) await endTree(leader, new Map(listed), spare);
+}
+
+async function endTree(
+	leader: number,
 	// By start time as well: a process whose parent has gone is still known,
 	// and one that was given its pid since is not.
-	const known = new Map<number, string>();
+	known: Map<number, string>,
+	spare?: number,
+): Promise<void> {
+	const signalled = new Set<number>();
 	const begun = Date.now();
 	for (;;) {
 		const processes = await listProcesses();
@@ -347,7 +392,13 @@ export async function endProcessTree(leader: number): Promise<void> {
 			(known.size === 0 && pid === leader) ||
 			systemProcesses.session(pid) === leader;
 		const left = [...processes.keys()]
-			.filter(pid => [...ancestry(processes, pid)].some(info => isKnown(info)))
+			.filter(pid => {
+				const above = [...ancestry(processes, pid)];
+				return (
+					above.some(info => isKnown(info)) &&
+					!above.some(info => info.pid === spare)
+				);
+			})
 			.sort(parentsFirst(processes, leader));
 		if (left.length === 0) return;
 
@@ -360,8 +411,10 @@ export async function endProcessTree(leader: number): Promise<void> {
 		const isKilling = elapsed >= KILL_GRACE_MS;
 		for (const pid of left) {
 			const {started} = processes.get(pid)!;
-			if (!isKilling && known.get(pid) === started) continue;
+			if (!isKilling && signalled.has(pid) && known.get(pid) === started)
+				continue;
 			known.set(pid, started);
+			signalled.add(pid);
 			try {
 				process.kill(pid, isKilling ? 'SIGKILL' : 'SIGTERM');
 			} catch {}

@@ -54,6 +54,7 @@ import {mirrorRexResumeRecords} from './resume-mirror.ts';
 import {rexStatusPane} from './status-filter-stream.ts';
 import {
 	cleanupOrphanedRexBlocks,
+	endRexAgent,
 	ensureRexAgentSession,
 	ensureRexCompanionSession,
 	killRexSpaceSessions,
@@ -191,6 +192,10 @@ export function rexRuntime(deps: {
 				resume,
 				signal,
 			});
+		},
+
+		async endAgent(space) {
+			return endRexAgent(space, place, client, resume);
 		},
 
 		async kill(space) {

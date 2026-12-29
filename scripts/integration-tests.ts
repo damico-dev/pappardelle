@@ -24,6 +24,7 @@ const CHECKS = [
 	'auto-remove',
 	'partner-reconcile',
 	'partner-restore',
+	'agent-switch',
 ];
 
 const repoRoot = path.resolve(import.meta.dir, '..');

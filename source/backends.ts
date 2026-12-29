@@ -7,6 +7,8 @@ import {
 	withAttachPartners,
 	type AttachLookup,
 } from './partner-runtime.ts';
+import {withSwitchHold} from './agent-switch-hold.ts';
+import type {AgentSwitchDao} from './agent-switch.ts';
 import {homedir} from 'node:os';
 import path from 'node:path';
 import type {TerminalBackendName} from './backend.ts';
@@ -174,6 +176,8 @@ export type BackendDeps = {
 	programStatus?: RexProgramStatusSource;
 	/** The resume records of Rex blocks, which Rex is the terminal of. */
 	resume?: RexResume;
+	/** Holds a space's agent back while a switch of it is under way. */
+	agentSwitches?: Pick<AgentSwitchDao, 'underWay'>;
 	/** The attach partner behind a space key; none when absent. */
 	attachPartners?: AttachLookup;
 	checkout: RepoOfProcess;
@@ -278,7 +282,9 @@ export function createBackend(
 	return {
 		...backend,
 		runtime: withAttachPartners(
-			backend.runtime,
+			deps.agentSwitches
+				? withSwitchHold(backend.runtime, deps.agentSwitches)
+				: backend.runtime,
 			deps.attachPartners ?? (async () => new Map()),
 		),
 	};
@@ -430,6 +436,7 @@ export function withRailRexServer(
 export async function processBackendDeps(
 	daos: Pick<
 		StateDaos,
+		| 'agentSwitches'
 		| 'registry'
 		| 'spaceState'
 		| 'spaceIdentities'
@@ -474,6 +481,7 @@ export async function processBackendDeps(
 					),
 		programStatus: daos.programStatus,
 		resume: {panes: spaces.resumePanes, mirror: Boolean(options.rail)},
+		agentSwitches: daos.agentSwitches,
 		attachPartners: configuredAttachPartners(options.config),
 		checkout: options.checkout,
 		tmux: {

@@ -1145,6 +1145,21 @@ if [[ "$BACKEND" == tmux ]] &&
     RELAUNCH_SESSION_ID="$SESSION_ID"
     AGENT_SESSION_ARGS+=(--relaunch-agent "$RELAUNCH_SESSION_ID")
 fi
+# move_to_forced_agent: hands the space's work to the agent profile asked for,
+# when it ran another one before. Fails when there is nothing to hand over, and
+# the space then launches as any other.
+move_to_forced_agent() {
+    local status=0 said
+    said=$(pappardelle_switch_agent --reopen --agent-profile "$AGENT_PROFILE" -- "$ISSUE_KEY" 2>&1) || status=$?
+    case "$status" in
+        0) return 0 ;;
+        3)
+            if [[ -n "$said" ]]; then print_warning "Starting $AGENT_PROFILE without a handoff: $said"; fi
+            return 1
+            ;;
+        *) error "Could not move $ISSUE_KEY to $AGENT_PROFILE: $said" ;;
+    esac
+}
 # start-agent-session.sh leaves a running agent alone, so the space keeps the
 # agent profile its agent was started with.
 AGENT_ALREADY_RUNNING=false
@@ -1162,6 +1177,9 @@ if [[ -z "$RELAUNCH_SESSION_ID" ]] && agent_running; then
             INIT_CMD="$LAUNCH_PROMPT"
         fi
     fi
+elif [[ -n "$FORCED_AGENT_PROFILE" && "$FRESH_WORKSPACE" != true ]] && move_to_forced_agent; then
+    # The agent runs now, so start-agent-session.sh adds only the companion.
+    print_success "Moved from the agent it ran before to $AGENT_PROFILE, which starts from a handoff"
 else
     if [[ -n "$RESUME_NOTICE" ]]; then print_success "$RESUME_NOTICE"; fi
     if [[ -n "$RESUME_WARNING" ]]; then print_warning "$RESUME_WARNING"; fi

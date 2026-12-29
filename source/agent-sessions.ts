@@ -44,6 +44,13 @@ export interface AgentSessionsDao {
 	 * `from` has none or `to` already has its own.
 	 */
 	renameProfile(key: string, from: string, to: string): Promise<void>;
+	/** Every session recorded in a space, by agent profile, for `restore`. */
+	records(key: string): ReadonlyMap<string, AgentSession>;
+	/** Make a space's sessions what `records` gave earlier. */
+	restore(
+		key: string,
+		sessions: ReadonlyMap<string, AgentSession>,
+	): Promise<void>;
 	/** Forget every session recorded in a space. */
 	clear(key: string): Promise<void>;
 }

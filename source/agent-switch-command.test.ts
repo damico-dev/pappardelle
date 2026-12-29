@@ -1,0 +1,229 @@
+// Asking for an agent switch and taking its handoff up, over the real stores.
+// integration-tests/agent-switch-check.ts carries whole switches out.
+
+import {mkdirSync, rmSync, writeFileSync} from 'node:fs';
+import path from 'node:path';
+import {expect, test} from 'bun:test';
+import {handoffFacts, told} from '../test/helpers/handoff-facts.ts';
+import {fixedConfig} from '../test/helpers/memory-config-source.ts';
+import {reportOf} from '../test/helpers/relay-screens.ts';
+import {recordAgentSessions, testState} from '../test/helpers/state.ts';
+import {teardown} from '../test/helpers/teardown.ts';
+import {tempDir} from '../test/helpers/temp-dir.ts';
+import {unreachable} from '../test/helpers/unreachable.ts';
+import {
+	acceptHandoff,
+	readHandoff,
+	requestSwitch,
+	type SwitchCommandDeps,
+	type SwitchRequest,
+} from './agent-switch-command.ts';
+import type {AgentState} from './agent-state.ts';
+import type {TerminalBackend} from './backend-port.ts';
+import {bareAgentProfile, type PappardelleConfig} from './config.ts';
+import {processStarted} from './process-tree.ts';
+import {configLaunchDefinitions} from './launch-definitions.ts';
+import {cliHome, saveHandoff} from './handoff-facts.ts';
+import {worktreePathFor} from './space-identity.ts';
+import {stateDbPath} from './state-db.ts';
+
+// The test run's stand-ins for claude and codex are found on PATH, and nothing
+// here runs them.
+const config = {
+	agent_profile: 'opus',
+	agent_profiles: {
+		opus: {command: 'claude'},
+		sol: {command: 'codex'},
+		gone: {command: 'no-such-dir/codex'},
+		aider: {command: 'aider'},
+	},
+	profiles: {},
+} as unknown as PappardelleConfig;
+
+async function space({
+	state: agentState = 'idle' as AgentState,
+	spaces = ['STA-1', 'STA-2'],
+	isPartnerAgent = false,
+} = {}) {
+	const home = tempDir('switch-');
+	const now = () => new Date('2026-01-01T10:00:00.000Z');
+	const state = await testState({spaces, home, clock: now});
+	const {daos} = state;
+	for (const key of spaces)
+		mkdirSync(worktreePathFor(home, state.repo, key), {recursive: true});
+	const started: string[] = [];
+	const repository = fixedConfig(config);
+	const deps: SwitchCommandDeps = {
+		repo: state.repo,
+		mainRoot: home,
+		daos: Object.assign(Object.create(daos) as typeof daos, {
+			dbPath: stateDbPath(state.stateDir),
+		}),
+		config: repository,
+		definitions: configLaunchDefinitions(repository, daos.spaceState),
+		tracker: {name: 'beads', buildIssueUrl: () => ''},
+		backend: async () =>
+			({name: 'tmux', runtime: {endAgent: true}}) as unknown as TerminalBackend,
+		isPartnerAgent: async () => isPartnerAgent,
+		readState: async key => ({
+			kind: 'report',
+			report: reportOf(key, '', agentState),
+		}),
+		spawnRunner: id => started.push(id),
+		removeTimer: async () => unreachable('no timer is removed'),
+		stateRoot: path.join(home, 'repos'),
+		now,
+	};
+	const ask = async (request: Partial<SwitchRequest> = {}) =>
+		requestSwitch(
+			{
+				key: 'STA-1',
+				agentProfile: 'sol',
+				interrupt: false,
+				note: null,
+				caller: {kind: 'space', key: 'main'},
+				reopen: false,
+				...request,
+			},
+			deps,
+		);
+	return {state, daos, deps, ask, started};
+}
+
+test('a refused switch says why and starts nothing', async () => {
+	const {ask, started, daos} = await space({state: 'working'});
+	for (const [request, reason] of [
+		[{}, 'in the middle of a turn'],
+		[{agentProfile: 'opus'}, 'already runs on opus'],
+		[{agentProfile: 'nope'}, 'nope'],
+		[{agentProfile: 'aider'}, 'neither Claude, Codex nor agy'],
+		[{agentProfile: 'gone'}, 'not installed'],
+		[{key: 'main'}, 'keeps its configured agent profile'],
+		[{key: 'STA-9'}, 'not open'],
+		[{caller: {kind: 'space', key: 'STA-2'}}, 'only the chef'],
+	] as const)
+		expect(await ask(request)).toMatchObject({
+			kind: 'refused',
+			reason: expect.stringContaining(reason),
+		});
+	expect(started).toEqual([]);
+	expect(daos.agentSwitches.list('STA-1')).toEqual([]);
+
+	const partner = await space({isPartnerAgent: true});
+	expect(await partner.ask()).toMatchObject({
+		kind: 'refused',
+		reason: expect.stringContaining('partner agent'),
+	});
+});
+
+test('a working agent is interrupted only when that is asked for, and one switch runs at a time', async () => {
+	const {ask, started, daos} = await space({state: 'working'});
+	const requested = await ask({interrupt: true});
+	expect(requested).toEqual({kind: 'started', id: started[0]!});
+	expect(daos.agentSwitches.get(started[0]!)).toMatchObject({
+		from: {agentProfile: 'opus', cli: 'claude'},
+		to: {agentProfile: 'sol', cli: 'codex'},
+		requestedBy: 'main',
+	});
+	expect(await ask({interrupt: true})).toMatchObject({
+		kind: 'refused',
+		reason: expect.stringContaining('already being switched'),
+	});
+	expect(started).toHaveLength(1);
+});
+
+test('a space opened again launches as usual where there is nothing to hand over', async () => {
+	const {ask, daos} = await space({state: 'no_session', spaces: []});
+	expect(await ask({reopen: true})).toEqual({kind: 'no-handoff', reason: null});
+
+	await daos.spaceState.write('STA-1', {
+		agentProfile: {name: 'opus', isClaude: true},
+	});
+	expect(await ask({reopen: true, agentProfile: 'opus'})).toEqual({
+		kind: 'no-handoff',
+		reason: null,
+	});
+	expect(await ask({reopen: true})).toMatchObject({kind: 'no-handoff'});
+});
+
+test('a space whose agent profile is gone is moved by the CLI its conversation is in', async () => {
+	const {ask, daos, deps, started} = await space();
+	await daos.spaceState.write('STA-1', {
+		agentProfile: {name: 'renamed', isClaude: false},
+	});
+	expect(await ask({agentProfile: 'opus'})).toMatchObject({
+		kind: 'refused',
+		reason: expect.stringContaining('no longer defined'),
+	});
+
+	const sessionId = '019b0000-0000-7000-8000-000000000001';
+	const {dir} = cliHome('codex', bareAgentProfile('codex', 'codex'), '/');
+	const sessions = path.join(dir, 'sessions', '2026', '01', '01');
+	mkdirSync(sessions, {recursive: true});
+	const transcript = path.join(
+		sessions,
+		`rollout-2026-01-01T10-00-00-${sessionId}.jsonl`,
+	);
+	writeFileSync(transcript, '{}\n');
+	teardown(() => rmSync(transcript));
+	recordAgentSessions(deps.daos.dbPath, 'repo', 'STA-1', {
+		renamed: {sessionId, pid: 1, started: 'then'},
+	});
+	expect(await ask({agentProfile: 'opus'})).toMatchObject({kind: 'started'});
+	expect(daos.agentSwitches.get(started[0]!)?.from).toEqual({
+		agentProfile: 'renamed',
+		cli: 'codex',
+		sessionId,
+		transcript,
+	});
+});
+
+test('a handoff is taken up only once every page was read', async () => {
+	const {ask, deps, daos, started} = await space();
+	const takeUp = {task: 'ship it', nextStep: 'run the tests', decisions: []};
+	expect(await acceptHandoff('STA-1', takeUp, deps)).toMatchObject({
+		kind: 'refused',
+	});
+	await ask();
+	const id = started[0]!;
+	await saveHandoff(
+		path.join(deps.stateRoot!, 'repo', 'handoffs', 'STA-1', id),
+		{
+			facts: handoffFacts(
+				Array.from({length: 40}, (_, index) =>
+					told(`message ${index} ${'word '.repeat(200)}`),
+				),
+			),
+			patch: '',
+			skill: null,
+		},
+	);
+	await daos.agentSwitches.update(id, {
+		phase: 'awaiting',
+		runner: {
+			pid: process.pid,
+			started: (await processStarted(process.pid))!,
+		},
+	});
+	const first = await readHandoff('STA-1', {part: 'handoff', page: 1}, deps);
+	expect(first).toMatchObject({
+		kind: 'ok',
+		text: expect.stringContaining('Read page 2 next'),
+	});
+	expect(await acceptHandoff('STA-1', takeUp, deps)).toMatchObject({
+		kind: 'refused',
+		reason: expect.stringContaining('Not read yet: page 2'),
+	});
+	for (let page = 2; ; page++) {
+		const read = await readHandoff('STA-1', {part: 'handoff', page}, deps);
+		if (read.kind === 'refused') break;
+	}
+
+	expect(await acceptHandoff('STA-1', takeUp, deps)).toMatchObject({
+		kind: 'ok',
+	});
+	expect(daos.agentSwitches.get(id)?.takeUp).toMatchObject(takeUp);
+	expect(await acceptHandoff('STA-2', takeUp, deps)).toMatchObject({
+		kind: 'refused',
+	});
+});

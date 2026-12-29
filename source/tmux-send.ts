@@ -41,12 +41,16 @@ function outOfPaneMode(target: string, command: readonly string[]): string[] {
 
 /**
  * A failed tmux call on the agent's exact target: tmux saying it can't find
- * it, or that no server runs, means the agent is gone.
+ * it, or that no server runs, means the agent is gone. A server left with no
+ * session at all, as ours is once the last space closed, has no current target.
  */
 export function failureOnTarget(
 	result: TmuxResult,
 ): {kind: 'no-session'} | Failed {
-	return refusedWith(result, /can't find|no server running|error connecting/)
+	return refusedWith(
+		result,
+		/can't find|no current target|no server running|error connecting/,
+	)
 		? {kind: 'no-session'}
 		: {kind: 'failed', reason: tmuxFailure(result)};
 }

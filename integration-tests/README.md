@@ -24,6 +24,15 @@ The lifecycle check covers pinned agent panes across window/split selection, eve
 
 `source/program-status-launch.test.ts` adds ten account-free checks through the production TUI and shell launchers. Real hook processes verify primary-session recording and nested-agent rejection for Claude and Codex profiles. Restricted pane PATHs verify agent startup, initial status capture, input, and shell return without Python, plus monitoring with the selected Node executable when PATH has no Node or a stale Node. With Python installed, both launchers also verify Pi's forced reporting environment and normal SIGPIPE behavior in shell pipelines. Build first; these checks run with the unit tests when tmux is installed.
 
+## Agent switch
+
+```bash
+bun run test:integration agent-switch
+bun run test:integration agent-switch --backend=rex
+```
+
+Moves a space between stub `claude`, `codex` and `agy` agents through the real commands and hooks: a move that is taken up, a move back that resumes the first agent, a profile of the same CLI that goes on with a copy of the conversation, a new agent that can't start, one that never takes the handoff up, one that did work without recording it, and a closed space opened on another agent. With `--backend=rex` it starts a Rex server of its own. CI runs it on tmux.
+
 ## Rail boxes
 
 ```bash

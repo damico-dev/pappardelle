@@ -37,6 +37,7 @@ import {tmuxCompanionPanes} from './tmux-companion-panes.ts';
 import {
 	cleanupOrphanedInnerSessions,
 	cleanupOrphanedOuterSessions,
+	endAgentForGood,
 	endAgentSession,
 	ensureAgentSession,
 	ensureCompanionSession,
@@ -524,6 +525,10 @@ export function tmuxRuntime(deps: TmuxRuntimeDeps): TerminalRuntime {
 
 		async ensureCompanion(space, start) {
 			return ensureCompanionSession(spaces, space.key, start, runners.run);
+		},
+
+		async endAgent(space) {
+			return endAgentForGood(spaces, space.key, runners.run);
 		},
 
 		async kill(space) {

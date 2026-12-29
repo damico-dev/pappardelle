@@ -885,6 +885,7 @@ async function main(): Promise<number> {
 			repoName,
 			registry: daos.registry,
 			spaceParents: daos.spaceParents,
+			agentSwitches: daos.agentSwitches,
 			spaceIdentities: daos.spaceIdentities,
 			claudeStatus: daos.claudeStatus,
 			runtime,
@@ -1597,6 +1598,10 @@ function sendRefusal(
 
 		case 'exited': {
 			return `Not sent: ${issueKey}'s agent has exited and its terminal is back at the shell`;
+		}
+
+		case 'switching': {
+			return `Not sent: ${issueKey} is moving to another agent. Send it again once \`pappardelle spaces\` no longer shows the switch`;
 		}
 
 		case 'busy': {

@@ -6,6 +6,7 @@
 import path from 'node:path';
 import type {Unavailable} from './backend-port.ts';
 import {codexHome} from './codex-config.ts';
+import {records, text} from './conversation.ts';
 import {pathExists} from './path-exists.ts';
 
 /** A request the daemon is waiting on an answer to, as sent to this client. */
@@ -134,6 +135,46 @@ class Rpc {
 	}
 }
 
+/** A connection the daemon has greeted, or a throw saying why there is none. */
+async function connected(
+	socketPath: string,
+	timeoutMs: number,
+): Promise<{rpc: Rpc; close: () => void}> {
+	const socket = await opened(socketPath, timeoutMs);
+	try {
+		const rpc = new Rpc(socket);
+		await rpc.call(
+			'initialize',
+			{
+				clientInfo: {name: 'pappardelle', version: '0'},
+				capabilities: {experimentalApi: true},
+			},
+			timeoutMs,
+		);
+		rpc.notify('initialized');
+		return {
+			rpc,
+			close() {
+				socket.close();
+			},
+		};
+	} catch (error) {
+		socket.close();
+		throw error;
+	}
+}
+
+async function isLoaded(
+	rpc: Rpc,
+	threadId: string,
+	timeoutMs: number,
+): Promise<boolean> {
+	const loaded = (await rpc.call('thread/loaded/list', {}, timeoutMs)) as {
+		data?: unknown;
+	};
+	return Array.isArray(loaded.data) && loaded.data.includes(threadId);
+}
+
 async function opened(socketPath: string, ms: number): Promise<WebSocket> {
 	const socket = new WebSocket(`ws+unix://${socketPath}:/`);
 	return new Promise((resolve, reject) => {
@@ -167,24 +208,13 @@ export async function openThread(
 			kind: 'unavailable',
 			reason: 'Codex runs without its app-server daemon',
 		};
-	let socket: WebSocket | undefined;
+	let close: (() => void) | undefined;
 	try {
-		socket = await opened(socketPath, timeoutMs);
-		const rpc = new Rpc(socket);
-		await rpc.call(
-			'initialize',
-			{
-				clientInfo: {name: 'pappardelle', version: '0'},
-				capabilities: {experimentalApi: true},
-			},
-			timeoutMs,
-		);
-		rpc.notify('initialized');
-		const loaded = (await rpc.call('thread/loaded/list', {}, timeoutMs)) as {
-			data?: unknown;
-		};
-		if (!Array.isArray(loaded.data) || !loaded.data.includes(threadId)) {
-			socket.close();
+		const connection = await connected(socketPath, timeoutMs);
+		const {rpc} = connection;
+		close = connection.close;
+		if (!(await isLoaded(rpc, threadId, timeoutMs))) {
+			close();
 			return {
 				kind: 'unavailable',
 				reason: "the Codex daemon hasn't loaded the space's thread",
@@ -206,14 +236,13 @@ export async function openThread(
 			rpc.requests.length === 0 &&
 			!(await rpc.until(frame => frame.id !== undefined, replayMs))
 		) {
-			socket.close();
+			close();
 			return {
 				kind: 'unavailable',
 				reason: "the Codex daemon didn't send the request its thread waits on",
 			};
 		}
 
-		const open = socket;
 		return {
 			requests: rpc.requests,
 			async respond(request, result) {
@@ -231,15 +260,84 @@ export async function openThread(
 							reason: "the Codex daemon didn't confirm the answer",
 						};
 			},
-			close() {
-				open.close();
-			},
+			close: connection.close,
 		};
 	} catch (error) {
-		socket?.close();
+		close?.();
 		return {
 			kind: 'unavailable',
 			reason: `the Codex daemon couldn't be asked: ${(error as Error).message}`,
 		};
+	}
+}
+
+/** `queued`: the messages the thread had taken and not started on. */
+export type ThreadEnd =
+	/** No daemon, or it doesn't run the thread: the work ended with the TUI. */
+	{kind: 'not-in-daemon'} | {kind: 'ended'; queued: string[]} | Unavailable;
+
+const THREAD_IDLE_POLL_MS = 200;
+
+/**
+ * Ends what a thread still does in the daemon, which goes on with a turn and
+ * its commands after the TUI is gone: takes its queued messages out, so none
+ * starts another turn, interrupts the turn and ends the commands an interrupt
+ * leaves running.
+ */
+export async function endThread(
+	socketPath: string,
+	threadId: string,
+	timeoutMs: number,
+): Promise<ThreadEnd> {
+	if (!(await pathExists(socketPath))) return {kind: 'not-in-daemon'};
+	let close: (() => void) | undefined;
+	try {
+		const connection = await connected(socketPath, timeoutMs);
+		const {rpc} = connection;
+		close = connection.close;
+		if (!(await isLoaded(rpc, threadId, timeoutMs)))
+			return {kind: 'not-in-daemon'};
+		const call = async (method: string, params = {}) =>
+			(await rpc.call(method, {threadId, ...params}, timeoutMs)) as Record<
+				string,
+				unknown
+			>;
+		await call('thread/resume', {excludeTurns: true});
+		const queued: string[] = [];
+		const submissions = await call('thread/queue/list');
+		for (const submission of records(submissions['data'])) {
+			queued.push(
+				records(submission['input'])
+					.map(part => text(part['text']))
+					.filter(Boolean)
+					.join('\n'),
+			);
+			await call('thread/queue/delete', {
+				queuedSubmissionId: submission['id'],
+			});
+		}
+
+		const deadline = Date.now() + timeoutMs;
+		for (;;) {
+			const turns = await call('thread/turns/list');
+			const running = records(turns['data']).find(
+				turn => turn['status'] === 'inProgress',
+			);
+			if (!running) break;
+			if (Date.now() >= deadline)
+				return {kind: 'unavailable', reason: "Codex's turn did not end"};
+			await call('turn/interrupt', {turnId: running['id']});
+			await Bun.sleep(THREAD_IDLE_POLL_MS);
+		}
+
+		await call('thread/backgroundTerminals/clean');
+		return {kind: 'ended', queued: queued.filter(Boolean)};
+	} catch (error) {
+		return {
+			kind: 'unavailable',
+			reason: `the Codex daemon couldn't be asked: ${(error as Error).message}`,
+		};
+	} finally {
+		close?.();
 	}
 }
