@@ -14,6 +14,7 @@ import {
 	type CapacityFeed,
 } from '../source/brigade/capacity-feed.ts';
 import {planConfigMigrations} from '../source/config-migration.ts';
+import {clearRecentErrors, createLogger} from '../source/logger.ts';
 import {newSpaceIdentity} from '../source/space-identity.ts';
 import {readCheckout, requireCheckout} from '../source/space-target.ts';
 import {createStateDaos} from '../source/state-daos.ts';
@@ -268,6 +269,16 @@ try {
 			/━brigade━.*3h━old/.test(lines.at(-4)!) &&
 			lines.at(-1)!.includes('agy'),
 	);
+	createLogger('capacity-box-check').error('Fixture fault');
+	await shows(
+		'an error there goes on the title row and takes no row from the box',
+		(frame, lines) =>
+			lines[0]!.endsWith(' 1 error (e)') &&
+			lines[1]!.includes('━agents━') &&
+			hasSpaces(frame) &&
+			lines.at(-4)!.includes('━brigade━'),
+	);
+	clearRecentErrors();
 
 	for (const nativeBorders of [false, true]) {
 		const host = nativeBorders ? 'native-border' : 'framed';

@@ -34,7 +34,7 @@ import {capacityRail} from './brigade/capacity-rail.ts';
 import ErrorDialog from './components/ErrorDialog.tsx';
 import UpdateBanner from './components/UpdateBanner.tsx';
 import TruncatedLine from './components/TruncatedLine.tsx';
-import {workspaceTitleRuns} from './workspace-title.ts';
+import {diagnosticsBadgeRuns, workspaceTitleRuns} from './workspace-title.ts';
 import {runUpdateScript, type UpdateInfo} from './update-check.ts';
 import {installedLaunchCommand} from './tui-sessions.ts';
 import {DEFAULT_REPO_STATE_ROOT, clearDeadRestartLock} from './tui-marker.ts';
@@ -3833,22 +3833,9 @@ export default function App({
 		height: railRowHeight(row, linesPerItem),
 		isSpace: isSpaceRow(row),
 	}));
-	const nativeDiagnosticsBadge = nativeBorders
-		? [
-				isStandalone ? 'Standalone' : '',
-				errorCount > 0
-					? `${errorCount} error${errorCount === 1 ? '' : 's'}`
-					: '',
-				noticeCount > 0
-					? `${noticeCount} notice${noticeCount === 1 ? '' : 's'}`
-					: '',
-			]
-				.filter(Boolean)
-				.join(' · ')
-		: '';
-	const statusShown = nativeBorders
-		? isSearching || headerMessage !== '' || nativeDiagnosticsBadge !== ''
-		: !stackedLayout || isSearching || headerMessage !== '';
+	// The native title row holds the diagnostics at its right end.
+	const statusShown =
+		(!nativeBorders && !stackedLayout) || isSearching || headerMessage !== '';
 	// A dialog takes the list's place, so its count would describe rows nobody sees.
 	const isListShown = !railInputBlocked && !isZooming;
 	const capacityBoxRows = capacityShown
@@ -3881,7 +3868,7 @@ export default function App({
 	const agentsCollapsed =
 		!(allCursor >= 0 && allCursor < agentRowCount) &&
 		agentRowCount > COLLAPSED_AGENT_ROWS;
-	// A message or error count takes a short rail's row before the divider does.
+	// A message takes a short rail's row before the divider does.
 	const agentsDivider =
 		nativeBorders &&
 		!isMerged &&
@@ -4142,15 +4129,6 @@ export default function App({
 				<TruncatedLine
 					runs={[{text: headerMessage, fg: terminalColor('yellow')}]}
 				/>
-			) : nativeDiagnosticsBadge !== '' ? (
-				<TruncatedLine
-					runs={[
-						{
-							text: `${nativeDiagnosticsBadge} (e)`,
-							fg: terminalColor(errorCount > 0 ? 'red' : 'yellow'),
-						},
-					]}
-				/>
 			) : (
 				<TruncatedLine runs={[{text: '', fg: terminalColor('yellow')}]} />
 			)}
@@ -4264,6 +4242,11 @@ export default function App({
 							isStandalone: false,
 							errorCount: 0,
 							noticeCount: 0,
+						})}
+						trailing={diagnosticsBadgeRuns({
+							isStandalone,
+							errorCount,
+							noticeCount,
 						})}
 					/>
 				</box>
