@@ -10,11 +10,13 @@ import {
 	filterAgentProfiles,
 	openingEfforts,
 	pickedAgentProfile,
+	roomLabels,
 	rosterChoices,
 	withAgentProfilePick,
 	withEffortStep,
 	type AgentProfileChoice,
 } from './agent-profile-picker.ts';
+import type {OfferedAgent} from './brigade/offered.ts';
 import {rosterConfig} from '../test/helpers/roster.ts';
 import {getNamedAgentProfile} from './config.ts';
 import {displayWidth} from './text-measure.ts';
@@ -160,11 +162,28 @@ test("a pick of the profile's own agent keeps the env and args the config gives 
 
 test("a roster agent's row says its room once brigade has answered", () => {
 	const [opus, fast] = ROSTER as [AgentProfileChoice, AgentProfileChoice];
-	expect(choiceDetail(opus, null)).toBe('…            · standard · code');
-	expect(choiceDetail(opus, new Map([['opus', 'low']]))).toBe(
-		'low          · standard · code',
+	expect(choiceDetail(opus, new Map([['opus', 'low']]))).toMatch(
+		/^low +· standard · code$/,
 	);
 	expect(choiceDetail(fast, new Map())).toBe('room unknown');
+});
+
+test('what follows the room stays put when the rooms load, a limited account with its time too', () => {
+	const now = new Date(2026, 11, 28, 12).getTime();
+	const until = new Date(2026, 11, 30, 2).getTime();
+	const rooms = roomLabels(
+		[
+			{name: 'opus', room: {kind: 'limited', until}},
+			{name: 'sol', room: {kind: 'free'}},
+		] as OfferedAgent[],
+		now,
+	);
+	const [opus] = ROSTER as [AgentProfileChoice];
+	const column = (labels: ReadonlyMap<string, string> | null) =>
+		choiceDetail(opus, labels).indexOf('· standard');
+	expect(choiceDetail(opus, rooms)).toStartWith('back Wed 02:00 ·');
+	expect(column(rooms)).toBe(column(null));
+	expect(column(rooms)).toBe(column(new Map([['opus', 'free']])));
 });
 
 test('cutAgentProfileName cuts wide names by display width, not characters', () => {

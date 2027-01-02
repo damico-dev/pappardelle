@@ -5,3 +5,9 @@ import path from 'node:path';
 export function expandHome(file: string, home = homedir()): string {
 	return file.startsWith('~/') ? path.join(home, file.slice(2)) : file;
 }
+
+/** A path as a person writes it, with `~` for the home directory. */
+export function collapseHome(file: string, home = homedir()): string {
+	if (file === home) return '~';
+	return file.startsWith(`${home}/`) ? `~${file.slice(home.length)}` : file;
+}

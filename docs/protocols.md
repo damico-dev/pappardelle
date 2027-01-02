@@ -20,6 +20,7 @@ The ticket rail reads [OSC 7501 Program Status Protocol](https://www.superlogica
 | Blocked on a question                                    | Blue question mark and attention highlight   |
 | Blocked on permission, authentication, or another reason | Red exclamation mark and attention highlight |
 | Error                                                    | Red cross                                    |
+| Stopped by its account's usage limit (brigade on)        | Yellow clock, and when it resets             |
 | Unknown                                                  | Dim question mark                            |
 
 Child records contribute to the workspace indicator. Priority is blocked, error, working, done, then idle; ties prefer the root record, then the latest update. Messages, titles, and progress are saved in snapshots. Workspace auto-removal follows the issue tracker's completion state.

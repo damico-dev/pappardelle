@@ -1,5 +1,6 @@
 import {isDeepStrictEqual} from './deep-equal.ts';
 import type {
+	AgentFacts,
 	AgentListing,
 	ReportedStatus,
 	TerminalRuntime,
@@ -10,8 +11,10 @@ import {
 	type ClaudeStatusDao,
 	type ClaudeStatusInfo,
 } from './claude-status.ts';
+import {errorMessage} from './error-message.ts';
 import {createLogger} from './logger.ts';
 import type {ProgramStatusInfo} from './program-status.ts';
+import type {SpaceLimitReader} from './space-limit.ts';
 import type {SpaceData} from './types.ts';
 
 const log = createLogger('workspace-status');
@@ -84,6 +87,7 @@ export class WorkspaceStatuses {
 			'agents' | 'agentFacts' | 'watchReports'
 		>,
 		private readonly claudeStatus: Pick<ClaudeStatusDao, 'read' | 'watch'>,
+		private readonly limitOf: SpaceLimitReader = async () => null,
 	) {}
 
 	reader(): StatusReader {
@@ -94,11 +98,40 @@ export class WorkspaceStatuses {
 			const listed = await listing;
 			if (listed.kind === 'unavailable') return this.unknown(listed);
 			this.unavailableReason = null;
-			return mergeProgramStatus(
-				await this.claudeStatus.read(key),
-				listed.facts.get(sessionKey)?.reported ?? null,
+			return this.statusOf(
+				key,
+				sessionKey,
+				listed.facts.get(sessionKey) ?? null,
 			);
 		};
+	}
+
+	private async statusOf(
+		key: string,
+		sessionKey: string,
+		facts: AgentFacts | null,
+	): Promise<ProgramStatusInfo | null> {
+		const hook = await this.claudeStatus.read(key);
+		const info = mergeProgramStatus(hook, facts?.reported ?? null);
+		// A prompt that is up is answered first, limit or not.
+		if (
+			!info ||
+			!facts ||
+			info.status === 'working' ||
+			info.status === 'blocked'
+		)
+			return info;
+		const limit = await this.limitOf(sessionKey, hook, facts).catch(
+			(error: unknown) => {
+				log.debug(
+					`No usage limit read for ${sessionKey}: ${errorMessage(error)}`,
+				);
+				return null;
+			},
+		);
+		return limit
+			? {...info, usageLimit: {resetsAt: limit.resetAt?.getTime() ?? null}}
+			: info;
 	}
 
 	/**
@@ -128,9 +161,10 @@ export class WorkspaceStatuses {
 		});
 		if (lookup.kind === 'unavailable') return this.unknown(lookup);
 		this.unavailableReason = null;
-		return mergeProgramStatus(
-			await this.claudeStatus.read(key),
-			lookup.kind === 'agent' ? lookup.facts.reported : null,
+		return this.statusOf(
+			key,
+			sessionKey,
+			lookup.kind === 'agent' ? lookup.facts : null,
 		);
 	}
 

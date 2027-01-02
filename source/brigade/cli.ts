@@ -13,12 +13,17 @@ import {
 } from '../subprocess.ts';
 import {READ_TIMEOUT_MS, REFRESH_TIMEOUT_MS} from './limits.ts';
 import {OPEN_PROBE, UNKNOWN_COMMAND_EXIT} from './open.ts';
-import type {Brigade, BrigadeOutcome} from './port.ts';
+import type {AccountsReading, Brigade, BrigadeOutcome} from './port.ts';
 import {agentsReport, capacityReport, runsReport} from './schema.ts';
 
 const log = createLogger('brigade');
 
-type BrigadeTimeouts = {readTimeoutMs?: number; refreshTimeoutMs?: number};
+type BrigadeOptions = {
+	readTimeoutMs?: number;
+	refreshTimeoutMs?: number;
+	/** Told why a read failed; logs it as a warning when absent. */
+	onUnreadable?: (reason: string) => void;
+};
 
 /**
  * What a config has of brigade, valid or not: a roster newer than the kept one
@@ -28,17 +33,18 @@ type BrigadeTimeouts = {readTimeoutMs?: number; refreshTimeoutMs?: number};
 export function openBrigade(
 	{roster, brigade}: Pick<ConfigSnapshot, 'roster' | 'brigade'>,
 	env: NodeJS.ProcessEnv,
-	timeouts?: BrigadeTimeouts,
+	options?: BrigadeOptions,
 ): Brigade {
 	if (roster.kind === 'off') return answering({kind: 'off'});
 	if (brigade.kind !== 'installed') return answering({kind: 'not-installed'});
-	return brigadeCli(brigade.path, env, timeouts);
+	return brigadeCli(brigade.path, env, options);
 }
 
 const answering = (
 	outcome: Exclude<BrigadeOutcome<never>, {kind: 'read'}>,
 ): Brigade => ({
 	capacity: async () => outcome,
+	accounts: async () => outcome,
 	activeRuns: async () => outcome,
 	canOpen: async () => 'unknown',
 });
@@ -49,7 +55,10 @@ export function brigadeCli(
 	{
 		readTimeoutMs = READ_TIMEOUT_MS,
 		refreshTimeoutMs = REFRESH_TIMEOUT_MS,
-	}: BrigadeTimeouts = {},
+		onUnreadable = reason => {
+			log.warn(reason);
+		},
+	}: BrigadeOptions = {},
 ): Brigade {
 	/**
 	 * Away from any space: a refresh starts the harnesses, whose hooks would
@@ -58,61 +67,78 @@ export function brigadeCli(
 	const run = async (
 		args: readonly string[],
 		timeoutMs: number,
+		signal?: AbortSignal,
 	): Promise<ProcessOutcome> =>
 		runTiedProcess(executable, args, {
 			cwd: '/',
 			env: envWithout(envOutsideSpaces(env), ['REX_']),
 			timeoutMs,
+			signal,
 		});
 
 	const read = async <Report>(
 		args: readonly string[],
 		schema: z.ZodType<Report>,
-		timeoutMs = readTimeoutMs,
+		{
+			timeoutMs = readTimeoutMs,
+			signal,
+		}: {timeoutMs?: number; signal?: AbortSignal} = {},
 	): Promise<BrigadeOutcome<Report>> => {
-		const outcome = await run(args, timeoutMs);
+		const outcome = await run(args, timeoutMs, signal);
 		if (outcome.kind === 'not-found') return {kind: 'not-installed'};
 		const command = `brigade ${args.join(' ')}`;
-		if (!succeeded(outcome))
-			return unreadable(
-				`${command}: ${processFailure(outcome)}`,
-				outcome.kind === 'timed-out',
-			);
-		return parseReport(command, outcome.stdout, schema);
+		const parsed: BrigadeOutcome<Report> = succeeded(outcome)
+			? parseReport(command, outcome.stdout, schema)
+			: {
+					kind: 'unreadable',
+					reason: `${command}: ${processFailure(outcome)}`,
+					...(outcome.kind === 'timed-out' && {timedOut: true}),
+				};
+		if (parsed.kind === 'unreadable') onUnreadable(parsed.reason);
+		return parsed;
+	};
+
+	const readAccounts = async (
+		refresh: boolean,
+		signal?: AbortSignal,
+	): Promise<BrigadeOutcome<AccountsReading>> => {
+		const outcome = await read(
+			['capacity', ...(refresh ? ['--refresh'] : []), '--json'],
+			capacityReport,
+			{timeoutMs: refresh ? refreshTimeoutMs : undefined, signal},
+		);
+		if (outcome.kind !== 'read') return outcome;
+		const {accounts, refresh_failures: refreshFailures} = outcome.reading;
+		return {kind: 'read', reading: {accounts, refreshFailures}};
 	};
 
 	return {
 		async capacity({refresh = false} = {}) {
 			const until = Date.now() + refreshTimeoutMs;
-			const capacityRead = read(
-				['capacity', ...(refresh ? ['--refresh'] : []), '--json'],
-				capacityReport,
-				refresh ? refreshTimeoutMs : undefined,
-			);
+			const accountsRead = readAccounts(refresh);
 			if (refresh) {
-				const refreshed = await capacityRead;
+				const refreshed = await accountsRead;
 				if (refreshed.kind !== 'read') return refreshed;
 			}
 
 			// Only the agents say which harness runs on an account.
-			const [capacityOutcome, agentsOutcome] = await Promise.all([
-				capacityRead,
-				read(
-					['agents', '--json'],
-					agentsReport,
-					refresh
+			const [accountsOutcome, agentsOutcome] = await Promise.all([
+				accountsRead,
+				read(['agents', '--json'], agentsReport, {
+					timeoutMs: refresh
 						? Math.max(1, Math.min(readTimeoutMs, until - Date.now()))
 						: undefined,
-				),
+				}),
 			]);
-			if (capacityOutcome.kind !== 'read') return capacityOutcome;
+			if (accountsOutcome.kind !== 'read') return accountsOutcome;
 			if (agentsOutcome.kind !== 'read') return agentsOutcome;
-			const {accounts, refresh_failures: refreshFailures} =
-				capacityOutcome.reading;
 			const {agents} = agentsOutcome.reading;
-			return {kind: 'read', reading: {accounts, agents, refreshFailures}};
+			return {kind: 'read', reading: {...accountsOutcome.reading, agents}};
 		},
-		activeRuns: async () => read(['runs', '--json'], runsReport),
+		accounts: async ({refresh = false, signal} = {}) =>
+			readAccounts(refresh, signal),
+		activeRuns: async ({signal} = {}) =>
+			read(['runs', '--json'], runsReport, {signal}),
 		async canOpen() {
 			const outcome = await run(OPEN_PROBE, readTimeoutMs);
 			if (succeeded(outcome)) return 'yes';
@@ -133,21 +159,17 @@ function parseReport<Report>(
 	try {
 		json = JSON.parse(stdout);
 	} catch (error) {
-		return unreadable(`${command} printed no JSON: ${errorMessage(error)}`);
+		return {
+			kind: 'unreadable',
+			reason: `${command} printed no JSON: ${errorMessage(error)}`,
+		};
 	}
 
 	const parsed = schema.safeParse(json);
 	if (parsed.success) return {kind: 'read', reading: parsed.data};
 	const [issue] = parsed.error.issues;
-	return unreadable(
-		`${command} printed JSON Pappardelle can't read: ${issue!.path.join('.')}: ${issue!.message}`,
-	);
-}
-
-function unreadable(
-	reason: string,
-	timedOut = false,
-): Extract<BrigadeOutcome<never>, {kind: 'unreadable'}> {
-	log.warn(reason);
-	return {kind: 'unreadable', reason, ...(timedOut && {timedOut})};
+	return {
+		kind: 'unreadable',
+		reason: `${command} printed JSON Pappardelle can't read: ${issue!.path.join('.')}: ${issue!.message}`,
+	};
 }

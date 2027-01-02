@@ -216,6 +216,10 @@ function popupTitle(spec: PopupSpec): string {
 			return 'Errors';
 		}
 
+		case 'capacity': {
+			return 'Brigade';
+		}
+
 		case 'agent-profile': {
 			return 'Agent profile';
 		}

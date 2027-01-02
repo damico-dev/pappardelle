@@ -78,6 +78,14 @@ bun run test:integration rail-tap
 
 Mounts the real `App` with the Rex layout over an in-memory Rex server, clicks rail rows and checks which pane has the focus: the rail with only a desktop app attached, the tapped space's agent with a phone attached, and the rail when a newer tap, a dialog, a search or a space that can't be shown came between. A space tapped during an agent switch gets no agent from the rail. Runs in CI.
 
+## Capacity box
+
+```bash
+bun run test:integration capacity-box
+```
+
+Mounts the real `App` over a fake brigade and checks the box at the bottom of the rail, framed and with native borders, wide and narrow, and that a short rail or a search takes it off; the view on `b`, its refresh and its place for each run; a `b` the user bound; a brigade that never answers and one that fails; and that nothing shows with brigade off. Runs in CI.
+
 ## Unreadable state database
 
 ```bash

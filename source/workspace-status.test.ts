@@ -30,6 +30,7 @@ import {
 	type StatusTmuxRunner,
 } from './program-status-monitor.ts';
 import type {SpaceIdentityDao} from './space-identity.ts';
+import type {SpaceLimitReader} from './space-limit.ts';
 import {tmuxRuntime} from './tmux-runtime.ts';
 import {statusSocketPath} from './state-db.ts';
 import {
@@ -624,4 +625,48 @@ test("a status the runtime could not be asked about is unknown, not the hook's l
 		status: 'unknown',
 	});
 	expect(await statuses.read('TASK-1')).toStrictEqual({status: 'unknown'});
+});
+
+test('a limit goes with the status of an agent at rest, and a prompt that is up comes first', async () => {
+	const facts = {
+		reported: null,
+		cwd: null,
+		currentCommand: null,
+		exited: false,
+		startedAtMs: null,
+		pid: null,
+	};
+	const resetAt = new Date(2026, 11, 28, 16, 28);
+	const read = async (
+		status: ClaudeStatus,
+		limitOf: SpaceLimitReader = async () => ({
+			resetAt,
+			resetText: '',
+			passed: false,
+		}),
+	) =>
+		new WorkspaceStatuses(
+			'repo',
+			{
+				agents: async () => ({
+					kind: 'agents',
+					facts: new Map([['TASK-1', facts]]),
+				}),
+				agentFacts: async () => ({kind: 'agent', facts}),
+				watchReports: () => () => {},
+			},
+			{read: async () => ({status}), watch: () => () => {}},
+			limitOf,
+		).read('repo-TASK-1', 'TASK-1');
+	const usageLimit = {resetsAt: resetAt.getTime()};
+	expect(await read('error')).toMatchObject({status: 'error', usageLimit});
+	expect(await read('waiting_for_input')).toMatchObject({usageLimit});
+	for (const status of ['waiting_for_approval', 'processing'] as const)
+		expect(await read(status)).not.toHaveProperty('usageLimit');
+	const failing = async () => {
+		throw new Error('the database is locked');
+	};
+	expect(await read('error', failing)).toStrictEqual(
+		mapClaudeStatus({status: 'error'}),
+	);
 });

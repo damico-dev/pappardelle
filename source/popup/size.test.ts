@@ -95,6 +95,18 @@ test('help grows a section for custom commands', () => {
 	expect(withCustom.height).toBe(base.height + 4);
 });
 
+test('help has room for the row of the capacity view', () => {
+	const help = (hasCapacityView: boolean) =>
+		popupSize(
+			{
+				kind: 'help',
+				props: {customKeybindings: [], commitSha: 'abc1234', hasCapacityView},
+			},
+			client,
+		);
+	expect(help(true).height).toBe(help(false).height + 1);
+});
+
 test('help is wide enough for every heading, the status legend included', () => {
 	const size = popupSize(
 		{kind: 'help', props: {customKeybindings: [], commitSha: 'abc1234'}},

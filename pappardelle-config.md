@@ -1025,6 +1025,20 @@ An agent's room on an account is `free`, `low` (a window that covers its model i
 - `enabled: true` without brigade installed is a config error. Pappardelle looks on its PATH, in mise's shims, `~/.cargo/bin`, `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. If you keep it anywhere else, a program that starts `pappardelle` with a shorter PATH than your shell's gets the error although brigade is installed: link it into one of these. A program whose PATH has no `pappardelle` on it can't tell, so there it is no error and the room is unknown
 - With the switch off, Pappardelle never looks for brigade or starts it, and `agent_profile` takes only names from `agent_profiles`
 
+#### Capacity in the rail
+
+A box at the bottom of the rail has a row per account with the share used of each window the account reports, such as `codex  5h 6%  7d 2%`. From 80% a share is yellow. A limited account shows in red when it is back (`codex  back 14:20`), or `limited` when brigade knows no time.
+
+- A narrow rail shows the fullest windows of an account and counts the others (`+2`)
+- The box gives its rows to the spaces on a short rail, and isn't shown during a search or on a phone's stacked rail
+- Rows go dim once a reading is over 30 minutes old, and the box's border says how old
+
+A space whose agent was stopped by its account's usage limit has a yellow `◷` in place of its status dot, and the time the limit resets before its title, where that is known. `spaces_list` reports the same state as `usage_limit`, also with the switch off.
+
+`b` opens the full view: every window of each account with its reset time, each limit with its cause, the age of each reading, and the brigade runs that are going or waiting, with the space they were started in. `r` in it has brigade ask each harness again. A [custom keybinding](#custom-keybindings) on `b` replaces it.
+
+While the TUI is open it reads what brigade knows every 30 seconds, and has brigade ask the harnesses again once a reading is 10 minutes old. Several open TUIs share one refresh at a time.
+
 ## Claude Configuration
 
 The `claude` section configures Claude-specific launch flags. It can be set globally and/or per-profile, and applies only when the workspace's agent profile gates as claude (see Agent profiles above).
@@ -1992,7 +2006,7 @@ The `keybindings` section defines custom keyboard shortcuts that execute bash co
 
 ```yaml
 keybindings:
-  - key: 'b'
+  - key: 'B'
     name: 'Build iOS app'
     run: 'cd ${WORKTREE_PATH}/${IOS_APP_DIR} && xcodebuild build'
   - key: 't'
@@ -2026,7 +2040,7 @@ The following keys are reserved for built-in shortcuts and cannot be used for cu
 
 These keys have built-in defaults that a custom keybinding **may** override (the custom binding replaces the default action entirely, and `disabled: true` suppresses the default without adding a replacement):
 
-`g`, `i`, `d`, `o`, `e`, `p`, `K`, `s`, `x`
+`g`, `i`, `d`, `o`, `e`, `p`, `K`, `s`, `x`, and `b` with [brigade](#brigade) on
 
 Additionally, `Enter` and `Delete` are reserved but use special key codes (not single characters).
 

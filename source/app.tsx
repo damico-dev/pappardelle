@@ -26,6 +26,11 @@ import SpaceListItem, {ROW_PADDING_CELLS} from './components/SpaceListItem.tsx';
 import PromptDialog from './components/PromptDialog.tsx';
 import ConfirmDialog from './components/ConfirmDialog.tsx';
 import HelpOverlay from './components/HelpOverlay.tsx';
+import CapacityBox from './components/CapacityBox.tsx';
+import CapacityView from './components/CapacityView.tsx';
+import {useCapacity} from './components/use-capacity.ts';
+import type {Capacity} from './brigade/capacity-feed.ts';
+import {capacityRail} from './brigade/capacity-rail.ts';
 import ErrorDialog from './components/ErrorDialog.tsx';
 import UpdateBanner from './components/UpdateBanner.tsx';
 import TruncatedLine from './components/TruncatedLine.tsx';
@@ -67,6 +72,7 @@ import {
 	sortIssuesByCreatedAt,
 	watchlistSourceId,
 } from './watchlist.ts';
+import {railLimits} from './space-limit.ts';
 import {WorkspaceStatuses} from './workspace-status.ts';
 import {normalizeIssueIdentifier} from './issue-checker.ts';
 import {resolveSpaceKey} from './issue-utils.ts';
@@ -244,6 +250,8 @@ import {
 	STATUS_ROWS,
 	agentCountLabel,
 	agentWindow,
+	capacityBoxFits,
+	NATIVE_CAPACITY_CHROME_ROWS,
 	firstSpaceLines,
 	optionalRowFits,
 	railWindow,
@@ -447,8 +455,19 @@ export default function App({
 	spacesRef.current = spaces;
 	const statusKeysRef = useRef(new Set<string>());
 	const workspaceStatuses = useMemo(
-		() => new WorkspaceStatuses(repoName, backend.runtime, claudeStatus),
-		[repoName, backend, claudeStatus],
+		() =>
+			new WorkspaceStatuses(
+				repoName,
+				backend.runtime,
+				claudeStatus,
+				railLimits({
+					repoName,
+					runtime: backend.runtime,
+					spaceState,
+					config: services.config,
+				}),
+			),
+		[repoName, backend, claudeStatus, spaceState, services.config],
 	);
 	statusKeysRef.current = useMemo(
 		() => new Set(spaces.map(space => space.statusKey ?? space.name)),
@@ -477,6 +496,8 @@ export default function App({
 	);
 	const [showHelp, setShowHelp] = useState(false);
 	const [showErrorDialog, setShowErrorDialog] = useState(false);
+	const [showCapacity, setShowCapacity] = useState(false);
+	const hasCapacity = useCapacity(isBrigadeOn);
 	const [configMigrations, setConfigMigrations] = useState<
 		ConfigMigration[] | null
 	>(null);
@@ -730,6 +751,9 @@ export default function App({
 	const closeTasks = useRef(new WorkspaceCloseTasks());
 	const workspaceRefresh = useRef<WorkspaceRefresh | null>(null);
 
+	const closeCapacity = useCallback(() => {
+		setShowCapacity(false);
+	}, []);
 	const nativeBorders = Boolean(backend.layout.nativeBorders);
 	const [paneDimensions, setPaneDimensions] = useState({
 		rows: stdout?.rows ?? 40,
@@ -741,6 +765,14 @@ export default function App({
 			paneDimensions.cols - (nativeBorders ? 0 : PANE_FRAME_SIZE),
 		),
 	};
+	const capacityWidth = termDimensions.cols - 2 * ROW_PADDING_CELLS;
+	const capacityShown = useCapacity(
+		useCallback(
+			(capacity: Capacity, now: number) =>
+				capacityRail(capacity, capacityWidth, now),
+			[capacityWidth],
+		),
+	);
 	const [isRailFocused, setIsRailFocused] = useState(true);
 	useEffect(() => {
 		const focus = () => {
@@ -766,6 +798,7 @@ export default function App({
 		showUpdateConfirm,
 		showHelp,
 		showErrorDialog,
+		showCapacity,
 		showConfigMigration: configMigrations !== null,
 	};
 	const railInputBlocked = isRailInputBlocked(railDialogState);
@@ -2478,6 +2511,7 @@ export default function App({
 									getSousChefKey(configMemo),
 									Boolean(layout?.bindGlobalKeys),
 								),
+								hasCapacityView: hasCapacity,
 								commitSha: commitSha ?? 'unknown',
 								installedVersion,
 								isDevBuild,
@@ -2536,6 +2570,14 @@ export default function App({
 				}
 				case 's': {
 					focusSpaceAgent(MAIN_WORKTREE_KEY);
+
+					break;
+				}
+				case 'b': {
+					if (hasCapacity)
+						showDialog({kind: 'capacity'}, {}, () => {
+							setShowCapacity(true);
+						});
 
 					break;
 				}
@@ -3787,7 +3829,6 @@ export default function App({
 	// The agent rows, with the partner agents' children under them.
 	const agentRowCount = split.agents.length;
 	const agentCount = spaces.filter(space => isAgentSpace(space)).length;
-	const paneRows = paneDimensions.rows;
 	const spaceHeights = split.spaces.map(row => ({
 		height: railRowHeight(row, linesPerItem),
 		isSpace: isSpaceRow(row),
@@ -3795,6 +3836,33 @@ export default function App({
 	// The native title row holds the diagnostics at its right end.
 	const statusShown =
 		(!nativeBorders && !stackedLayout) || isSearching || headerMessage !== '';
+	// A dialog takes the list's place, so its count would describe rows nobody sees.
+	const isListShown = !railInputBlocked && !isZooming;
+	const capacityBoxRows = capacityShown
+		? capacityShown.rows.length +
+			(nativeBorders ? NATIVE_CAPACITY_CHROME_ROWS : BOX_FRAME_ROWS)
+		: 0;
+	const hasCapacityBox =
+		capacityShown !== null &&
+		isListShown &&
+		!isMerged &&
+		capacityBoxFits({
+			boxRows: capacityBoxRows,
+			paneRows: paneDimensions.rows,
+			bannerHeight,
+			chromeRows: nativeBorders ? NATIVE_CHROME_ROWS + 1 : 2 * BOX_FRAME_ROWS,
+			agentRows: agentRowCount,
+			railLines: spaceHeights.reduce((sum, row) => sum + row.height, 0),
+		});
+	/** The rows above the capacity box. */
+	const paneRows = paneDimensions.rows - (hasCapacityBox ? capacityBoxRows : 0);
+	const capacityBox = hasCapacityBox && (
+		<CapacityBox
+			rail={capacityShown}
+			isActive={isRailFocused}
+			hasNativeBorders={nativeBorders}
+		/>
+	);
 	// With the selection in the rail box, the workspace box shows its first
 	// rows only (see `agentWindow`).
 	const agentsCollapsed =
@@ -3865,8 +3933,6 @@ export default function App({
 		totalWorkspaces,
 	);
 	const matchCount = filteredDisplaySpaces.length;
-	// A dialog takes the list's place, so its count would describe rows nobody sees.
-	const isListShown = !railInputBlocked && !isZooming;
 	const mergedTrailingLabel = () => {
 		if (!isListShown) return undefined;
 		if (!isSearching) return stackedLayout ? workspaceCountLabel : undefined;
@@ -4125,11 +4191,20 @@ export default function App({
 						getSousChefKey(configMemo),
 						Boolean(layout?.bindGlobalKeys),
 					)}
+					hasCapacityView={hasCapacity}
 					commitSha={commitSha ?? 'unknown'}
 					installedVersion={installedVersion}
 					isDevBuild={isDevBuild}
 					availableHeight={dialogHeight}
 				/>
+			) : showCapacity ? (
+				<box flexDirection="column" height={dialogHeight}>
+					<CapacityView
+						width={termDimensions.cols}
+						height={dialogHeight}
+						onClose={closeCapacity}
+					/>
+				</box>
 			) : showErrorDialog ? (
 				<ErrorDialog
 					errors={recentErrors}
@@ -4195,6 +4270,12 @@ export default function App({
 					isActive={isRailFocused}
 				/>
 				{body}
+				{capacityBox && (
+					<>
+						<box flexGrow={1} />
+						{capacityBox}
+					</>
+				)}
 			</box>
 		);
 	}
@@ -4233,9 +4314,12 @@ export default function App({
 			>
 				{body}
 			</PaneFrame>
+			{capacityBox}
 		</box>
 	);
 }
+
+const isBrigadeOn = (capacity: Capacity): boolean => capacity.kind === 'on';
 
 function sendResultMessage(
 	result: SendToClaudeResult,

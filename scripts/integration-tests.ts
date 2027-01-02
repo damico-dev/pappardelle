@@ -21,6 +21,7 @@ const CHECKS = [
 	'status-report',
 	'rail-boxes',
 	'rail-tap',
+	'capacity-box',
 	'auto-remove',
 	'partner-reconcile',
 	'partner-restore',

@@ -20,19 +20,29 @@ export type Brigade = {
 	capacity(options?: {
 		refresh?: boolean;
 	}): Promise<BrigadeOutcome<CapacityReading>>;
-	activeRuns(): Promise<BrigadeOutcome<BrigadeRun[]>>;
+	/** `capacity` without the agents, for one process less. */
+	accounts(options?: {
+		refresh?: boolean;
+		signal?: AbortSignal;
+	}): Promise<BrigadeOutcome<AccountsReading>>;
+	activeRuns(options?: {
+		signal?: AbortSignal;
+	}): Promise<BrigadeOutcome<BrigadeRun[]>>;
 	/** Whether this brigade can start a session of an agent in a terminal; `unknown` when it couldn't be asked. */
 	canOpen(): Promise<CanOpen>;
 };
 
 export type CanOpen = 'yes' | 'no' | 'unknown';
 
-export type CapacityReading = {
+export type AccountsReading = {
 	accounts: BrigadeAccount[];
-	agents: BrigadeAgent[];
 	/** What a refresh couldn't read; the account is then as last read. */
-	refreshFailures: Array<{account: string; message: string}>;
+	refreshFailures: RefreshFailure[];
 };
+
+export type RefreshFailure = {account: string; message: string};
+
+export type CapacityReading = AccountsReading & {agents: BrigadeAgent[]};
 
 export type BrigadeAccount = {
 	name: string;

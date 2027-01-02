@@ -13,6 +13,7 @@ import {
 	launchBrigade,
 	readNeededRoster,
 } from './brigade/launch.ts';
+import {openCapacityFeed} from './brigade/capacity-feed.ts';
 import {CliExit, cliExitCode} from './cli-exit.ts';
 import {
 	pressAgentKeys,
@@ -1561,12 +1562,19 @@ async function main(): Promise<number> {
 		/>
 	);
 	const popups = createPopupLayer(layout?.popup ?? null);
+	const capacity = openCapacityFeed(tuiConfig, {
+		async spaceAt(directory) {
+			const found = await daos.spaceIdentities.atPath(directory);
+			return found.kind === 'identity' ? found.identity.key : null;
+		},
+	});
 	const {renderer, rerender} = await renderTui(app(), {
 		renderer: {exitOnCtrlC: false, exitSignals: rendererExitSignals},
 		services: {
 			store,
 			config: tuiConfig,
 			brigade: launchBrigade(tuiConfig),
+			capacity,
 			checkout,
 			providers,
 			issues,
@@ -1579,6 +1587,12 @@ async function main(): Promise<number> {
 		},
 		ready: firstRailPaint.promise,
 	});
+	// Before the layout closes, which can take this process with it.
+	void renderer.closed
+		.catch(() => {})
+		.then(() => {
+			capacity.close();
+		});
 	statusOutput.current = rendererOutput(renderer);
 	rendererDone?.();
 

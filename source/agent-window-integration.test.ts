@@ -55,8 +55,9 @@ beforeEach(() => {
 });
 
 tmuxTest(
-	'a window no client shows grows before it is read, then follows the next client',
+	'a window no client shows grows before it is read, unless it is read as it is, then follows the next client',
 	async () => {
+		await runtime.capture(space, 60, {asIs: true});
 		expect(sizeOf()).toBe('80x24');
 		const screen = await runtime.capture(space, 60);
 		expect(sizeOf()).toBe(`${READ_WINDOW.columns}x${READ_WINDOW.rows}`);

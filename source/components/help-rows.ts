@@ -15,6 +15,9 @@ const defaultKeyDescriptions: Record<string, string> = {
 	s: 'Jump to the sous-chef (main agent)',
 };
 
+/** With brigade on. */
+const CAPACITY_KEY = {b: 'Show what brigade has left'};
+
 const fixedShortcuts: HelpRow[] = [
 	{key: 'j / ↓', description: 'Move down', isCustom: false},
 	{key: 'k / ↑', description: 'Move up', isCustom: false},
@@ -93,19 +96,25 @@ export function buildGlobalHelpRows(
 export function buildHelpRows(
 	customKeybindings: KeybindingConfig[] = [],
 	globalShortcuts: HelpRow[] = [],
+	{hasCapacityView = false}: {hasCapacityView?: boolean} = {},
 ): {
 	fixed: HelpRow[];
 	overridable: HelpRow[];
 	globalShortcuts: HelpRow[];
 	extraCustom: HelpRow[];
 	maxKeyLength: number;
+	hasCapacityView: boolean;
 } {
+	const defaults: Record<string, string> = {
+		...defaultKeyDescriptions,
+		...(hasCapacityView && CAPACITY_KEY),
+	};
 	const customByKey = new Map(customKeybindings.map(kb => [kb.key, kb]));
 
 	// Overridden defaults show the custom description, disabled ones are
 	// omitted, and the rest keep their default text.
 	const overridable: HelpRow[] = [];
-	for (const [key, defaultDesc] of Object.entries(defaultKeyDescriptions)) {
+	for (const [key, defaultDesc] of Object.entries(defaults)) {
 		const custom = customByKey.get(key);
 		if (custom?.disabled) continue;
 		overridable.push(
@@ -116,7 +125,7 @@ export function buildHelpRows(
 	}
 
 	const extraCustom = customKeybindings
-		.filter(kb => !kb.disabled && !(kb.key in defaultKeyDescriptions))
+		.filter(kb => !kb.disabled && !(kb.key in defaults))
 		.map(kb => ({key: kb.key, description: describe(kb), isCustom: true}));
 
 	const maxKeyLength = Math.max(
@@ -134,6 +143,7 @@ export function buildHelpRows(
 		globalShortcuts,
 		extraCustom,
 		maxKeyLength,
+		hasCapacityView,
 	};
 }
 
@@ -175,6 +185,7 @@ export function buildHelpLines(rows: {
 	overridable: HelpRow[];
 	globalShortcuts?: HelpRow[];
 	extraCustom: HelpRow[];
+	hasCapacityView: boolean;
 }): HelpLine[] {
 	const lines: HelpLine[] = [...rows.fixed, ...rows.overridable].map(row => ({
 		kind: 'row',
@@ -222,6 +233,13 @@ export function buildHelpLines(rows: {
 				{text: ' blocked · '},
 				railIcon({status: 'error'}),
 				{text: ' error'},
+				...(rows.hasCapacityView
+					? [
+							{text: ' · '},
+							railIcon({status: 'idle', usageLimit: {resetsAt: null}}),
+							{text: ' limited'},
+						]
+					: []),
 			],
 		},
 	);

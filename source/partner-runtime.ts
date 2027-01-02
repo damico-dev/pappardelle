@@ -138,9 +138,9 @@ export function withAttachPartners(
 	return {
 		...runtime,
 
-		async capture(space, lines): Promise<Capture> {
+		async capture(space, lines, options): Promise<Capture> {
 			const partner = await session(space);
-			if (!partner) return runtime.capture(space, lines);
+			if (!partner) return runtime.capture(space, lines, options);
 			// Never resized to be read, as a space's own window is: the session
 			// has clients of its own.
 			const read = await partner.run([
